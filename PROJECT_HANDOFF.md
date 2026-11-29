@@ -82,7 +82,7 @@ git diff --check
 
 ## 8. 生产部署
 
-生产目录为 `/home/aa/apps/clipboard`。生产环境的 `compose.yaml` 包含额外的
+生产目录为 `/Users/david/Desktop/clipboard`（macOS 宿主机）。生产环境的 `compose.yaml` 包含额外的
 Cloudflare Tunnel 服务，并只把应用端口绑定到 `127.0.0.1:8016`，因此不能
 使用仓库中的通用 `compose.yaml` 覆盖生产文件，也不能覆盖生产 `.env`。
 

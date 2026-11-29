@@ -52,5 +52,6 @@ def backup(destination):
             if working.exists():shutil.rmtree(working)
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--backup-dir',default='/home/aa/Vibecoding/shanghai-migration/backups/memory-daily');args=p.parse_args()
+    default_dir=os.environ.get('MEMORY_BACKUP_DIR') or str(Path(__file__).resolve().parent.parent/'backups'/'memory-daily')
+    p=argparse.ArgumentParser();p.add_argument('--backup-dir',default=default_dir);args=p.parse_args()
     backup(args.backup_dir)

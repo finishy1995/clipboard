@@ -118,8 +118,9 @@ docker compose exec clipboard python scripts/migrate_v51.py --report /data/migra
 
 用户 cron 每天 **03:25（Asia/Shanghai）** 运行 `scripts/backup_memory.py`：短暂停止
 Memory 后，成套备份 `memory` 数据库（`memory.archive.gz`）和文件目录 `hot/`、
-`uploads/`（`files.tar.gz`），写入 SHA256 清单后再恢复应用。最近 7 天的备份保存在
-`/home/aa/Vibecoding/shanghai-migration/backups/memory-daily/`。
+`uploads/`（`files.tar.gz`），写入 SHA256 清单后再恢复应用。最近 7 天的备份默认保存在
+项目目录下的 `backups/memory-daily/`（已被 git 和 Docker 构建忽略），可用
+`--backup-dir` 或环境变量 `MEMORY_BACKUP_DIR` 改到其他位置。
 
 ## 测试
 
