@@ -1968,6 +1968,9 @@
               >
                 今日待办事项
               </button>
+              <button class="choose-image" id="diary-button" type="button">
+                写今日日记
+              </button>
               <span class="hint">支持粘贴图片、拖入文件，单个附件最大 100 MB</span>
             </div>
             <div class="counter" id="counter">0 B / 200 KB</div>
@@ -2097,6 +2100,23 @@
       </div>
     </dialog>
 
+    <template id="diary-template"># 日记｜{{date}} {{weekday}}
+心情/能量：😊 /5｜⚡ /5
+
+## 1. 今日事实
+- #生活：{{cursor}}
+- #工作：
+- #其他：
+
+## 2. 今日感受
+-&#32;
+
+## 3. 今日思考
+-&#32;
+
+## 4. 明日计划
+- [ ]&#32;</template>
+
     <script>
       const MAX_BYTES = 200 * 1024;
       const MAX_IMAGE_TEXT_BYTES = 12 * 1024;
@@ -2126,6 +2146,8 @@
       const chooseImage = document.querySelector("#choose-image");
       const quickCamera = document.querySelector("#quick-camera");
       const todoModeButton = document.querySelector("#todo-mode-button");
+      const diaryButton = document.querySelector("#diary-button");
+      const diaryTemplate = document.querySelector("#diary-template");
       const imageInput = document.querySelector("#image-input");
       const pendingAttachmentPanel = document.querySelector(
         "#pending-attachment",
@@ -4196,7 +4218,7 @@
         const visibleEntries = entries.filter(matchesSearch);
         clearButton.hidden = Boolean(searchQuery());
         history.replaceChildren();
-        entryCount.textContent = searchQuery() ? `${visibleEntries.length} 条匹配` : (entries.length ? `${entries.length} / 100 条` : "0 条");
+        entryCount.textContent = searchQuery() ? `${visibleEntries.length} 条匹配` : `${entries.length} 条`;
         clearButton.disabled = entries.length === 0;
 
         if (!visibleEntries.length) {
@@ -4838,6 +4860,39 @@
         filePickerPosition = null;
       }
 
+      function renderDiaryTemplate(date = new Date()) {
+        const pad = (value) => String(value).padStart(2, "0");
+        const values = {
+          date: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+          weekday: `周${"日一二三四五六"[date.getDay()]}`,
+        };
+        const text = diaryTemplate.content.textContent
+          .replace(/\{\{(date|weekday)\}\}/g, (_, key) => values[key]);
+        const cursor = text.indexOf("{{cursor}}");
+        return {
+          text: text.replace("{{cursor}}", ""),
+          cursor: cursor < 0 ? text.length : cursor,
+        };
+      }
+
+      function fillDiaryTemplate() {
+        const { content, images } = readDraft();
+        if (
+          (content.trim() || images.length || pendingAttachment) &&
+          !window.confirm("用日记模板替换当前输入内容吗？")
+        ) {
+          return;
+        }
+        if (todoMode && !setTodoMode(false)) return;
+        const { text, cursor } = renderDiaryTemplate();
+        clearEditor();
+        const segment = createDocTextSegment(text);
+        editor.append(segment);
+        setDocCaret(segment, cursor);
+        rememberCaret();
+        updateCounter();
+      }
+
       function appendPlainText(parent, text) {
         if (!text) return { firstNode: null, lastNode: null };
         const textNode = document.createTextNode(text);
@@ -5403,6 +5458,7 @@
       });
       saveButton.addEventListener("click", saveEntry);
       todoModeButton.addEventListener("click", () => setTodoMode(!todoMode));
+      diaryButton.addEventListener("click", fillDiaryTemplate);
       clearButton.addEventListener("click", clearEntries);
       removeAttachment.addEventListener("click", () =>
         removePendingAttachment(),

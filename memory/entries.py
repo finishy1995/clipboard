@@ -19,7 +19,6 @@ class EntryService:
 
     def insert(self, doc):
         self.repo.insert(doc)
-        self.unlink(self.repo.prune(doc['id']))
         return public_entry(doc)
 
     def create(self, payload):

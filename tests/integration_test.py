@@ -892,15 +892,16 @@ def main() -> None:
             )
             entries = server.json_call("/api/entries")["entries"]
             assert len(entries) == 100
+            assert server.db.entries.count_documents({}) == 101
             assert all(
                 item["id"] != old_image["id"]
                 for item in entries
             )
-            server.call(
-                f"/api/images/{old_image['id']}",
-                expected=404,
+            downloaded, _ = server.call(
+                f"/api/images/{old_image['id']}"
             )
-            assert not list((root / "uploads").iterdir())
+            assert downloaded == images["test.png"][1]
+            assert list((root / "uploads").iterdir())
 
             server.json_call("/api/entries", "DELETE")
             persisted = server.upload(
@@ -925,14 +926,14 @@ def main() -> None:
             assert downloaded == images["test.webp"][1]
 
             server.json_call("/api/entries", "DELETE")
-            pruned_todo = server.json_call(
+            kept_todo = server.json_call(
                 "/api/entries",
                 "POST",
-                {"type": "todo", "items": ["达到上限后删除"]},
+                {"type": "todo", "items": ["超过显示数量后仍保留"]},
                 201,
             )["entry"]
             server.json_call(
-                f"/api/entries/{pruned_todo['id']}",
+                f"/api/entries/{kept_todo['id']}",
                 "PATCH",
                 {"pinned": True},
             )
@@ -945,7 +946,8 @@ def main() -> None:
                 )
             retained_entries = server.json_call("/api/entries")["entries"]
             assert len(retained_entries) == 100
-            assert retained_entries[0]["id"] == pruned_todo["id"]
+            assert server.db.entries.count_documents({}) == 101
+            assert retained_entries[0]["id"] == kept_todo["id"]
             assert retained_entries[0]["pinned"] is True
             assert sum(len(d.get('items', [])) for d in server.db.entries.find({})) == 1
             entry_ids = [d['id'] for d in server.db.entries.find({}).sort('id', 1)]
@@ -960,15 +962,14 @@ def main() -> None:
             )["entry"]
             after_all_pinned = server.json_call("/api/entries")["entries"]
             assert len(after_all_pinned) == 100
-            assert any(
-                entry["id"] == newcomer["id"]
-                for entry in after_all_pinned
-            )
+            assert server.db.entries.count_documents({}) == 102
+            assert server.db.entries.find_one({'_id': newcomer['id']}) is not None
+            assert server.db.entries.find_one({'_id': oldest_pinned_id}) is not None
             assert all(
                 entry["id"] != oldest_pinned_id
                 for entry in after_all_pinned
             )
-            assert sum(len(d.get('items', [])) for d in server.db.entries.find({})) == 0
+            assert sum(len(d.get('items', [])) for d in server.db.entries.find({})) == 1
             print(
                 json.dumps(
                     {
@@ -976,7 +977,8 @@ def main() -> None:
                         "attachments": "100 MB chunked",
                         "clear_all": "records and pending uploads",
                         "validation": "ok",
-                        "combined_retention": 100,
+                        "display_limit": 100,
+                        "overflow_retention": "kept",
                         "restart_persistence": "ok",
                         "pwa": "installable shell-only cache",
                     },
