@@ -26,8 +26,8 @@ def backup(destination):
         try:
             if running:run('docker','stop','-t','30','lan-clipboard-8016',stdout=subprocess.DEVNULL)
             with (working/'memory.archive.gz').open('wb') as f:
-                run('docker','exec','mongodb','sh','-c',
-                    'exec mongodump --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --db memory --dumpDbUsersAndRoles --archive --gzip',
+                run('docker','exec','mongo80','sh','-c',
+                    'exec mongodump --username "root" --password "123456" --authenticationDatabase admin --db memory --dumpDbUsersAndRoles --archive --gzip',
                     stdout=f,stderr=subprocess.PIPE)
             # hot/ holds MVP files; uploads/ is the read-only v51 source kept for migration and rollback.
             with (working/'files.tar.gz').open('wb') as f:
