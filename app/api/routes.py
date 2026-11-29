@@ -1,0 +1,180 @@
+"""REST routes. Handlers only parse requests; the services own all storage logic."""
+from __future__ import annotations
+
+import json
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.datastructures import UploadFile
+
+from ..core import ApiError, require
+from .deps import require_token
+
+router = APIRouter(prefix='/api', dependencies=[Depends(require_token)])
+
+MAX_JSON_BYTES = 1024 * 1024
+INLINE_TYPES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/heic', 'image/avif',
+                'video/mp4', 'video/quicktime', 'video/webm', 'audio/mpeg', 'audio/mp4', 'audio/wav',
+                'application/pdf', 'text/plain'}
+
+
+def content_length(request: Request) -> int | None:
+    raw = request.headers.get('content-length')
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ApiError(400, '请求长度无效')
+
+
+async def read_json(request: Request) -> dict:
+    length = content_length(request)
+    require(length is None or length <= MAX_JSON_BYTES, '请求内容过大', 413)
+    body = await request.body()
+    require(len(body) <= MAX_JSON_BYTES, '请求内容过大', 413)
+    try:
+        payload = json.loads(body or b'{}')
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ApiError(400, '请求格式无效')
+    require(isinstance(payload, dict), '请求格式无效')
+    return payload
+
+
+# ===== 记录 =====
+
+@router.post('/ingest', summary='记录一条：文字和/或文件', status_code=201)
+async def ingest(request: Request):
+    state = request.app.state
+    key = request.headers.get('idempotency-key')
+    content_type = request.headers.get('content-type', '')
+    if content_type.startswith('multipart/form-data'):
+        settings = state.settings
+        length = content_length(request)
+        limit = settings.max_files_per_entry * settings.max_file_bytes + MAX_JSON_BYTES
+        require(length is None or length <= limit, '请求内容过大', 413)
+        form = await request.form(max_files=settings.max_files_per_entry + 1)
+        try:
+            content = form.get('content')
+            require(content is None or isinstance(content, str), 'content 必须是文本字段')
+            uploads = [f for f in form.getlist('files') if isinstance(f, UploadFile)]
+            require(len(uploads) <= settings.max_files_per_entry,
+                    f'每条记录最多 {settings.max_files_per_entry} 个文件', 413)
+            doc, created = await run_in_threadpool(
+                _ingest_multipart, state, content, uploads, form.get('capturedAt'), key)
+        finally:
+            await form.close()
+    else:
+        payload = await read_json(request)
+        doc, created = await run_in_threadpool(
+            state.ingest.ingest, payload.get('content'), payload.get('fileIds'),
+            captured_at=payload.get('capturedAt'), key=key,
+            channel=_channel(request, payload), kind=_kind(request))
+    body = {'document': state.documents.public([doc])[0]}
+    return JSONResponse(body, status_code=201 if created else 200)
+
+
+def _channel(request: Request, payload: dict) -> str:
+    channel = payload.get('channel') if isinstance(payload.get('channel'), str) else None
+    return (channel or ('web' if request.headers.get('x-memory-client') == 'web' else 'api'))[:40]
+
+
+def _kind(request: Request) -> str:
+    return 'manual' if request.headers.get('x-memory-client') == 'web' else 'api'
+
+
+def _ingest_multipart(state, content, uploads, captured_at, key):
+    service = state.ingest
+    key = service.check_key(key)
+    if (found := service.existing(key)) is not None:
+        return found, False
+    file_ids = [service.store_stream(f.file, f.filename, f.content_type) for f in uploads]
+    return service.ingest(content, file_ids, captured_at=captured_at, key=key, channel='api', kind='api')
+
+
+# ===== 分片上传 =====
+
+@router.post('/uploads', status_code=201, summary='创建上传会话')
+async def create_upload(request: Request):
+    payload = await read_json(request)
+    return await run_in_threadpool(request.app.state.uploads.create, payload)
+
+
+@router.head('/uploads/{upload_id}', summary='查询已接收字节数')
+def upload_offset(upload_id: str, request: Request):
+    info = request.app.state.uploads.offset(upload_id)
+    return Response(headers={'Upload-Offset': str(info['received']), 'Upload-Length': str(info['total']),
+                             'Cache-Control': 'no-store'})
+
+
+@router.get('/uploads/{upload_id}', summary='查询上传进度')
+def upload_status(upload_id: str, request: Request):
+    return request.app.state.uploads.offset(upload_id)
+
+
+@router.patch('/uploads/{upload_id}', summary='按 offset 追加分片')
+async def append_upload(upload_id: str, request: Request):
+    try:
+        offset = int(request.headers.get('upload-offset', ''))
+    except ValueError:
+        raise ApiError(400, '缺少有效的 Upload-Offset')
+    limit = request.app.state.settings.chunk_bytes
+    length = content_length(request)
+    require(length is None or length <= limit, f'分片不能超过 {limit // (1024 * 1024)} MB', 413)
+    data = await request.body()
+    return await run_in_threadpool(request.app.state.uploads.append, upload_id, offset, data)
+
+
+@router.post('/uploads/{upload_id}/complete', summary='完成上传，返回文件信息')
+def complete_upload(upload_id: str, request: Request):
+    return {'file': request.app.state.uploads.complete(upload_id)}
+
+
+@router.delete('/uploads/{upload_id}', summary='取消上传')
+def cancel_upload(upload_id: str, request: Request):
+    return request.app.state.uploads.cancel(upload_id)
+
+
+# ===== 读取 =====
+
+@router.get('/documents', summary='记录列表与搜索')
+def list_documents(request: Request, q: str = '', limit: int | None = None):
+    return {'documents': request.app.state.documents.list(q, limit)}
+
+
+@router.get('/documents/{doc_id}', summary='单条记录')
+def get_document(doc_id: str, request: Request):
+    return {'document': request.app.state.documents.get(doc_id)}
+
+
+@router.patch('/documents/{doc_id}/pin', summary='置顶或取消置顶')
+async def pin_document(doc_id: str, request: Request):
+    payload = await read_json(request)
+    doc = await run_in_threadpool(request.app.state.documents.pin, doc_id, payload.get('pinned'))
+    return {'document': doc}
+
+
+@router.get('/timeline', summary='某一天的记录')
+def timeline(request: Request, date: str):
+    return {'documents': request.app.state.documents.timeline(date)}
+
+
+@router.get('/files/{file_id}/content', summary='读取文件，支持 Range')
+def file_content(file_id: str, request: Request, download: bool = False):
+    state = request.app.state
+    row = state.db.files.find_one({'_id': file_id, 'state': 'committed'})
+    require(row is not None and row.get('docId'), '文件不存在', 404)
+    path = state.store.final_path(file_id)
+    require(path.is_file(), '文件不存在', 404)
+    mime = row['mimeType']
+    disposition = 'inline' if not download and mime in INLINE_TYPES else 'attachment'
+    headers = {
+        'Content-Disposition': f"{disposition}; filename*=UTF-8''{quote(row['originalName'], safe='')}",
+        'Cache-Control': 'private, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+        'ETag': f'"{row["sha256"]}"',
+    }
+    return FileResponse(path, media_type=mime, headers=headers)

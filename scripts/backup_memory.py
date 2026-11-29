@@ -29,12 +29,13 @@ def backup(destination):
                 run('docker','exec','mongodb','sh','-c',
                     'exec mongodump --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --db memory --dumpDbUsersAndRoles --archive --gzip',
                     stdout=f,stderr=subprocess.PIPE)
-            with (working/'uploads.tar.gz').open('wb') as f:
+            # hot/ holds MVP files; uploads/ is the read-only v51 source kept for migration and rollback.
+            with (working/'files.tar.gz').open('wb') as f:
                 run('docker','run','--rm','--network','none','-v','lan-clipboard-8016-data:/legacy:ro','python:3.13-alpine',
-                    'tar','czf','-','-C','/legacy','uploads',stdout=f)
-            with tarfile.open(working/'uploads.tar.gz') as tar: tar.getmembers()
+                    'sh','-c','cd /legacy && exec tar czf - $(ls -d uploads hot 2>/dev/null)',stdout=f)
+            with tarfile.open(working/'files.tar.gz') as tar: tar.getmembers()
             checks={}
-            for name in ('memory.archive.gz','uploads.tar.gz'):
+            for name in ('memory.archive.gz','files.tar.gz'):
                 h=hashlib.sha256()
                 with (working/name).open('rb') as f:
                     for block in iter(lambda:f.read(1024*1024),b''):h.update(block)

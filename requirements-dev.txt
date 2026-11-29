@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest==9.2.0
+pytest-cov==7.1.0
+httpx2==2.16.2
+mongomock==4.3.0

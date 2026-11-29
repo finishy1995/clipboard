@@ -1,0 +1,46 @@
+"""Shared primitives: errors, ids, timestamps."""
+from __future__ import annotations
+
+import secrets
+import time
+from datetime import datetime, timezone
+
+_CROCKFORD = '0123456789abcdefghjkmnpqrstvwxyz'
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str, **extra):
+        super().__init__(message)
+        self.status, self.message, self.extra = status, message, extra
+
+
+def require(condition: object, message: str, status: int = 400) -> None:
+    if not condition:
+        raise ApiError(status, message)
+
+
+def utcnow() -> datetime:
+    # Mongo stores millisecond precision; truncate so round-trips compare equal.
+    now = datetime.now(timezone.utc)
+    return now.replace(microsecond=now.microsecond // 1000 * 1000)
+
+
+def iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
+def _encode(number: int, length: int) -> str:
+    chars = []
+    for _ in range(length):
+        number, rest = divmod(number, 32)
+        chars.append(_CROCKFORD[rest])
+    return ''.join(reversed(chars))
+
+
+def new_id(prefix: str) -> str:
+    """ULID-style id: 48-bit millisecond time + 80 random bits, lexicographically time-ordered."""
+    return f'{prefix}_{_encode(int(time.time() * 1000), 10)}{_encode(secrets.randbits(80), 16)}'

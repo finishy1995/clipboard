@@ -1,6 +1,6 @@
-const CACHE_NAME = "memory-shell-v51";
+const CACHE_NAME = "memory-shell-v52";
 const APP_SHELL = [
-  "/?app=v51",
+  "/?app=v52",
   "/manifest.webmanifest",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
@@ -58,11 +58,11 @@ self.addEventListener("fetch", (event) => {
             const copy = response.clone();
             caches
               .open(CACHE_NAME)
-                .then((cache) => cache.put("/?app=v51", copy));
+                .then((cache) => cache.put("/?app=v52", copy));
           }
           return response;
         })
-        .catch(() => caches.match("/?app=v51")),
+        .catch(() => caches.match("/?app=v52")),
     );
     return;
   }

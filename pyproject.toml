@@ -1,0 +1,15 @@
+[project]
+name = "memory"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q -m 'not integration'"
+markers = [
+    "integration: needs a real MongoDB via TEST_MONGO_URI (run with -m integration)",
+]
+
+[tool.coverage.run]
+source = ["app", "scripts"]

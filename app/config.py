@@ -1,0 +1,47 @@
+"""Runtime settings, read once from environment variables."""
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+MB = 1024 * 1024
+
+
+def _int(name: str, default: int) -> int:
+    return int(os.environ.get(name, str(default)))
+
+
+def _token_hashes(raw: str) -> frozenset[str]:
+    tokens = [t.strip() for t in raw.split(',') if t.strip()]
+    return frozenset(hashlib.sha256(t.encode()).hexdigest() for t in tokens)
+
+
+@dataclass(frozen=True)
+class Settings:
+    mongo_uri: str = ''
+    hot_root: Path = Path('/data/hot/files')
+    static_dir: Path = Path(__file__).resolve().parents[1] / 'static'
+    max_file_bytes: int = 100 * MB
+    max_files_per_entry: int = 20
+    max_content_bytes: int = 200 * 1024
+    chunk_bytes: int = 8 * MB
+    upload_session_ttl_hours: int = 24
+    list_limit: int = 100
+    timezone: str = 'Asia/Shanghai'
+    hot_disk_min_free_bytes: int = 1024 * MB
+    api_token_hashes: frozenset[str] = field(default_factory=frozenset)
+
+    @classmethod
+    def from_env(cls) -> 'Settings':
+        return cls(
+            mongo_uri=os.environ.get('MONGO_URI', ''),
+            hot_root=Path(os.environ.get('HOT_ROOT', '/data/hot/files')),
+            max_file_bytes=_int('MAX_FILE_MB', 100) * MB,
+            max_files_per_entry=_int('MAX_FILES_PER_ENTRY', 20),
+            upload_session_ttl_hours=_int('UPLOAD_SESSION_TTL_HOURS', 24),
+            timezone=os.environ.get('TIMEZONE', 'Asia/Shanghai'),
+            hot_disk_min_free_bytes=_int('HOT_DISK_MIN_FREE_MB', 1024) * MB,
+            api_token_hashes=_token_hashes(os.environ.get('API_TOKENS', '')),
+        )
