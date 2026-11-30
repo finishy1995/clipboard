@@ -20,9 +20,13 @@
 - “写今日日记”按 `static/index.html` 中的 `<template id="diary-template">` 填入文字块：
   `{{date}}`、`{{weekday}}` 自动替换，`{{cursor}}` 为光标位置。
 - “快速拍照上传”用后置摄像头拍一张 JPEG（最长边 1280 px），与当前文字一起立即保存。
-- 列表先显示置顶记录，再按记录时间倒序，最多 100 条；搜索文字和文件名，多个关键词须全部命中并高亮。
+- 列表先显示置顶记录，再按最后修改时间倒序（未编辑过的就是记录时间），最多 100 条；搜索文字和文件名，多个关键词须全部命中并高亮。
 - PNG、JPEG、WebP、GIF、AVIF 显示缩略图，可全屏缩放拖动；其他文件显示名称、大小和下载链接。
-- 记录不可编辑、不可删除，置顶是唯一可变状态。未完成的上传和未挂到记录的文件 24 小时后清理。
+- 每条记录有“编辑”按钮，可在卡片里直接修改文字（文件块不变），⌘／Ctrl＋回车保存。保存时不覆盖原内容，
+  而是生成新版本，旧版本完整保留；文字没变时不生成版本。编辑后的记录排到最新栏最前，时间线仍按最初的记录时间归日期。
+- 编辑过的记录多一个“历史”按钮，打开全屏页面查看所有版本的时间和文字。每个旧版本底部有不显眼的“恢复为此版本”，
+  确认后用旧文字生成新版本，旧版本本身不变。全部版本永久保留。
+- 记录不可删除；可变状态只有置顶和版本切换。未完成的上传和未挂到记录的文件 24 小时后清理。
 - PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存用户内容。
 
 本版不做：理解、冷热分层、备份 worker、连接器、每日回顾等可选 worker，以及 NAS、App、CLI。
@@ -38,9 +42,9 @@
 | --- | --- |
 | `app/main.py` | 应用工厂、错误映射（503/507）、静态资源与安全响应头 |
 | `app/api/routes.py` | REST 路由，只做参数解析 |
-| `app/services/ingest.py` | 唯一写入路径：文件与元数据都提交后才返回成功，支持 `Idempotency-Key` |
+| `app/services/ingest.py` | 唯一写入路径：新建记录、编辑与回滚生成新版本；文件与元数据都提交后才返回成功，支持 `Idempotency-Key` |
 | `app/services/uploads.py` | 分片上传会话与过期清理 |
-| `app/services/documents.py` | 列表、搜索、时间线、置顶 |
+| `app/services/documents.py` | 列表、搜索、时间线、历史版本、置顶 |
 | `app/filestore.py` | 热层文件：先写 `.tmp`、边写边算 sha256、fsync 后原子 rename |
 | `app/db.py`、`app/config.py` | MongoDB 索引、环境变量 |
 | `static/index.html` | 单页界面，包含全部 CSS 与 JavaScript |
@@ -52,6 +56,21 @@
 数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）；
 文件字节只存在数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
 v51 遗留的 `entries` 集合和 `/data/uploads` 只供迁移和回退读取。
+
+### 版本
+
+`documents` 里每个文档是一条记录的一个版本，同一记录的版本共享 `rootId`（第一个版本的 `_id`，也是接口里的记录 `id`），
+`version` 从 1 递增，`previousVersionId` 指向上一版本，回滚生成的版本另记 `restoredFromVersionId`。
+`status` 为 `active`（当前版本）、`superseded`（历史版本）或 `pending`（切换中）；`revisedAt` 是列表排序时间。
+
+- 部分唯一索引 `active_per_root`（`rootId`，仅 `status: 'active'`）保证每条记录只有一个当前版本；
+  唯一索引 `root_version`（`rootId + version`）保证基于同一版本的并发编辑只有一个成功，其余返回 409。
+- 编辑顺序：插入 `pending` 新版本 → 旧版本改为 `superseded` → 新版本改为 `active`。不依赖事务；进程中途退出留下的
+  `pending` 会在启动时和该记录下次编辑前补完。切换的几毫秒内这条记录可能暂时查不到。
+- 列表、搜索、时间线、详情都只查 `status: 'active'`，排序用的 `active_timeline`、`active_captured` 是只含当前版本的部分索引，
+  历史版本再多也不影响这些查询。
+- 启动时自动给没有版本字段的旧文档补上 `rootId=_id`、`version=1`、`revisedAt=capturedAt`，并删除旧索引
+  `timeline_pinned`、`captured_at`。
 
 ## REST API
 
@@ -68,9 +87,12 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供迁移和回退读取。
 | `DELETE /api/uploads/{id}` | 取消未完成的上传 |
 | `GET /api/documents?q=&limit=` | 列表与搜索（置顶在前，默认 100 条） |
 | `GET /api/documents?section=pinned&q=` | 全部置顶记录，按置顶时间倒序 |
-| `GET /api/documents?section=latest&q=&limit=20&before=` | 未置顶记录按时间倒序分页，返回 `{documents, nextCursor}`；把 `nextCursor` 作为 `before` 取下一页，为 `null` 时没有更多 |
-| `GET /api/documents/{id}` | 单条记录 |
-| `PATCH /api/documents/{id}/pin` | `{pinned: true/false}` |
+| `GET /api/documents?section=latest&q=&limit=20&before=` | 未置顶记录按最后修改时间倒序分页，返回 `{documents, nextCursor}`；把 `nextCursor` 作为 `before` 取下一页，为 `null` 时没有更多 |
+| `GET /api/documents/{id}` | 单条记录的当前版本 |
+| `POST /api/documents/{id}/versions` | 编辑：`{content, baseVersionId}`，可带 `Idempotency-Key`。生成新版本返回 201；文字没变或重放返回 200；`baseVersionId` 已不是当前版本返回 409 |
+| `GET /api/documents/{id}/versions` | 全部版本，最新在前，带 `current`、`restoredFromVersion` |
+| `POST /api/documents/{id}/versions/{versionId}/restore` | 回滚：`{baseVersionId}`，用该版本的文字生成新版本 |
+| `PATCH /api/documents/{id}/pin` | `{pinned: true/false}`，置顶状态跟随记录，编辑后保留 |
 | `GET /api/timeline?date=YYYY-MM-DD` | 某一天（按 `TIMEZONE`）的记录 |
 | `GET /api/files/{id}/content[?download=1]` | 读取文件，支持 Range |
 | `GET /health`、`GET /api/health/storage` | 健康检查（无需 Token） |
@@ -83,8 +105,10 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
   https://memory.finishy1995.win/api/ingest
 ```
 
+记录对外的 `id` 始终是 `rootId`，编辑后不变；每个版本另有 `versionId`、`version`，编辑过的记录带 `editedAt`。
+
 网页的“我的记忆”分为置顶栏和最新栏，两栏独立加载，且在输入区显示之后才开始加载，不影响记录。最新栏每页 20 条，
-按 `(capturedAt, _id)` 做 `$lt` 键集分页，复用 `timeline_pinned` 索引，不用 `skip` 也不计总数，翻到深页也不变慢。
+按 `(revisedAt, _id)` 做 `$lt` 键集分页，复用 `active_timeline` 索引，不用 `skip` 也不计总数，翻到深页也不变慢。
 
 错误统一返回 `{"error": "..."}`；数据库不可用返回 503，磁盘写满返回 507，不会返回假成功。
 重试时带同一个 `Idempotency-Key` 只会产生一条记录。

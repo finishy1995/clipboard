@@ -1,4 +1,7 @@
-"""Reading documents: list, search, timeline, pin. Original content is never modified here."""
+"""Reading documents: list, search, timeline, version history, pin. Original content is never modified here.
+
+Only the active version of a record is visible to normal reads; older versions are reachable via `versions()`.
+"""
 from __future__ import annotations
 
 import re
@@ -12,18 +15,18 @@ from ..config import Settings
 from ..core import ApiError, iso, require, utcnow
 from .uploads import public_file
 
-SORT = [('pinnedAt', DESCENDING), ('capturedAt', DESCENDING), ('_id', DESCENDING)]
-# With pinnedAt fixed to null, this sort is a suffix of the `timeline_pinned` index, so no in-memory sort.
-LATEST_SORT = [('capturedAt', DESCENDING), ('_id', DESCENDING)]
+SORT = [('pinnedAt', DESCENDING), ('revisedAt', DESCENDING), ('_id', DESCENDING)]
+# With pinnedAt fixed to null, this sort is a suffix of the `active_timeline` index, so no in-memory sort.
+LATEST_SORT = [('revisedAt', DESCENDING), ('_id', DESCENDING)]
 PAGE_SIZE = 20
 PINNED_LIMIT = 500
 
 
 def parse_cursor(cursor: str) -> tuple[datetime, str]:
-    captured, sep, doc_id = cursor.partition('|')
+    revised, sep, doc_id = cursor.partition('|')
     require(sep and doc_id, '翻页参数无效')
     try:
-        value = datetime.fromisoformat(captured.replace('Z', '+00:00'))
+        value = datetime.fromisoformat(revised.replace('Z', '+00:00'))
     except ValueError:
         raise ApiError(400, '翻页参数无效')
     require(value.tzinfo is not None, '翻页参数无效')
@@ -39,22 +42,41 @@ class DocumentService:
         files = {f['_id']: f for f in self.files.find({'_id': {'$in': ids}})} if ids else {}
         result = []
         for d in docs:
+            version = d.get('version', 1)
             result.append({
-                'id': d['_id'],
+                'id': d.get('rootId', d['_id']),
+                'versionId': d['_id'],
+                'version': version,
                 'content': d.get('content') or '',
                 'files': [public_file(files[fid]) for fid in d.get('fileIds', []) if fid in files],
                 'capturedAt': iso(d.get('capturedAt')),
                 'createdAt': iso(d.get('createdAt')),
+                'editedAt': iso(d.get('createdAt')) if version > 1 else None,
                 'pinned': d.get('pinnedAt') is not None,
                 'pinnedAt': iso(d.get('pinnedAt')),
                 'source': {k: d.get('source', {}).get(k) for k in ('kind', 'channel')},
             })
         return result
 
-    def get(self, doc_id: str) -> dict:
-        doc = self.documents.find_one({'_id': doc_id, 'status': 'active'})
+    def _active(self, doc_id: str) -> dict:
+        doc = self.documents.find_one({'rootId': doc_id, 'status': 'active'})
         require(doc is not None, '这条记录不存在', 404)
-        return self.public([doc])[0]
+        return doc
+
+    def get(self, doc_id: str) -> dict:
+        return self.public([self._active(doc_id)])[0]
+
+    def versions(self, doc_id: str) -> list[dict]:
+        """Every version of a record, newest first. Superseded versions are only ever exposed here."""
+        docs = list(self.documents.find({'rootId': doc_id, 'status': {'$in': ['active', 'superseded']}})
+                    .sort('version', DESCENDING))
+        require(docs, '这条记录不存在', 404)
+        numbers = {d['_id']: d.get('version') for d in docs}
+        result = []
+        for doc, item in zip(docs, self.public(docs)):
+            result.append(item | {'current': doc['status'] == 'active',
+                                  'restoredFromVersion': numbers.get(doc.get('restoredFromVersionId'))})
+        return result
 
     @staticmethod
     def _filters(query: str) -> list[dict]:
@@ -77,18 +99,18 @@ class DocumentService:
         return self.public(list(docs.limit(PINNED_LIMIT)))
 
     def latest_page(self, query: str = '', limit: int | None = None, before: str | None = None) -> dict:
-        """Unpinned documents newest first, keyset-paginated on (capturedAt, _id) so deep pages stay cheap."""
+        """Unpinned documents most recently revised first, keyset-paginated on (revisedAt, _id)."""
         limit = min(limit or PAGE_SIZE, 100)
         require(limit > 0, '每页条数必须大于 0')
         filters = self._filters(query) + [{'pinnedAt': None}]
         if before:
-            captured, doc_id = parse_cursor(before)
-            filters.append({'$or': [{'capturedAt': {'$lt': captured}},
-                                    {'capturedAt': captured, '_id': {'$lt': doc_id}}]})
+            revised, doc_id = parse_cursor(before)
+            filters.append({'$or': [{'revisedAt': {'$lt': revised}},
+                                    {'revisedAt': revised, '_id': {'$lt': doc_id}}]})
         docs = list(self.documents.find({'$and': filters}).sort(LATEST_SORT).limit(limit + 1))
         has_next = len(docs) > limit
         docs = docs[:limit]
-        cursor = f"{iso(docs[-1]['capturedAt'])}|{docs[-1]['_id']}" if has_next else None
+        cursor = f"{iso(docs[-1]['revisedAt'])}|{docs[-1]['_id']}" if has_next else None
         return {'documents': self.public(docs), 'nextCursor': cursor}
 
     def timeline(self, day: str) -> list[dict]:
@@ -104,11 +126,12 @@ class DocumentService:
 
     def pin(self, doc_id: str, pinned: object) -> dict:
         require(type(pinned) is bool, '置顶状态必须为布尔值')
-        current = self.documents.find_one({'_id': doc_id, 'status': 'active'})
-        require(current is not None, '这条记录不存在', 404)
+        current = self._active(doc_id)
         if pinned and current.get('pinnedAt') is not None:
             return self.public([current])[0]
         doc = self.documents.find_one_and_update(
-            {'_id': doc_id}, {'$set': {'pinnedAt': utcnow() if pinned else None, 'updatedAt': utcnow()}},
+            {'_id': current['_id'], 'status': 'active'},
+            {'$set': {'pinnedAt': utcnow() if pinned else None, 'updatedAt': utcnow()}},
             return_document=ReturnDocument.AFTER)
+        require(doc is not None, '这条记忆已在别处修改，请刷新后重试', 409)
         return self.public([doc])[0]

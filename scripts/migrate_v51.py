@@ -118,6 +118,7 @@ def migrate(source, target, store: FileStore, uploads: Path, dry_run: bool = Fal
             _id=did, title=None, contentType='text/plain', content=legacy_content(entry), fileIds=file_ids,
             fileNames=names, capturedAt=created, createdAt=created, updatedAt=utcnow(), lastAccessedAt=None,
             pinnedAt=parse_time(entry.get('pinned_at')), status='active',
+            rootId=did, version=1, previousVersionId=None, revisedAt=created,
             source=dict(kind='import', channel=CHANNEL, clientRequestId=None),
             legacy=dict(id=entry_id, entryType=entry.get('entry_type', 'text'),
                         updatedAt=parse_time(entry.get('updated_at'))),

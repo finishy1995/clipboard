@@ -61,6 +61,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         state.uploads = UploadService(state.db, state.store, settings)
         state.ingest = IngestService(state.db, state.store, state.uploads, settings)
         state.documents = DocumentService(state.db, settings)
+        state.ingest.finish_pending()
         state.uploads.expire()
         yield
         if db is None:

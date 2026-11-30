@@ -1294,6 +1294,45 @@
       .attachment-card .file-info { flex: 1; min-width: 0; }
       .attachment-card .secondary-link { flex: none; }
       .pin-badge { background: rgba(255, 199, 0, 0.22); color: #7a5600; }
+      .meta-left { flex-wrap: wrap; row-gap: 4px; }
+      .edited-at { color: var(--muted); font-size: 12px; }
+      .entry-editor { display: grid; gap: 10px; padding: 14px; }
+      .entry-editor .rich-editor { width: 100%; min-height: 160px; }
+      .entry-editor-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+      .entry-editor-footer .counter { margin-right: auto; }
+      .entry-editor-footer .primary { min-height: 36px; padding: 7px 16px; font-size: 13px; font-weight: 720; cursor: pointer; }
+      .version-page {
+        position: fixed; inset: 0; width: 100%; height: 100%; height: 100dvh; max-width: none; max-height: none;
+        margin: 0; padding: 0; overflow: hidden auto; overscroll-behavior: contain; border: 0;
+        background: linear-gradient(155deg, #f8fbff 0%, #edf2f7 48%, #f4f0fa 100%); color: var(--ink);
+      }
+      .version-page:not([open]) { display: none; }
+      .version-page::backdrop { background: rgba(225, 231, 239, 0.8); }
+      .version-header {
+        position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 12px;
+        padding: max(14px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 12px max(16px, env(safe-area-inset-left));
+        background: rgba(248, 251, 255, 0.82); border-bottom: 1px solid rgba(255, 255, 255, 0.8);
+        -webkit-backdrop-filter: blur(22px) saturate(170%); backdrop-filter: blur(22px) saturate(170%);
+      }
+      .version-header h2 { margin: 0; font-size: 20px; }
+      .version-list {
+        display: grid; gap: 14px; width: 100%; max-width: 820px; margin: 0 auto;
+        padding: 16px max(16px, env(safe-area-inset-right)) max(32px, calc(20px + env(safe-area-inset-bottom))) max(16px, env(safe-area-inset-left));
+      }
+      .current-badge { background: rgba(48, 209, 88, 0.16); color: #146c2e; }
+      .version-note { color: var(--muted); font-size: 12px; }
+      .version-empty-text { margin: 0; padding: 18px; color: var(--muted); font-size: 13px; }
+      .version-footer { display: flex; justify-content: flex-end; padding: 0 14px 10px; }
+      .restore-link {
+        padding: 6px 2px; border: 0; background: none; color: var(--muted); cursor: pointer;
+        font-size: 12px; text-decoration: underline; text-underline-offset: 3px;
+      }
+      .restore-link:hover { color: #1267bd; }
+      .restore-link:disabled { cursor: default; opacity: 0.5; }
+      @media (max-width: 640px) {
+        .entry-editor-footer .secondary, .entry-editor-footer .primary { width: auto; min-height: 44px; }
+        .restore-link { min-height: 44px; }
+      }
       @media (max-width: 640px) {
         .composer-tools { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
         .composer-tools .choose-image { min-height: 40px; padding: 6px 3px; font-size: 11px; white-space: nowrap; }
@@ -1471,6 +1510,15 @@
       </div>
     </dialog>
 
+    <dialog class="version-page" id="version-page" aria-labelledby="version-title">
+      <div class="version-header">
+        <button class="secondary" id="version-back" type="button">返回</button>
+        <h2 id="version-title">历史版本</h2>
+        <span class="count" id="version-count"></span>
+      </div>
+      <div class="version-list" id="version-list"></div>
+    </dialog>
+
     <template id="diary-template"># 日记｜{{date}} {{weekday}}
 心情/能量：😊 /5｜⚡ /5
 
@@ -1542,6 +1590,10 @@
       const closeInstallHelp = $("#close-install-help");
       const searchInput = $("#memory-search");
       const clearSearch = $("#clear-search");
+      const versionPage = $("#version-page");
+      const versionBack = $("#version-back");
+      const versionCount = $("#version-count");
+      const versionList = $("#version-list");
       const encoder = new TextEncoder();
 
       const PAGE_SIZE = 20;
@@ -1561,6 +1613,9 @@
       let cameraStream = null;
       let reloadingForServiceWorker = false;
       let searchTimer, searchComposing = false;
+      // The list is re-rendered on every refresh, so the inline editor's text lives here, not in the DOM.
+      let editing = null;
+      let versionState = null, versionRequestSequence = 0;
 
       function byteLength(text) {
         return encoder.encode(text).length;
@@ -1961,6 +2016,240 @@
         return pin;
       }
 
+      // ===== 编辑与历史版本 =====
+      // Editing never overwrites: the server appends a new version and hides the previous one.
+
+      function editDirty() {
+        return Boolean(editing && editing.value !== editing.original);
+      }
+
+      function rerenderEntries() {
+        if (pinnedLoaded) renderPinned();
+        if (latestLoaded) renderLatest();
+      }
+
+      function focusEditor() {
+        requestAnimationFrame(() => {
+          const input = document.querySelector('.entry-editor textarea');
+          if (!input) return;
+          input.focus({ preventScroll: true });
+          input.setSelectionRange(input.value.length, input.value.length);
+        });
+      }
+
+      function startEdit(entry) {
+        if (editDirty() && editing.id !== entry.id && !window.confirm('放弃另一条记忆未保存的修改吗？')) return;
+        editing = { id: entry.id, versionId: entry.versionId, original: entry.content, value: entry.content,
+          key: randomKey(), saving: false };
+        rerenderEntries();
+        focusEditor();
+      }
+
+      function cancelEdit() {
+        if (editing?.saving) return;
+        editing = null;
+        rerenderEntries();
+      }
+
+      function findEntry(id) {
+        return pinnedEntries.find(entry => entry.id === id) || latestEntries.find(entry => entry.id === id);
+      }
+
+      async function saveEdit(entry) {
+        const state = editing;
+        if (!state || state.saving || state.id !== entry.id) return;
+        if (!editDirty()) { cancelEdit(); showToast('内容没有变化'); return; }
+        state.saving = true;
+        rerenderEntries();
+        try {
+          const data = await api(`/api/documents/${encodeURIComponent(entry.id)}/versions`, {
+            method: 'POST',
+            headers: { 'Idempotency-Key': state.key },
+            json: { content: state.value, baseVersionId: state.versionId },
+          });
+          if (editing === state) editing = null;
+          await loadEntries({ silent: true, force: true });
+          showToast(data.document.versionId === state.versionId ? '内容没有变化' : '已保存修改，旧版本可在“历史”中查看');
+        } catch (error) {
+          state.saving = false;
+          if (error.status === 409 && editing === state) {
+            // Someone else saved first. Keep the typed text and rebase onto the newest version.
+            await loadEntries({ silent: true, force: true });
+            const latest = findEntry(state.id);
+            if (latest) Object.assign(state, { versionId: latest.versionId, original: latest.content, key: randomKey() });
+            showToast('这条记忆已在别处修改，已更新到最新版本；你的文字仍在编辑框中，确认后再保存', true);
+          } else {
+            showToast(error.message, true);
+          }
+          rerenderEntries();
+          if (editing === state) focusEditor();
+        }
+      }
+
+      function renderEntryEditor(entry) {
+        const form = document.createElement('div');
+        form.className = 'entry-editor';
+        const input = document.createElement('textarea');
+        input.className = 'rich-editor';
+        input.value = editing.value;
+        input.readOnly = editing.saving;
+        input.setAttribute('aria-label', '编辑这条记忆的文字');
+        const footer = document.createElement('div');
+        footer.className = 'entry-editor-footer';
+        const count = document.createElement('span');
+        count.className = 'counter';
+        const cancel = button('取消', 'secondary', cancelEdit);
+        const save = button(editing.saving ? '保存中…' : '保存', 'primary', () => saveEdit(entry));
+        const update = () => {
+          const bytes = byteLength(input.value);
+          count.textContent = `${formatBytes(bytes)} / 200 KB`;
+          count.classList.toggle('over', bytes > MAX_TEXT_BYTES);
+          save.disabled = editing.saving || bytes > MAX_TEXT_BYTES || (!input.value.trim() && !entry.files.length);
+          cancel.disabled = editing.saving;
+        };
+        input.addEventListener('input', () => { editing.value = input.value; update(); });
+        input.addEventListener('keydown', event => {
+          if (event.isComposing || event.keyCode === 229) return;
+          if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+            event.preventDefault();
+            if (!save.disabled) saveEdit(entry);
+          } else if (event.key === 'Escape' && !editDirty()) {
+            cancelEdit();
+          }
+        });
+        footer.append(count, cancel, save);
+        form.append(input, footer);
+        update();
+        return form;
+      }
+
+      function openVersions(entry, trigger) {
+        if (versionPage.open) return;
+        versionState = { id: entry.id, returnFocus: trigger, previousOverflow: document.documentElement.style.overflow };
+        versionCount.textContent = '';
+        const loading = document.createElement('div');
+        loading.className = 'loading';
+        loading.textContent = '正在读取历史版本……';
+        versionList.replaceChildren(loading);
+        document.documentElement.style.overflow = 'hidden';
+        versionPage.showModal();
+        versionPage.scrollTop = 0;
+        history.pushState({ memoryVersions: true }, '');
+        versionBack.focus({ preventScroll: true });
+        loadVersions();
+      }
+
+      function closeVersions() {
+        if (!versionPage.open) return;
+        if (history.state?.memoryVersions) history.back();
+        else versionPage.close();
+      }
+
+      async function loadVersions() {
+        const id = versionState?.id;
+        if (!id) return;
+        const sequence = ++versionRequestSequence;
+        try {
+          const data = await api(`/api/documents/${encodeURIComponent(id)}/versions`);
+          if (sequence === versionRequestSequence && versionPage.open) renderVersions(id, data.versions);
+        } catch (error) {
+          if (sequence !== versionRequestSequence || !versionPage.open) return;
+          renderEmpty(versionList, '读取历史版本失败', error.message);
+        }
+      }
+
+      function renderVersions(id, versions) {
+        const current = versions.find(version => version.current);
+        versionCount.textContent = `共 ${versions.length} 个版本`;
+        versionList.replaceChildren();
+        for (const version of versions) {
+          const article = document.createElement('article');
+          article.className = 'entry';
+          const meta = document.createElement('div');
+          meta.className = 'entry-meta';
+          const metaLeft = document.createElement('div');
+          metaLeft.className = 'meta-left';
+          const badge = document.createElement('span');
+          badge.className = 'kind-badge';
+          badge.textContent = `第 ${version.version} 版`;
+          metaLeft.append(badge);
+          if (version.current) {
+            const currentBadge = document.createElement('span');
+            currentBadge.className = 'kind-badge current-badge';
+            currentBadge.textContent = '当前';
+            metaLeft.append(currentBadge);
+          }
+          const time = document.createElement('time');
+          time.dateTime = version.createdAt;
+          time.textContent = formatTime(version.createdAt);
+          metaLeft.append(time);
+          if (version.restoredFromVersion) {
+            const note = document.createElement('span');
+            note.className = 'version-note';
+            note.textContent = `恢复自第 ${version.restoredFromVersion} 版`;
+            metaLeft.append(note);
+          }
+          meta.append(metaLeft);
+          article.append(meta);
+          if (version.content) {
+            const content = document.createElement('pre');
+            content.textContent = version.content;
+            article.append(content);
+          } else {
+            const empty = document.createElement('p');
+            empty.className = 'version-empty-text';
+            empty.textContent = '（没有文字）';
+            article.append(empty);
+          }
+          if (!version.current && current) {
+            const footer = document.createElement('div');
+            footer.className = 'version-footer';
+            const restore = button('恢复为此版本', 'restore-link', () => restoreVersion(id, version, current, restore),
+              `把文字恢复为第 ${version.version} 版`);
+            footer.append(restore);
+            article.append(footer);
+          }
+          versionList.append(article);
+        }
+      }
+
+      async function restoreVersion(id, version, current, trigger) {
+        if (!window.confirm(`用第 ${version.version} 版的文字生成一个新版本吗？现有的所有版本都会保留。`)) return;
+        trigger.disabled = true;
+        try {
+          const data = await api(
+            `/api/documents/${encodeURIComponent(id)}/versions/${encodeURIComponent(version.versionId)}/restore`,
+            { method: 'POST', headers: { 'Idempotency-Key': randomKey() }, json: { baseVersionId: current.versionId } });
+          closeVersions();
+          if (editing?.id === id && !editing.saving && !editDirty()) editing = null;
+          await loadEntries({ silent: true, force: true });
+          showToast(data.document.versionId === current.versionId
+            ? '与当前内容相同，没有生成新版本' : `已恢复为第 ${version.version} 版的内容`);
+        } catch (error) {
+          trigger.disabled = false;
+          showToast(error.message, true);
+          if (error.status === 409) loadVersions();
+        }
+      }
+
+      versionBack.addEventListener('click', closeVersions);
+      versionPage.addEventListener('cancel', event => {
+        event.preventDefault();
+        closeVersions();
+      });
+      versionPage.addEventListener('close', () => {
+        const state = versionState;
+        versionState = null;
+        versionRequestSequence++;
+        versionList.replaceChildren();
+        if (!state) return;
+        document.documentElement.style.overflow = state.previousOverflow;
+        state.returnFocus?.focus?.({ preventScroll: true });
+      });
+      window.addEventListener('popstate', () => {
+        if (versionPage.open) versionPage.close();
+      });
+
       function renderFileBlock(entry) {
         const block = document.createElement('div');
         block.className = 'file-block';
@@ -2085,7 +2374,14 @@
             metaLeft.append(pinned);
           }
           metaLeft.append(time);
+          if (entry.editedAt) {
+            const edited = document.createElement('span');
+            edited.className = 'edited-at';
+            edited.textContent = `编辑于 ${formatTime(entry.editedAt)}`;
+            metaLeft.append(edited);
+          }
 
+          const isEditing = editing?.id === entry.id;
           const actions = document.createElement('div');
           actions.className = 'entry-actions';
           if (entry.content) {
@@ -2098,11 +2394,19 @@
               }
             }));
           }
+          if (!isEditing) actions.append(button('编辑', 'secondary', () => startEdit(entry), '编辑这条记忆'));
           actions.append(createPinButton(entry));
+          if (entry.version > 1) {
+            const historyButton = button('历史', 'secondary', () => openVersions(entry, historyButton),
+              `查看这条记忆的 ${entry.version} 个版本`);
+            actions.append(historyButton);
+          }
           meta.append(metaLeft, actions);
           article.append(meta);
 
-          if (entry.content) {
+          if (isEditing) {
+            article.append(renderEntryEditor(entry));
+          } else if (entry.content) {
             const content = document.createElement('pre');
             appendSearchText(content, entry.content);
             article.append(content);
@@ -2813,7 +3117,7 @@
       });
       window.addEventListener('pagehide', stopQuickCamera);
       window.addEventListener('beforeunload', event => {
-        if (saving) event.preventDefault();
+        if (saving || editDirty() || editing?.saving) event.preventDefault();
       });
 
       window.addEventListener('beforeinstallprompt', event => {
@@ -2867,7 +3171,7 @@
         const hadController = Boolean(navigator.serviceWorker.controller);
         navigator.serviceWorker.addEventListener('controllerchange', () => {
           if (!hadController || reloadingForServiceWorker || saving) return;
-          if (editor.value.trim() || draftFiles.length) return;
+          if (editor.value.trim() || draftFiles.length || editing) return;
           reloadingForServiceWorker = true;
           window.location.reload();
         });
@@ -2894,7 +3198,7 @@
       // History waits until the composer has painted, so recording is never held up by the list.
       requestAnimationFrame(() => setTimeout(() => loadEntries(), 0));
       setInterval(() => {
-        if (saving) return;
+        if (saving || editing) return;
         loadPinned({ silent: true });
         if (pageCursors.length === 1) loadLatest({ silent: true });
       }, 30000);

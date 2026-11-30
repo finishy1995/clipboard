@@ -5,6 +5,9 @@ from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.collection import Collection
 from pymongo.database import Database
 
+ACTIVE = {'status': 'active'}
+LEGACY_INDEXES = ('timeline_pinned', 'captured_at')
+
 
 def connect(uri: str) -> Database:
     if not uri:
@@ -19,13 +22,31 @@ def _index(collection: Collection, name: str, keys: list, **options) -> None:
         collection.create_index(keys, name=name, **options)
 
 
+def backfill_versions(documents: Collection) -> int:
+    """Documents written before versioning become version 1 of their own chain."""
+    count = 0
+    for doc in documents.find({'rootId': {'$exists': False}}, {'capturedAt': 1}):
+        documents.update_one({'_id': doc['_id'], 'rootId': {'$exists': False}}, {'$set': {
+            'rootId': doc['_id'], 'version': 1, 'previousVersionId': None, 'revisedAt': doc['capturedAt']}})
+        count += 1
+    return count
+
+
 def ensure_indexes(db: Database) -> None:
     documents = db.documents
-    _index(documents, 'timeline_pinned', [('pinnedAt', DESCENDING), ('capturedAt', DESCENDING), ('_id', DESCENDING)])
-    _index(documents, 'captured_at', [('capturedAt', DESCENDING)])
+    backfill_versions(documents)
+    _index(documents, 'active_per_root', [('rootId', ASCENDING)], unique=True, partialFilterExpression=ACTIVE)
+    _index(documents, 'root_version', [('rootId', ASCENDING), ('version', ASCENDING)], unique=True)
+    _index(documents, 'active_timeline', [('pinnedAt', DESCENDING), ('revisedAt', DESCENDING), ('_id', DESCENDING)],
+           partialFilterExpression=ACTIVE)
+    _index(documents, 'active_captured', [('capturedAt', DESCENDING)], partialFilterExpression=ACTIVE)
     _index(documents, 'client_request_id', [('source.clientRequestId', ASCENDING)], unique=True,
            partialFilterExpression={'source.clientRequestId': {'$type': 'string'}})
     _index(documents, 'legacy_id', [('legacy.id', ASCENDING)], unique=True,
            partialFilterExpression={'legacy.id': {'$type': 'number'}})
+    existing = documents.index_information()
+    for name in LEGACY_INDEXES:
+        if name in existing:
+            documents.drop_index(name)
     _index(db.files, 'doc_state', [('docId', ASCENDING), ('state', ASCENDING)])
     _index(db.upload_sessions, 'status_expires', [('status', ASCENDING), ('expiresAt', ASCENDING)])

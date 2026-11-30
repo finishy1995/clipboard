@@ -1,4 +1,7 @@
-"""The single write path. A record is successful only after files and MongoDB metadata are committed."""
+"""The single write path. A record is successful only after files and MongoDB metadata are committed.
+
+Versions are append-only: an edit inserts a new version and only flips the old one's `status`.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -22,6 +25,11 @@ def _doc_id_for(key: str | None) -> str:
     if key is None:
         return new_id('doc')
     return 'doc_k' + hashlib.sha256(key.encode()).hexdigest()[:26]
+
+
+def fresh_derived() -> dict:
+    return dict(summary=None, tags=[], entities=[], confidence=None,
+                understandingStatus='disabled', lastUnderstoodAt=None, version=0)
 
 
 def parse_captured_at(raw: object) -> datetime | None:
@@ -54,10 +62,7 @@ class IngestService:
     def ingest(self, content: object, file_ids: object, *, captured_at: object = None,
                key: str | None = None, channel: str = 'api', kind: str = 'api') -> tuple[dict, bool]:
         """Returns (document, created)."""
-        content = '' if content is None else content
-        require(isinstance(content, str), '文字内容必须是文本')
-        require(len(content.encode('utf-8')) <= self.settings.max_content_bytes,
-                f'文字不能超过 {self.settings.max_content_bytes // 1024} KB', 413)
+        content = self._check_content(content)
         file_ids = [] if file_ids is None else file_ids
         require(isinstance(file_ids, list) and all(isinstance(i, str) for i in file_ids), 'fileIds 必须是字符串列表')
         require(len(set(file_ids)) == len(file_ids), 'fileIds 不能重复')
@@ -91,10 +96,10 @@ class IngestService:
             _id=doc_id, title=None, contentType='text/plain', content=content, fileIds=file_ids,
             fileNames=[rows[f]['originalName'] for f in file_ids],
             capturedAt=captured or now, createdAt=now, updatedAt=now, lastAccessedAt=None,
-            pinnedAt=None, status='active',
+            pinnedAt=None, status='active', rootId=doc_id, version=1, previousVersionId=None,
+            revisedAt=captured or now,
             source=dict(kind=kind, channel=channel, clientRequestId=key),
-            userTags=[], derived=dict(summary=None, tags=[], entities=[], confidence=None,
-                                      understandingStatus='disabled', lastUnderstoodAt=None, version=0))
+            userTags=[], derived=fresh_derived())
         try:
             self.documents.insert_one(doc)
         except DuplicateKeyError:
@@ -102,6 +107,87 @@ class IngestService:
                 return found, False
             raise
         return doc, True
+
+    def revise(self, root_id: str, content: object, base_version_id: object, *, key: str | None = None,
+               channel: str = 'api', kind: str = 'api', restored_from: str | None = None) -> tuple[dict, bool]:
+        """Appends a new version with new text; the base version stays untouched apart from its status.
+
+        Returns (version, created). Unchanged text creates nothing and returns the current version.
+        """
+        content = self._check_content(content)
+        require(isinstance(base_version_id, str) and base_version_id, 'baseVersionId 必须是版本 ID')
+        key = self.check_key(key)
+        if (found := self.existing(key)) is not None:
+            return self._replay(found, root_id, content, base_version_id), False
+
+        self.finish_pending(root_id)
+        current = self.documents.find_one({'rootId': root_id, 'status': 'active'})
+        require(current is not None, '这条记录不存在', 404)
+        require(current['_id'] == base_version_id, '这条记忆已在别处修改，请刷新后重试', 409)
+        if current.get('content') == content:
+            return current, False
+        require(content.strip() or current.get('fileIds'), '文字和文件不能同时为空')
+
+        now = utcnow()
+        doc = dict(
+            _id=_doc_id_for(key), title=current.get('title'), contentType=current.get('contentType', 'text/plain'),
+            content=content, fileIds=list(current.get('fileIds', [])), fileNames=list(current.get('fileNames', [])),
+            capturedAt=current['capturedAt'], createdAt=now, updatedAt=now, lastAccessedAt=None,
+            pinnedAt=current.get('pinnedAt'), status='pending', rootId=root_id, version=current['version'] + 1,
+            previousVersionId=current['_id'], restoredFromVersionId=restored_from, revisedAt=now,
+            source=dict(kind=kind, channel=channel, clientRequestId=key),
+            userTags=list(current.get('userTags', [])), derived=fresh_derived())
+        try:
+            self.documents.insert_one(doc)
+        except DuplicateKeyError:
+            # root_version admits one successor per base: whoever loses the race must re-read.
+            if (found := self.existing(key)) is not None:
+                return self._replay(found, root_id, content, base_version_id), False
+            raise ApiError(409, '这条记忆已在别处修改，请刷新后重试')
+        self._activate(doc)
+        return self.documents.find_one({'_id': doc['_id']}), True
+
+    def restore(self, root_id: str, version_id: str, base_version_id: object, *, key: str | None = None,
+                channel: str = 'api', kind: str = 'api') -> tuple[dict, bool]:
+        """Rollback = a new version carrying an old version's text; the old version is not modified."""
+        target = self.documents.find_one({'_id': version_id, 'rootId': root_id})
+        require(target is not None, '这个版本不存在', 404)
+        return self.revise(root_id, target.get('content') or '', base_version_id, key=key,
+                           channel=channel, kind=kind, restored_from=version_id)
+
+    def finish_pending(self, root_id: str | None = None) -> int:
+        """Rolls forward versions left `pending` by a crash between insert and activation."""
+        query = {'status': 'pending'} | ({'rootId': root_id} if root_id is not None else {})
+        count = 0
+        for doc in self.documents.find(query):
+            self._activate(doc)
+            count += 1
+        return count
+
+    def _activate(self, doc: dict) -> None:
+        # A pending version won root_version against its base, so it is the only legal successor.
+        # Supersede first: active_per_root never allows two active versions, not even briefly.
+        self.documents.update_one({'_id': doc['previousVersionId'], 'status': 'active'},
+                                  {'$set': {'status': 'superseded'}})
+        base = self.documents.find_one({'_id': doc['previousVersionId']}, {'pinnedAt': 1})
+        pinned = base.get('pinnedAt') if base is not None else doc.get('pinnedAt')
+        self.documents.update_one({'_id': doc['_id'], 'status': 'pending'},
+                                  {'$set': {'status': 'active', 'pinnedAt': pinned}})
+
+    def _replay(self, found: dict, root_id: str, content: str, base_version_id: str) -> dict:
+        require(found.get('rootId') == root_id and found.get('content') == content
+                and found.get('previousVersionId') == base_version_id, '该 Idempotency-Key 已用于不同的内容', 409)
+        if found.get('status') == 'pending':
+            self.finish_pending(root_id)
+            found = self.documents.find_one({'_id': found['_id']})
+        return found
+
+    def _check_content(self, content: object) -> str:
+        content = '' if content is None else content
+        require(isinstance(content, str), '文字内容必须是文本')
+        require(len(content.encode('utf-8')) <= self.settings.max_content_bytes,
+                f'文字不能超过 {self.settings.max_content_bytes // 1024} KB', 413)
+        return content
 
     def store_stream(self, stream: BinaryIO, filename: object, mime_type: object) -> str:
         """Writes one multipart file into the hot tier and commits its metadata, unattached."""

@@ -47,5 +47,12 @@ IndexedDB 支持刷新后续传。直传 S3 协议对象存储留作 TODO（见 
 2026-11-30：v0.2.1，历史记忆分为置顶栏（全部置顶）和最新栏（每页 20 条，`$lt` 键集分页，复用 `timeline_pinned`
 索引）；历史在输入区显示后再加载；Service Worker 打开页面时优先返回缓存外壳。无需新建索引或迁移数据。
 
+2026-11-30：v0.3.0，记录可编辑：编辑和回滚都追加新版本，旧版本保留并隐藏，部分唯一索引保证每条记录只有一个当前版本
+（见 README“版本”）。首次启动会自动给旧文档补 `rootId`、`version`、`revisedAt`，新建 `active_per_root`、`root_version`、
+`active_timeline`、`active_captured` 索引并删除 `timeline_pinned`、`captured_at`；部署前照常运行备份。
+回滚到 v0.2.1 不需要处理数据：旧代码只读 `status: 'active'`，看到的就是各记录的当前版本，启动时会重建自己的旧索引；
+再升级时会补齐期间新建记录的版本字段。已在 mongomock、独立 MongoDB 8.0 容器（含 8 路并发编辑）和 393／320 px
+Chromium 视口验证；`tests/browser_smoke_test.cjs` 尚未覆盖编辑与历史页面。
+
 v0.1.0 已验证：mongomock、独立 MongoDB 8.0 测试容器、只读根文件系统的 Docker 镜像、Chromium 桌面与移动视口模拟。
 iOS Safari 和 Android 真机未实测。

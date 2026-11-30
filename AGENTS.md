@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Memory：私人服务器上的个人记忆库 MVP，每条记录 = 文字块 + 文件块，原始内容不可变。
+Memory：私人服务器上的个人记忆库 MVP，每条记录 = 文字块 + 文件块，编辑生成新版本，已写入的内容不可变。
 项目说明、目录、接口、配置、测试见 `README.md`；生产部署与回滚见 `PROJECT_HANDOFF.md`。
 
 ## 命令
@@ -16,9 +16,12 @@ git diff --check
 
 ## 不可破坏的约束
 
-- 记录不可编辑、不可删除；置顶（`pinnedAt`）是唯一可变状态。不要新增编辑、删除、清空接口。
-- `app/services/ingest.py` 是唯一写入路径：文件落盘且 MongoDB 元数据提交后才返回成功；
-  保持 `Idempotency-Key` 语义（同一 key 只产生一条记录，内容不同返回 409）。
+- 版本内容不可变：“编辑”和“回滚”都是追加新版本，旧版本只把 `status` 从 `active` 改为 `superseded`，
+  不改内容、不删除。可变状态只有置顶（`pinnedAt`）和版本切换时的 `status`。不要新增删除、清空或覆盖内容的接口。
+- 每条记录只能有一个 `active` 版本，由部分唯一索引 `active_per_root` 保证；正常读取必须带 `status: 'active'`，
+  历史版本只通过 `/api/documents/{id}/versions` 暴露。
+- `app/services/ingest.py` 是唯一写入路径（新建与新版本都在这里）：文件落盘且 MongoDB 元数据提交后才返回成功；
+  保持 `Idempotency-Key` 语义（同一 key 只产生一条记录或版本，内容不同返回 409）。
 - 不返回假成功：数据库不可用为 503，磁盘写满为 507（`app/main.py`）。
 - 文件字节只存在热层磁盘，不进 MongoDB；不要绕过 `app/filestore.py` 的 `.tmp` → fsync → 原子 rename 流程。
 - 只运行一个 uvicorn worker：上传会话依赖进程内锁。

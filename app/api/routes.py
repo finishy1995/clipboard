@@ -156,6 +156,32 @@ def get_document(doc_id: str, request: Request):
     return {'document': request.app.state.documents.get(doc_id)}
 
 
+@router.get('/documents/{doc_id}/versions', summary='历史版本，最新在前')
+def list_versions(doc_id: str, request: Request):
+    return {'versions': request.app.state.documents.versions(doc_id)}
+
+
+@router.post('/documents/{doc_id}/versions', summary='编辑：用新文字生成新版本，旧版本保留', status_code=201)
+async def revise_document(doc_id: str, request: Request):
+    state = request.app.state
+    payload = await read_json(request)
+    doc, created = await run_in_threadpool(
+        state.ingest.revise, doc_id, payload.get('content'), payload.get('baseVersionId'),
+        key=request.headers.get('idempotency-key'), channel=_channel(request, payload), kind=_kind(request))
+    return JSONResponse({'document': state.documents.public([doc])[0]}, status_code=201 if created else 200)
+
+
+@router.post('/documents/{doc_id}/versions/{version_id}/restore', summary='回滚：用旧版本的文字生成新版本',
+             status_code=201)
+async def restore_version(doc_id: str, version_id: str, request: Request):
+    state = request.app.state
+    payload = await read_json(request)
+    doc, created = await run_in_threadpool(
+        state.ingest.restore, doc_id, version_id, payload.get('baseVersionId'),
+        key=request.headers.get('idempotency-key'), channel=_channel(request, payload), kind=_kind(request))
+    return JSONResponse({'document': state.documents.public([doc])[0]}, status_code=201 if created else 200)
+
+
 @router.patch('/documents/{doc_id}/pin', summary='置顶或取消置顶')
 async def pin_document(doc_id: str, request: Request):
     payload = await read_json(request)
