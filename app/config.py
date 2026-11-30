@@ -26,7 +26,7 @@ class Settings:
     max_file_bytes: int = 100 * MB
     max_files_per_entry: int = 20
     max_content_bytes: int = 200 * 1024
-    chunk_bytes: int = 8 * MB
+    chunk_bytes: int = 1 * MB
     upload_session_ttl_hours: int = 24
     list_limit: int = 100
     timezone: str = 'Asia/Shanghai'

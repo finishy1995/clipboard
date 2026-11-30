@@ -2,6 +2,7 @@ import hashlib
 import os
 from datetime import timedelta
 
+from app.config import Settings
 from app.core import utcnow
 from conftest import MB, upload
 
@@ -57,6 +58,15 @@ def test_chunk_too_big_is_413(client, state):
     chunk = b'0' * (state.settings.chunk_bytes + 1)
     response = client.patch(f"/api/uploads/{info['uploadId']}", content=chunk, headers={'Upload-Offset': '0'})
     assert response.status_code == 413
+
+
+def test_default_chunk_is_1mb(make_client):
+    client = make_client(chunk_bytes=Settings().chunk_bytes)
+    info = create(client, 3 * MB)
+    assert info['chunkSize'] == MB
+    url = f"/api/uploads/{info['uploadId']}"
+    assert client.patch(url, content=b'0' * (MB + 1), headers={'Upload-Offset': '0'}).status_code == 413
+    assert client.patch(url, content=b'0' * MB, headers={'Upload-Offset': '0'}).status_code == 200
 
 
 def test_missing_offset_is_400(client):

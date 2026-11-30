@@ -1265,6 +1265,11 @@
       }
       .draft-file .file-info { flex: 1; min-width: 0; }
       .draft-file .file-progress { color: var(--muted); font-size: 12px; white-space: nowrap; }
+      .original-toggle {
+        display: inline-flex; flex: none; align-items: center; gap: 4px; min-height: 36px;
+        color: var(--muted); font-size: 12px; white-space: nowrap; cursor: pointer;
+      }
+      .original-toggle input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: #007aff; }
       .file-thumb-small {
         flex: 0 0 42px; width: 42px; height: 42px; border-radius: 11px; object-fit: cover; background: #e3eee8;
       }
@@ -1472,11 +1477,15 @@
       const MAX_TEXT_BYTES = 200 * 1024;
       const MAX_FILE_BYTES = 100 * 1024 * 1024;
       const MAX_FILES = 20;
-      const UPLOAD_RETRIES = 3;
+      const UPLOAD_RETRIES = 5;
+      const CHUNK_TIMEOUT_MS = 30000;
+      // The server drops upload sessions and unattached files 24 hours after creation.
+      const DRAFT_UPLOAD_MAX_AGE_MS = 20 * 60 * 60 * 1000;
       const QUICK_PHOTO_MAX_EDGE = 1280;
       const QUICK_PHOTO_QUALITY = 0.72;
       const TOKEN_KEY = "memory-api-token";
       const PREVIEW_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"]);
+      const COMPRESSIBLE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "image/avif"]);
 
       const $ = (selector) => document.querySelector(selector);
       const editor = $("#content");
@@ -1517,6 +1526,10 @@
       let draftFiles = [];
       let pendingSave = null;
       let saving = false;
+      let retryWhenOnline = false;
+      let compressQueue = Promise.resolve();
+      let draftWrites = Promise.resolve();
+      let draftTextTimer;
       let toastTimer;
       let deferredInstallPrompt = null;
       let cameraStream = null;
@@ -2070,9 +2083,18 @@
 
       // ===== 输入区：文字块 + 文件块 =====
 
+      // A draft file keeps its original (`source`) and, for images, a compressed copy. `variant` is locked
+      // once uploading starts so a resumed upload always sends the same bytes.
+      function fileOf(item) {
+        const useCompressed = item.variant
+          ? item.variant === 'compressed'
+          : Boolean(item.compressed) && !item.original;
+        return useCompressed ? item.compressed : item.source;
+      }
+
       function updateCounter() {
         const bytes = byteLength(editor.value);
-        const fileBytes = draftFiles.reduce((sum, item) => sum + item.file.size, 0);
+        const fileBytes = draftFiles.reduce((sum, item) => sum + fileOf(item).size, 0);
         counter.textContent = `${formatBytes(bytes)} / 200 KB` +
           (draftFiles.length ? ` · ${draftFiles.length} 个文件 ${formatBytes(fileBytes)}` : '');
         counter.classList.toggle('over', bytes > MAX_TEXT_BYTES);
@@ -2094,28 +2116,61 @@
           } else {
             const icon = document.createElement('span');
             icon.className = 'attachment-icon';
-            icon.textContent = fileExtension(item.file.name);
+            icon.textContent = fileExtension(item.source.name);
             row.append(icon);
           }
+          const file = fileOf(item);
           const info = document.createElement('div');
           info.className = 'file-info';
           const name = document.createElement('p');
           name.className = 'file-name';
-          name.textContent = item.file.name;
+          name.textContent = file.name;
           const size = document.createElement('span');
           size.className = 'file-size';
-          size.textContent = formatBytes(item.file.size);
-          info.append(name, size);
+          item.sizeNode = size;
           const progress = document.createElement('span');
           progress.className = 'file-progress';
-          progress.textContent = item.fileId ? '已上传' : item.progress ? `${item.progress}%` : '';
           item.progressNode = progress;
-          const remove = button('移除', 'icon-button', () => removeDraftFile(item), `移除 ${item.file.name}`);
+          renderDraftProgress(item);
+          info.append(name, size);
+          row.append(info, progress);
+          if (item.compressible) {
+            const toggle = document.createElement('label');
+            toggle.className = 'original-toggle';
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.checked = item.original;
+            checkbox.disabled = saving || Boolean(item.variant);
+            checkbox.setAttribute('aria-label', `${item.source.name} 上传原图`);
+            checkbox.addEventListener('change', () => {
+              item.original = checkbox.checked;
+              persistDraftMeta();
+              renderDraftFiles();
+            });
+            toggle.append(checkbox, '原图');
+            row.append(toggle);
+          }
+          const remove = button('移除', 'icon-button', () => removeDraftFile(item), `移除 ${item.source.name}`);
           remove.disabled = saving;
-          row.append(info, progress, remove);
+          row.append(remove);
           draftList.append(row);
         }
         updateCounter();
+      }
+
+      function renderDraftProgress(item) {
+        const file = fileOf(item);
+        if (item.sizeNode) {
+          item.sizeNode.textContent = item.sent && !item.fileId
+            ? `已传 ${formatBytes(item.sent)} / ${formatBytes(file.size)}`
+            : file === item.source ? formatBytes(file.size)
+            : `${formatBytes(item.source.size)} → ${formatBytes(file.size)}`;
+        }
+        if (item.progressNode) {
+          item.progressNode.textContent = item.fileId ? '已上传'
+            : item.sent ? `${file.size ? Math.round(item.sent / file.size * 100) : 100}%`
+            : item.compressing && !item.variant && !item.original && item.compressed === undefined ? '压缩中' : '';
+        }
       }
 
       function fallbackName(file) {
@@ -2124,7 +2179,17 @@
         return `clipboard-${Date.now()}.${ext}`;
       }
 
-      function addFiles(fileList) {
+      function newDraftFile(source, fields = {}) {
+        return {
+          key: randomKey(), source, compressible: COMPRESSIBLE_TYPES.has(source.type), original: false,
+          compressed: undefined, variant: null,
+          uploadId: null, fileId: null, chunkSize: null, sent: 0, uploadCreatedAt: null,
+          ...fields,
+          previewUrl: PREVIEW_TYPES.has(source.type) ? URL.createObjectURL(source) : '',
+        };
+      }
+
+      function addFiles(fileList, { keepOriginal = false } = {}) {
         const files = Array.from(fileList || []);
         let skipped = 0;
         for (const raw of files) {
@@ -2134,13 +2199,102 @@
           }
           if (raw.size > MAX_FILE_BYTES) { skipped += 1; continue; }
           const file = raw.name ? raw : new File([raw], fallbackName(raw), { type: raw.type });
-          draftFiles.push({
-            key: randomKey(), file, fileId: null, uploadId: null, progress: 0,
-            previewUrl: PREVIEW_TYPES.has(file.type) ? URL.createObjectURL(file) : '',
-          });
+          const item = newDraftFile(file, keepOriginal ? { compressible: false, variant: 'source' } : {});
+          draftFiles.push(item);
+          persistDraftFile(item);
+          compressItem(item);
         }
         if (skipped) showToast(`${skipped} 个文件超过 100 MB，未添加`, true);
+        persistDraftMeta();
         renderDraftFiles();
+      }
+
+      // ===== 图片压缩 =====
+
+      function canvasToBlob(canvas, type, quality) {
+        return new Promise((resolve, reject) => {
+          canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('浏览器无法编码照片')), type, quality);
+        });
+      }
+
+      async function encodeJpeg(source, sourceWidth, sourceHeight) {
+        const scale = Math.min(1, QUICK_PHOTO_MAX_EDGE / Math.max(sourceWidth, sourceHeight));
+        const width = Math.max(1, Math.round(sourceWidth * scale));
+        const height = Math.max(1, Math.round(sourceHeight * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('浏览器无法处理图片');
+        // JPEG has no alpha channel; without a backdrop transparent pixels turn black.
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, width, height);
+        context.drawImage(source, 0, 0, width, height);
+        try {
+          const blob = await canvasToBlob(canvas, 'image/jpeg', QUICK_PHOTO_QUALITY);
+          if (blob.type !== 'image/jpeg') throw new Error('当前浏览器无法生成 JPEG');
+          return { blob, width, height };
+        } finally {
+          canvas.width = 1;
+          canvas.height = 1;
+        }
+      }
+
+      async function decodeImage(file) {
+        if (window.createImageBitmap) {
+          try {
+            const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+            return { source: bitmap, width: bitmap.width, height: bitmap.height, release: () => bitmap.close() };
+          } catch {}
+        }
+        const url = URL.createObjectURL(file);
+        const image = new Image();
+        image.src = url;
+        try {
+          await image.decode();
+        } catch (error) {
+          URL.revokeObjectURL(url);
+          throw error;
+        }
+        return { source: image, width: image.naturalWidth, height: image.naturalHeight, release: () => URL.revokeObjectURL(url) };
+      }
+
+      async function compressImage(file) {
+        try {
+          const image = await decodeImage(file);
+          try {
+            const { blob } = await encodeJpeg(image.source, image.width, image.height);
+            if (blob.size >= file.size) return null;
+            const name = file.name.replace(/\.[^./\\]*$/, '') || 'image';
+            return new File([blob], `${name}.jpg`, { type: 'image/jpeg', lastModified: file.lastModified });
+          } finally {
+            image.release();
+          }
+        } catch {
+          return null;
+        }
+      }
+
+      // Images are decoded one at a time; several full-size photos at once can exhaust memory on phones.
+      function compressItem(item) {
+        if (item.variant || item.compressed !== undefined || !item.compressible) {
+          return Promise.resolve();
+        }
+        if (!item.compressing) {
+          item.compressing = compressQueue = compressQueue.then(async () => {
+            item.compressed = await compressImage(item.source);
+            if (!draftFiles.includes(item)) return;
+            persistDraftFile(item);
+            renderDraftFiles();
+          });
+        }
+        return item.compressing;
+      }
+
+      async function prepareUpload(item) {
+        if (item.variant) return;
+        if (!item.original) await compressItem(item);
+        item.variant = !item.original && item.compressed ? 'compressed' : 'source';
       }
 
       function cancelUpload(item) {
@@ -2154,6 +2308,8 @@
         draftFiles = draftFiles.filter(candidate => candidate !== item);
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
         cancelUpload(item);
+        forgetDraftFile(item);
+        persistDraftMeta();
         renderDraftFiles();
       }
 
@@ -2162,7 +2318,115 @@
         for (const item of draftFiles) if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
         draftFiles = [];
         pendingSave = null;
+        retryWhenOnline = false;
+        forgetDraft();
         renderDraftFiles();
+      }
+
+      // ===== 草稿持久化（IndexedDB）=====
+      // File blobs live under `file:<key>` and are written once; the small `meta` record is rewritten
+      // after every chunk. Storage failures only cost the ability to resume after a reload.
+
+      const draftStore = (() => {
+        let opening = null;
+        function open() {
+          opening ||= new Promise((resolve, reject) => {
+            const request = indexedDB.open('memory-draft', 1);
+            request.onupgradeneeded = () => request.result.createObjectStore('draft');
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          return opening;
+        }
+        async function run(mode, action) {
+          const db = await open();
+          return new Promise((resolve, reject) => {
+            const tx = db.transaction('draft', mode);
+            const request = action(tx.objectStore('draft'));
+            tx.oncomplete = () => resolve(request.result);
+            tx.onerror = tx.onabort = () => reject(tx.error);
+          });
+        }
+        return {
+          get: key => run('readonly', store => store.get(key)),
+          put: (key, value) => run('readwrite', store => store.put(value, key)),
+          delete: key => run('readwrite', store => store.delete(key)),
+          clear: () => run('readwrite', store => store.clear()),
+        };
+      })();
+
+      function queueDraftTask(task) {
+        draftWrites = draftWrites.then(task).catch(() => {});
+        return draftWrites;
+      }
+
+      function draftMeta() {
+        return {
+          text: editor.value,
+          pendingSave,
+          files: draftFiles.map(item => ({
+            key: item.key, name: item.source.name, type: item.source.type, variant: item.variant,
+            compressible: item.compressible, original: item.original,
+            uploadId: item.uploadId, fileId: item.fileId, chunkSize: item.chunkSize, sent: item.sent,
+            uploadCreatedAt: item.uploadCreatedAt,
+          })),
+        };
+      }
+
+      function persistDraftMeta() {
+        clearTimeout(draftTextTimer);
+        const meta = draftMeta();
+        queueDraftTask(() => draftStore.put('meta', meta));
+      }
+
+      function schedulePersistDraftText() {
+        clearTimeout(draftTextTimer);
+        draftTextTimer = setTimeout(persistDraftMeta, 400);
+      }
+
+      function persistDraftFile(item) {
+        const blobs = { source: item.source, compressed: item.compressed };
+        queueDraftTask(() => draftStore.put(`file:${item.key}`, blobs));
+      }
+
+      function forgetDraftFile(item) {
+        queueDraftTask(() => draftStore.delete(`file:${item.key}`));
+      }
+
+      function forgetDraft() {
+        clearTimeout(draftTextTimer);
+        queueDraftTask(() => draftStore.clear());
+      }
+
+      function asFile(blob, name, type) {
+        return blob instanceof File ? blob : new File([blob], name, { type });
+      }
+
+      async function restoreDraft() {
+        const meta = await draftStore.get('meta');
+        if (!meta || (!meta.text?.trim() && !meta.files?.length)) return;
+        const restored = [];
+        for (const saved of meta.files || []) {
+          const blobs = await draftStore.get(`file:${saved.key}`).catch(() => null);
+          if (!blobs?.source) continue;
+          const fresh = saved.uploadCreatedAt && Date.now() - saved.uploadCreatedAt < DRAFT_UPLOAD_MAX_AGE_MS;
+          const compressed = blobs.compressed ? asFile(blobs.compressed, saved.name, 'image/jpeg') : blobs.compressed;
+          restored.push(newDraftFile(asFile(blobs.source, saved.name, saved.type), {
+            key: saved.key, compressed, compressible: Boolean(saved.compressible), original: Boolean(saved.original),
+            variant: saved.variant === 'compressed' && !compressed ? null : saved.variant,
+            ...(fresh ? {
+              uploadId: saved.uploadId, fileId: saved.fileId, chunkSize: saved.chunkSize,
+              sent: saved.sent || 0, uploadCreatedAt: saved.uploadCreatedAt,
+            } : {}),
+          }));
+        }
+        if (!editor.value.trim() && meta.text) editor.value = meta.text;
+        pendingSave ||= meta.pendingSave || null;
+        draftFiles = [...restored, ...draftFiles].slice(0, MAX_FILES);
+        for (const item of draftFiles) compressItem(item);
+        renderDraftFiles();
+        persistDraftMeta();
+        showToast('已恢复未保存的草稿，点“存入 Memory”继续上传');
       }
 
       function renderDiaryTemplate(date = new Date()) {
@@ -2183,6 +2447,7 @@
         editor.focus();
         editor.setSelectionRange(cursor, cursor);
         updateCounter();
+        schedulePersistDraftText();
       }
 
       // ===== 保存：分片上传 + ingest =====
@@ -2190,11 +2455,15 @@
       async function uploadChunk(uploadId, offset, chunk) {
         let lastError;
         for (let attempt = 0; attempt < UPLOAD_RETRIES; attempt += 1) {
+          if (attempt) await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** (attempt - 1)));
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), CHUNK_TIMEOUT_MS);
           try {
             const response = await request(`/api/uploads/${encodeURIComponent(uploadId)}`, {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/octet-stream', 'Upload-Offset': String(offset) },
               body: chunk,
+              signal: controller.signal,
             });
             const data = await response.json().catch(() => ({}));
             if (response.ok) return data.received;
@@ -2206,8 +2475,9 @@
           } catch (error) {
             lastError = error;
             if (error.status && error.status < 500) throw error;
+          } finally {
+            clearTimeout(timer);
           }
-          await new Promise(resolve => setTimeout(resolve, 700 * (attempt + 1)));
         }
         throw lastError;
       }
@@ -2220,25 +2490,27 @@
       }
 
       async function uploadFile(item, onProgress) {
+        const file = fileOf(item);
         let offset = await resumeOffset(item).catch(() => null);
-        let chunkSize = item.chunkSize;
-        if (offset === null) {
+        if (offset === null || !item.chunkSize) {
           const created = await api('/api/uploads', {
             method: 'POST',
-            json: { filename: item.file.name, size: item.file.size, mimeType: item.file.type || 'application/octet-stream' },
+            json: { filename: file.name, size: file.size, mimeType: file.type || 'application/octet-stream' },
           });
           item.uploadId = created.uploadId;
-          item.chunkSize = chunkSize = created.chunkSize;
+          item.chunkSize = created.chunkSize;
+          item.uploadCreatedAt = Date.now();
           offset = 0;
+          onProgress(offset);
         }
-        while (offset < item.file.size) {
-          const chunk = item.file.slice(offset, Math.min(offset + chunkSize, item.file.size));
+        while (offset < file.size) {
+          const chunk = file.slice(offset, Math.min(offset + item.chunkSize, file.size));
           offset = await uploadChunk(item.uploadId, offset, chunk);
           onProgress(offset);
         }
         const done = await api(`/api/uploads/${encodeURIComponent(item.uploadId)}/complete`, { method: 'POST' });
         item.fileId = done.file.id;
-        onProgress(item.file.size);
+        onProgress(file.size);
       }
 
       async function saveEntry() {
@@ -2255,26 +2527,33 @@
         }
 
         saving = true;
+        retryWhenOnline = false;
         saveButton.textContent = '正在保存…';
         renderDraftFiles();
         try {
           const items = [...draftFiles];
-          const total = items.reduce((sum, item) => sum + item.file.size, 0) || 1;
-          const doneBytes = () => items.reduce((sum, item) => sum + (item.fileId ? item.file.size : item.sent || 0), 0);
+          if (items.some(item => !item.variant)) saveButton.textContent = '正在压缩图片…';
+          for (const item of items) await prepareUpload(item);
+          persistDraftMeta();
+          renderDraftFiles();
+          const total = items.reduce((sum, item) => sum + fileOf(item).size, 0) || 1;
+          const doneBytes = () => items.reduce((sum, item) => sum + (item.fileId ? fileOf(item).size : item.sent || 0), 0);
           for (const item of items) {
             if (item.fileId) continue;
             await uploadFile(item, (sent) => {
               item.sent = sent;
-              item.progress = item.file.size ? Math.round(sent / item.file.size * 100) : 100;
-              if (item.progressNode) item.progressNode.textContent = `${item.progress}%`;
+              persistDraftMeta();
+              renderDraftProgress(item);
               saveButton.textContent = `正在上传 ${Math.min(100, Math.round(doneBytes() / total * 100))}%`;
             });
-            if (item.progressNode) item.progressNode.textContent = '已上传';
+            persistDraftMeta();
+            renderDraftProgress(item);
           }
           const fileIds = items.map(item => item.fileId);
           const signature = JSON.stringify([content, fileIds]);
           // Retrying the same draft reuses its key, so a lost response never creates a duplicate.
           if (pendingSave?.signature !== signature) pendingSave = { signature, key: randomKey() };
+          persistDraftMeta();
           saveButton.textContent = '正在保存…';
           const data = await api('/api/ingest', {
             method: 'POST',
@@ -2289,7 +2568,12 @@
           showToast(fileIds.length ? `已存入 Memory（${fileIds.length} 个文件）` : '记忆已存入 Memory');
           return true;
         } catch (error) {
-          showToast(error.message, true);
+          if (error.status) {
+            showToast(error.message, true);
+          } else {
+            retryWhenOnline = true;
+            showToast('网络不稳定，上传已暂停。网络恢复后会自动继续，也可以再点“存入 Memory”', true);
+          }
           return false;
         } finally {
           saving = false;
@@ -2300,31 +2584,10 @@
 
       // ===== 快速拍照 =====
 
-      function canvasToBlob(canvas, type, quality) {
-        return new Promise((resolve, reject) => {
-          canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('浏览器无法编码照片')), type, quality);
-        });
-      }
-
       async function createQuickPhoto(source, sourceWidth, sourceHeight) {
         if (!sourceWidth || !sourceHeight) throw new Error('摄像头画面尚未准备完成');
-        const scale = Math.min(1, QUICK_PHOTO_MAX_EDGE / Math.max(sourceWidth, sourceHeight));
-        const width = Math.max(1, Math.round(sourceWidth * scale));
-        const height = Math.max(1, Math.round(sourceHeight * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const context = canvas.getContext('2d');
-        if (!context) throw new Error('浏览器无法处理摄像头画面');
-        context.drawImage(source, 0, 0, width, height);
-        try {
-          const blob = await canvasToBlob(canvas, 'image/jpeg', QUICK_PHOTO_QUALITY);
-          if (blob.type !== 'image/jpeg') throw new Error('当前浏览器无法生成快速照片');
-          return { file: new File([blob], `quick-photo-${Date.now()}.jpg`, { type: 'image/jpeg' }), width, height };
-        } finally {
-          canvas.width = 1;
-          canvas.height = 1;
-        }
+        const { blob, width, height } = await encodeJpeg(source, sourceWidth, sourceHeight);
+        return { file: new File([blob], `quick-photo-${Date.now()}.jpg`, { type: 'image/jpeg' }), width, height };
       }
 
       function stopQuickCamera() {
@@ -2374,7 +2637,7 @@
         try {
           const photo = await createQuickPhoto(cameraPreview, cameraPreview.videoWidth, cameraPreview.videoHeight);
           stopQuickCamera();
-          addFiles([photo.file]);
+          addFiles([photo.file], { keepOriginal: true });
           if (await saveEntry()) {
             const seconds = ((performance.now() - startedAt) / 1000).toFixed(1);
             showToast(`快速照片已上传：${photo.width}×${photo.height}、${formatBytes(photo.file.size)}，用时 ${seconds} 秒`);
@@ -2387,7 +2650,10 @@
 
       // ===== 事件 =====
 
-      editor.addEventListener('input', updateCounter);
+      editor.addEventListener('input', () => {
+        updateCounter();
+        schedulePersistDraftText();
+      });
       editor.addEventListener('keydown', event => {
         if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
           event.preventDefault();
@@ -2475,7 +2741,11 @@
         installButton.hidden = true;
         document.documentElement.dataset.standalone = 'true';
       });
-      window.addEventListener('online', () => { checkServerStatus(); loadEntries(); });
+      window.addEventListener('online', () => {
+        checkServerStatus();
+        loadEntries();
+        if (retryWhenOnline && !saving) saveEntry();
+      });
       window.addEventListener('offline', () => setServerStatus(false));
 
       if ('serviceWorker' in navigator) {
@@ -2505,6 +2775,7 @@
       updateInstallButton();
       setServerStatus(navigator.onLine);
       updateCounter();
+      queueDraftTask(restoreDraft);
       loadEntries();
       setInterval(() => { if (!saving) loadEntries({ silent: true }); }, 30000);
     </script>

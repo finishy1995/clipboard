@@ -41,5 +41,8 @@
 
 2026-11-29：完成 v0.1.0（MVP）重构（FastAPI、文字块 + 文件块、分片上传、幂等写入、可选 API Token、v51 迁移脚本、pytest）。
 
-已验证：mongomock、独立 MongoDB 8.0 测试容器、只读根文件系统的 Docker 镜像、Chromium 桌面与移动视口模拟。
+2026-11-30：v0.2.0，上传提速：图片默认在浏览器压缩（每张图可单独勾选原图）、分片改为 1 MB 并加超时重试、草稿存入
+IndexedDB 支持刷新后续传。直传 S3 协议对象存储留作 TODO（见 README“后续计划”）。
+
+v0.1.0 已验证：mongomock、独立 MongoDB 8.0 测试容器、只读根文件系统的 Docker 镜像、Chromium 桌面与移动视口模拟。
 iOS Safari 和 Android 真机未实测。

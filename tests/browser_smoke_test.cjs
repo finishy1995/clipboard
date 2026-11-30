@@ -28,7 +28,7 @@ async function run() {
 
   // Text + two files (one large enough to need several chunks) become a single entry.
   await page.fill('#content', '第一条：文字和文件');
-  const big = Buffer.alloc(700 * 1024, 7);
+  const big = Buffer.alloc(2500 * 1024, 7);
   await page.setInputFiles('#file-input', [
     { name: 'photo.png', mimeType: 'image/png', buffer: PNG },
     { name: report, mimeType: 'application/pdf', buffer: big },
@@ -79,6 +79,74 @@ async function run() {
   await entriesAre(3);
   const photo = page.locator('.entry', { hasText: 'quick-photo-' }).first();
   assert.match(await photo.locator('.image-tile .file-name').innerText(), /^quick-photo-\d+\.jpg$/);
+
+  // Large images are compressed to a 1280 px JPEG unless the image's “原图” box is checked.
+  const addNoiseImage = name => page.evaluate(async fileName => {
+    const canvas = Object.assign(document.createElement('canvas'), { width: 1600, height: 1200 });
+    const context = canvas.getContext('2d');
+    const pixels = context.createImageData(canvas.width, canvas.height);
+    let seed = 2463534242;
+    for (let i = 0; i < pixels.data.length; i += 1) {
+      seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+      pixels.data[i] = seed & 255;
+    }
+    for (let i = 3; i < pixels.data.length; i += 4) pixels.data[i] = 255;
+    context.putImageData(pixels, 0, 0);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([blob], fileName, { type: 'image/png' }));
+    const input = document.querySelector('#file-input');
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change'));
+    return blob.size;
+  }, name);
+  const tileWidth = entry => entry.locator('.image-tile img').evaluate(img =>
+    img.complete && img.naturalWidth ? img.naturalWidth
+      : new Promise(resolve => img.addEventListener('load', () => resolve(img.naturalWidth), { once: true })));
+
+  const compressedName = `compress-${Date.now()}`;
+  const pngSize = await addNoiseImage(`${compressedName}.png`);
+  await page.waitForFunction(() => document.querySelector('.draft-file .file-size').textContent.includes('→'));
+  await page.click('#save-button');
+  await entriesAre(4);
+  const compressed = page.locator('.entry', { hasText: compressedName }).first();
+  assert.equal(await compressed.locator('.image-tile .file-name').innerText(), `${compressedName}.jpg`);
+  assert.equal(await tileWidth(compressed), 1280);
+
+  const originalName = `original-${Date.now()}`;
+  await addNoiseImage(`${originalName}.png`);
+  await page.locator('.draft-file .original-toggle input').check();
+  await page.click('#save-button');
+  await entriesAre(5);
+  const original = page.locator('.entry', { hasText: originalName }).first();
+  assert.equal(await original.locator('.image-tile .file-name').innerText(), `${originalName}.png`);
+  assert.equal(await tileWidth(original), 1600);
+  assert.ok(pngSize > 1024 * 1024, 'test image spans several chunks');
+
+  // An upload interrupted mid-way survives a reload and resumes from the server's offset.
+  const resumeName = `resume-${Date.now()}.bin`;
+  let patches = 0;
+  const cutAfterFirstChunk = route => (route.request().method() === 'PATCH' && ++patches > 1
+    ? route.abort('internetdisconnected') : route.continue());
+  await page.route('**/api/uploads/*', cutAfterFirstChunk);
+  await page.fill('#content', '断点续传');
+  await page.setInputFiles('#file-input', [
+    { name: resumeName, mimeType: 'application/octet-stream', buffer: Buffer.alloc(2500 * 1024, 3) },
+  ]);
+  await page.click('#save-button');
+  await page.waitForSelector('.toast.error.show', { timeout: 60000 });
+  await page.unroute('**/api/uploads/*', cutAfterFirstChunk);
+  await page.reload();
+  await page.waitForSelector('.draft-file');
+  assert.equal(await page.inputValue('#content'), '断点续传');
+  let resumedPatches = 0;
+  page.on('request', req => { if (req.method() === 'PATCH' && req.url().includes('/api/uploads/')) resumedPatches += 1; });
+  await page.click('#save-button');
+  await entriesAre(6);
+  assert.equal(resumedPatches, 2, 'only the remaining chunks are sent after reload');
+  assert.equal(await page.locator('.draft-file').count(), 0);
+  const expectedNetworkError = /Failed to load resource|ERR_INTERNET_DISCONNECTED/;
+  errors.splice(0, errors.length, ...errors.filter(message => !expectedNetworkError.test(message)));
 
   // Unpin so reruns start from the same order.
   await target.getByRole('button', { name: '取消置顶这条记忆' }).click();
