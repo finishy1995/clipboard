@@ -1,5 +1,7 @@
 from conftest import upload
 
+from app import __version__
+
 
 def add(client, content='', file_ids=(), captured_at=None):
     body = {'content': content, 'fileIds': list(file_ids)}
@@ -109,7 +111,7 @@ def test_unattached_file_is_not_readable(client):
 
 
 def test_health(client, state):
-    assert client.get('/health').json() == {'status': 'ok'}
+    assert client.get('/health').json() == {'status': 'ok', 'version': __version__}
     storage = client.get('/api/health/storage').json()
     assert storage['status'] == 'ok' and storage['mongo'] and storage['hotWritable']
     assert storage['hotFreeBytes'] > 0

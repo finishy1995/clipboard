@@ -8,10 +8,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
+from . import __version__
 from .api.routes import router
 from .config import Settings
 from .core import ApiError
@@ -36,6 +37,9 @@ STATIC_FILES = {
     **{f'/icons/{name}': (f'icons/{name}', 'image/png', 'public, max-age=31536000, immutable')
        for name in ('icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png')},
 }
+# The app shell carries the version as a placeholder; it must change on every release so PWA caches roll over.
+VERSIONED_FILES = {'index.html', 'manifest.webmanifest', 'service-worker.js'}
+VERSION_PLACEHOLDER = b'__APP_VERSION__'
 
 
 def error(status: int, message: str, **extra) -> JSONResponse:
@@ -62,7 +66,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         if db is None:
             state.db.client.close()
 
-    app = FastAPI(title='Memory', version='mvp-1', lifespan=lifespan,
+    app = FastAPI(title='Memory', version=__version__, lifespan=lifespan,
                   description='先记住，再理解。所有 /api 接口在配置 API_TOKENS 后需要 `Authorization: Bearer <token>`。')
     app.state.settings = settings
 
@@ -91,7 +95,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         request.app.state.db.command('ping')
         if not request.app.state.store.writable():
             return error(503, '文件目录不可用')
-        return {'status': 'ok'}
+        return {'status': 'ok', 'version': __version__}
 
     @app.get('/api/health/storage', summary='核心存储健康')
     def storage_health(request: Request):
@@ -108,15 +112,20 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
                 'hotFreeBytes': free, 'lowSpace': free < settings.hot_disk_min_free_bytes}
         return JSONResponse(body, status_code=200 if ok else 503)
 
+    def static_file(relative: str, media_type: str, headers: dict[str, str]) -> Response:
+        path = settings.static_dir / relative
+        if relative in VERSIONED_FILES:
+            body = path.read_bytes().replace(VERSION_PLACEHOLDER, __version__.encode())
+            return Response(body, media_type=media_type, headers=headers)
+        return FileResponse(path, media_type=media_type, headers=headers)
+
     @app.get('/', include_in_schema=False)
     def index():
-        return FileResponse(settings.static_dir / 'index.html', media_type='text/html; charset=utf-8',
-                            headers=HTML_HEADERS)
+        return static_file('index.html', 'text/html; charset=utf-8', HTML_HEADERS)
 
     def static_route(relative: str, media_type: str, cache: str):
         def handler():
-            return FileResponse(settings.static_dir / relative, media_type=media_type,
-                                headers={'Cache-Control': cache, 'X-Content-Type-Options': 'nosniff'})
+            return static_file(relative, media_type, {'Cache-Control': cache, 'X-Content-Type-Options': 'nosniff'})
         return handler
 
     for route, (relative, media_type, cache) in STATIC_FILES.items():

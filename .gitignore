@@ -6,9 +6,9 @@
 !.dockerignore
 !Dockerfile
 !README.md
+!AGENTS.md
 !PROJECT_HANDOFF.md
 !compose.yaml
-!compose.memory1.yaml
 !pyproject.toml
 !requirements.txt
 !requirements-dev.txt

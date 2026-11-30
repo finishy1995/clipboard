@@ -1,45 +1,51 @@
 # Memory
 
-Memory 是一个运行在私人服务器上的个人记忆库，遵循“先记住，再理解”：
-记录路径最短，原始内容不可变、长期保留。设计依据见
-《Storage-First 笔记存储与异步理解系统 项目计划书》；当前版本是其中
-“记住核心”的 MVP。
+运行在私人服务器上的个人记忆库，遵循“先记住，再理解”：记录路径最短，原始内容不可变、长期保留。
+当前版本是《Storage-First 笔记存储与异步理解系统 项目计划书》中“记住核心”的 MVP（版本号见下文“版本号”）。
+生产部署与回滚见 `PROJECT_HANDOFF.md`。
 
-## MVP 功能
+技术栈：Python 3.13、FastAPI + uvicorn（单 worker）、MongoDB（pymongo）、原生 HTML/CSS/JS（无构建步骤）、Docker Compose。
 
-- 每条记录由两块组成：**文字块**（纯文本，最多 200 KB）和**文件块**
-  （0–20 个任意格式文件，单个最大 100 MB）。两者至少一项非空，不做排版或图文混排。
-- 网页输入区：写文字，点“添加文件”、粘贴或拖入文件，点击“存入 Memory”或
-  Ctrl／⌘＋回车保存。文件分 8 MB 分片上传，断网后重试会从已接收的位置续传。
-- “写今日日记”按 `static/index.html` 中的 `<template id="diary-template">` 填入
-  文字块；`{{date}}`、`{{weekday}}` 自动替换，`{{cursor}}` 为光标位置。已添加的文件保留。
-- “快速拍照上传”用后置摄像头拍一张照片（最长边 1280 px 的 JPEG），并与当前文字一起立即保存。
-- 置顶／取消置顶；列表先显示置顶记录，再按记录时间倒序显示，最多 100 条。
-- 搜索文字和文件名：多个关键词须全部命中，命中处高亮。
-- 图片文件显示缩略图，点击后全屏查看（支持缩放和拖动）；其他文件显示名称、大小和下载链接。
-- 记录不可编辑、不可删除；置顶是唯一会变化的状态。
-- PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存任何用户内容。
+## 功能
 
-本版不做：任何可选 worker（理解、冷热分层、备份 worker、连接器、每日回顾）、NAS、App、CLI。
+- 每条记录 = **文字块**（纯文本，最多 200 KB）+ **文件块**（0–20 个任意格式文件，单个最大 100 MB），
+  至少一项非空，不做排版或图文混排。
+- 输入区可写文字，添加、粘贴或拖入文件，点“存入 Memory”或 Ctrl／⌘＋回车保存。文件按 8 MB 分片上传，断网重试会续传。
+- “写今日日记”按 `static/index.html` 中的 `<template id="diary-template">` 填入文字块：
+  `{{date}}`、`{{weekday}}` 自动替换，`{{cursor}}` 为光标位置。
+- “快速拍照上传”用后置摄像头拍一张 JPEG（最长边 1280 px），与当前文字一起立即保存。
+- 列表先显示置顶记录，再按记录时间倒序，最多 100 条；搜索文字和文件名，多个关键词须全部命中并高亮。
+- PNG、JPEG、WebP、GIF、AVIF 显示缩略图，可全屏缩放拖动；其他文件显示名称、大小和下载链接。
+- 记录不可编辑、不可删除，置顶是唯一可变状态。未完成的上传和未挂到记录的文件 24 小时后清理。
+- PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存用户内容。
 
-## 架构
+本版不做：理解、冷热分层、备份 worker、连接器、每日回顾等可选 worker，以及 NAS、App、CLI。
 
-- `app/main.py`：FastAPI 应用工厂、错误映射、静态资源。
-- `app/filestore.py`：热层文件。先写 `.tmp`，边写边算 sha256，fsync 后原子 rename 到
-  `/data/hot/files/{分片}/{分片}/{fileId}`。
-- `app/services/uploads.py`：分片上传会话。
-- `app/services/ingest.py`：唯一写入路径。文件和 MongoDB 元数据都提交成功后才返回成功；
-  支持 `Idempotency-Key`。
-- `app/services/documents.py`：列表、搜索、时间线、置顶。
-- `scripts/migrate_v51.py`：从 v51 的 `entries` 集合一次性迁移。
+## 目录
 
-MongoDB 集合：`documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）。
-文件字节只存在磁盘上，不存进 MongoDB。
+| 文件 | 作用 |
+| --- | --- |
+| `app/main.py` | 应用工厂、错误映射（503/507）、静态资源与安全响应头 |
+| `app/api/routes.py` | REST 路由，只做参数解析 |
+| `app/services/ingest.py` | 唯一写入路径：文件与元数据都提交后才返回成功，支持 `Idempotency-Key` |
+| `app/services/uploads.py` | 分片上传会话与过期清理 |
+| `app/services/documents.py` | 列表、搜索、时间线、置顶 |
+| `app/filestore.py` | 热层文件：先写 `.tmp`、边写边算 sha256、fsync 后原子 rename |
+| `app/db.py`、`app/config.py` | MongoDB 索引、环境变量 |
+| `static/index.html` | 单页界面，包含全部 CSS 与 JavaScript |
+| `static/manifest.webmanifest`、`static/service-worker.js` | PWA 配置与应用外壳缓存 |
+| `scripts/migrate_v51.py` | 从 v51 `entries` 集合一次性迁移 |
+| `scripts/backup_memory.py` | 宿主机上的成套备份（数据库 + 文件） |
+| `tests/` | pytest 单元／集成测试与 Playwright 冒烟测试 |
+
+数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）；
+文件字节只存在数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
+v51 遗留的 `entries` 集合和 `/data/uploads` 只供迁移和回退读取。
 
 ## REST API
 
-完整接口文档在服务的 `/docs`（OpenAPI）。设置 `API_TOKENS` 后，所有 `/api/*`
-都需要 `Authorization: Bearer <token>`；网页第一次请求时会提示输入一次 Token。
+完整文档在服务的 `/docs`。设置 `API_TOKENS` 后，所有 `/api/*` 需要 `Authorization: Bearer <token>`，
+网页首次请求时会提示输入。
 
 | 方法与路径 | 作用 |
 | --- | --- |
@@ -52,20 +58,20 @@ MongoDB 集合：`documents`（记录）、`files`（文件元数据）、`uploa
 | `GET /api/documents?q=&limit=` | 列表与搜索 |
 | `GET /api/documents/{id}` | 单条记录 |
 | `PATCH /api/documents/{id}/pin` | `{pinned: true/false}` |
-| `GET /api/timeline?date=YYYY-MM-DD` | 某一天（`TIMEZONE`，默认 Asia/Shanghai）的记录 |
+| `GET /api/timeline?date=YYYY-MM-DD` | 某一天（按 `TIMEZONE`）的记录 |
 | `GET /api/files/{id}/content[?download=1]` | 读取文件，支持 Range |
 | `GET /health`、`GET /api/health/storage` | 健康检查（无需 Token） |
 
-示例：
+网页先分片上传再调用 `POST /api/ingest`；脚本可直接用 multipart：
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
   -F content='会议纪要' -F files=@slides.pdf -F files=@photo.jpg \
-  https://memory.example.org/api/ingest
+  https://memory.finishy1995.win/api/ingest
 ```
 
-错误统一返回 `{"error": "..."}`。数据库不可用时返回 503，磁盘写满时返回 507，
-都不会返回假成功。重试时带上同一个 `Idempotency-Key` 只会产生一条记录。
+错误统一返回 `{"error": "..."}`；数据库不可用返回 503，磁盘写满返回 507，不会返回假成功。
+重试时带同一个 `Idempotency-Key` 只会产生一条记录。
 
 ## 配置
 
@@ -75,12 +81,14 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
 | `HOT_ROOT` | `/data/hot/files` | 热层文件目录 |
 | `MAX_FILE_MB` | `100` | 单个文件上限 |
 | `MAX_FILES_PER_ENTRY` | `20` | 每条记录的文件数上限 |
-| `UPLOAD_SESSION_TTL_HOURS` | `24` | 过期的上传会话和未挂到记录的文件会在启动和新建上传时清理 |
+| `UPLOAD_SESSION_TTL_HOURS` | `24` | 过期上传会话和未挂载文件在启动和新建上传时清理 |
 | `API_TOKENS` | 空 | 逗号分隔；为空时不鉴权（生产环境前面有 Cloudflare） |
 | `TIMEZONE` | `Asia/Shanghai` | 时间线按此时区划分日期 |
 | `HOT_DISK_MIN_FREE_MB` | `1024` | `/api/health/storage` 中 `lowSpace` 的阈值 |
 
-## 管理
+`.secrets/memory.env` 保存专用账号的 `MONGO_URI`；应用通过外部网络 `mongodb-shared` 连接 `mongodb:27017`。
+
+## 运行
 
 ```sh
 docker compose up -d --build
@@ -89,60 +97,68 @@ docker compose logs -f
 docker compose down
 ```
 
-数据保存在 Docker 数据卷 `lan-clipboard-8016-data` 中：新文件在 `/data/hot/files`，
-v51 的旧附件仍在 `/data/uploads`（迁移只读取，不修改）。不要执行
-`docker compose down -v`，也不要删除这个数据卷。应用只运行一个 uvicorn worker。
-
-`.secrets/memory.env` 保存专用账号的 `MONGO_URI`；应用通过外部网络 `mongodb-shared`
-连接 `mongodb:27017`。
+只运行一个 uvicorn worker（上传会话依赖进程内锁）。**不要执行 `docker compose down -v`，也不要删除数据卷
+`lan-clipboard-8016-data`。**
 
 ## 从 v51 迁移
 
-迁移把旧 `entries` 集合转换为新的 `documents` / `files`：文字作为文字块；图片和附件
-按原顺序进入文件块（图片在文字中的位置不再保留）；待办拼成纯文本，每项一行
-`- [Stage n] 内容`。置顶状态、创建时间（作为 `capturedAt`）都会保留，旧数字 ID
-记在 `legacy.id` 中。文件是复制进热层，旧集合和 `/data/uploads` 保持原样。
+旧 `entries` 转为 `documents` / `files`：文字作为文字块，图片和附件按原顺序进入文件块（不再保留图文位置），
+待办拼成每行一项的 `- [Stage n] 内容`。置顶、创建时间（作为 `capturedAt`）保留，旧 ID 记在 `legacy.id`。
+文件复制进热层，旧集合和 `/data/uploads` 保持原样。
 
 ```sh
 docker compose exec clipboard python scripts/migrate_v51.py --dry-run
 docker compose exec clipboard python scripts/migrate_v51.py --report /data/migrate-v51.json
 ```
 
-报告包含条目数、文件数、字节数，以及缺失文件、sha256 不一致和大小不一致的清单；
-有任何问题时退出码为 1。脚本可以重复执行，已迁移的条目会跳过。
-
-回退：旧 `entries` 集合和 `/data/uploads` 没有被改动，可以直接用旧镜像启动 v51；
-但切换后新增的记录只存在于 `documents` / `files` 中。
+报告列出条目数、文件数、字节数，以及缺失文件、sha256 或大小不一致的清单；有问题时退出码为 1。
+脚本可重复执行，已迁移的条目会跳过。
 
 ## 备份
 
-用户 cron 每天 **03:25（Asia/Shanghai）** 运行 `scripts/backup_memory.py`：短暂停止
-Memory 后，成套备份 `memory` 数据库（`memory.archive.gz`）和文件目录 `hot/`、
-`uploads/`（`files.tar.gz`），写入 SHA256 清单后再恢复应用。最近 7 天的备份默认保存在
-项目目录下的 `backups/memory-daily/`（已被 git 和 Docker 构建忽略），可用
-`--backup-dir` 或环境变量 `MEMORY_BACKUP_DIR` 改到其他位置。
+用户 cron 每天 **03:25（Asia/Shanghai）** 运行 `scripts/backup_memory.py`：短暂停止应用，备份 `memory`
+数据库（`memory.archive.gz`）和文件目录 `hot/`、`uploads/`（`files.tar.gz`），写入 SHA256 清单后恢复应用。
+默认保留最近 7 天，位于 `backups/memory-daily/`（已被 git 和 Docker 忽略），可用 `--backup-dir` 或
+`MEMORY_BACKUP_DIR` 修改。
 
-## 测试
+## 测试与验证
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/pytest                              # 单元测试，使用 mongomock，不需要数据库
-.venv/bin/pytest --cov                        # 覆盖率
+.venv/bin/pytest                    # 单元测试，mongomock，无需数据库
+.venv/bin/pytest --cov              # 覆盖率
 TEST_MONGO_URI=mongodb://127.0.0.1:27017 .venv/bin/pytest -m integration   # 真实 MongoDB，随机库，结束后删除
+git diff --check
+```
+
+修改 `static/index.html` 后检查内联脚本语法：
+
+```sh
+node -e 'const fs=require("fs"); const html=fs.readFileSync("static/index.html","utf8"); const m=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]; if(m.length!==1) throw new Error(m.length); new Function(m[0][1]); console.log("inline JavaScript syntax OK")'
+```
+
+浏览器冒烟测试会写入数据，**只能对隔离的测试实例运行**：
+
+```sh
 BASE_URL=http://127.0.0.1:8016 PLAYWRIGHT_MODULE=/path/to/playwright node tests/browser_smoke_test.cjs
 ```
 
-浏览器冒烟测试会写入数据，只能对隔离的测试实例运行。它覆盖文字＋多文件保存、
-分片上传、大图预览、日记模板、置顶、搜索、快速拍照（Chromium 虚拟摄像头）和
-393 px 宽视口；不代表 iOS Safari 或 Android 真机验证。
+它覆盖文字＋多文件保存、分片上传、大图预览、日记模板、置顶、搜索、快速拍照（Chromium 虚拟摄像头）和
+393 px 宽视口，不代表 iOS Safari 或 Android 真机。涉及界面时，另在 `393 × 852`、`432 × 960` 和 320 px
+宽视口检查：没有横向滚动，Safari 聚焦输入框不自动放大，刘海和底部手势区不遮挡内容。
 
-## 手机与 PWA
+## PWA 维护
 
-页面适配 iPhone、iPad 和安卓手机，支持安全区域、动态视口和独立窗口。Safari 中通过
-“分享 → 添加到主屏幕”安装；Chrome 中通过菜单中的“安装应用”或“添加到主屏幕”安装。
-修改页面外壳、manifest 或图标时，需要按 `PROJECT_HANDOFF.md` 递增缓存版本。
+Safari 通过“分享 → 添加到主屏幕”安装，Chrome 通过菜单中的“安装应用”安装。Service Worker 只缓存 HTML、
+manifest 和图标，不缓存 `/api/`、`/health` 或文件内容；首次安装不刷新页面，之后的更新只在输入区为空时刷新。
 
-## memory1 独立实例（已停用）
+## 版本号
 
-`compose.memory1.yaml` 只用于恢复已停用的 `memory1-8019` 实例，不随本版本更新，
-也不作为日常部署步骤。请勿对其执行 `down -v`。
+版本号采用语义化版本 `vX.Y.Z`，与旧版 `v51` 这类整数编号区分。**唯一来源是 `app/__init__.py` 的
+`__version__`**（不带 `v`），发布新版本、或修改页面外壳、manifest、缓存策略时只改这一处。
+
+- `index.html`、`manifest.webmanifest`、`service-worker.js` 中的 `__APP_VERSION__` 由后端在返回时替换，
+  因此 Service Worker 缓存名和离线启动地址随版本变化，旧缓存在新版本激活时清理。静态文件必须经后端访问。
+- `/health` 和 `/docs` 显示当前版本。
+- `compose.yaml` 的镜像标签固定为 `memory:latest`；部署时另打 `memory:vX.Y.Z` 标签用于回滚（见 `PROJECT_HANDOFF.md`）。
+- 图标查询参数（`?v=14`）独立编号，只在图标文件变化时递增。

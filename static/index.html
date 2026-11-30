@@ -2489,7 +2489,7 @@
         });
         window.addEventListener('load', () => {
           navigator.serviceWorker
-            .register('/service-worker.js?v=52', { updateViaCache: 'none' })
+            .register('/service-worker.js?v=__APP_VERSION__', { updateViaCache: 'none' })
             .then(async registration => {
               if (registration.waiting) registration.waiting.postMessage({ type: 'ACTIVATE_UPDATE' });
               await registration.update();
