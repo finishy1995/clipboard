@@ -1248,6 +1248,10 @@
       .memory-search input::placeholder { color:#708299; }
       .memory-search input:focus { outline:2px solid rgba(0,122,255,.45); outline-offset:1px; border-color:#478fdf; background:#fff; }
       .memory-search button { flex-shrink:0; min-height:42px; font-size:13px; }
+      .history-group + .history-group { margin-top:28px; }
+      .history-subtitle { display:flex; align-items:baseline; gap:8px; margin:0 2px 12px; font-size:17px; font-weight:700; }
+      .pager { display:flex; flex-wrap:wrap; justify-content:center; gap:10px; margin-top:18px; }
+      .pager button { min-height:42px; font-size:13px; }
       .search-highlight { color:#343015; background:#fff0a6; border-radius:3px; box-shadow:0 0 0 2px #fff0a6; }
       .search-file-match { display:block; margin:8px 0; color:#526477; font-size:13px; }
       [hidden] { display:none !important; }
@@ -1381,7 +1385,6 @@
         <div class="history-heading">
           <div class="history-title">
             <h2 id="history-title">我的记忆</h2>
-            <span class="count" id="entry-count"></span>
           </div>
         </div>
         <div class="memory-search" role="search" aria-label="搜索记忆">
@@ -1389,8 +1392,20 @@
           <input id="memory-search" type="search" maxlength="200" autocomplete="off" placeholder="搜索记忆或文件名…" />
           <button id="clear-search" class="secondary" type="button" hidden>清除搜索</button>
         </div>
-        <div class="history" id="history" aria-live="polite">
-          <div class="loading">正在读取记忆……</div>
+        <div class="history-group" id="pinned-group" hidden>
+          <h3 class="history-subtitle">置顶 <span class="count" id="pinned-count"></span></h3>
+          <div class="history" id="pinned-history" aria-live="polite"></div>
+        </div>
+        <div class="history-group" id="latest-group">
+          <h3 class="history-subtitle">最新 <span class="count" id="latest-count"></span></h3>
+          <div class="history" id="latest-history" aria-live="polite">
+            <div class="loading">正在读取记忆……</div>
+          </div>
+          <nav class="pager" id="latest-pager" aria-label="最新记忆翻页" hidden>
+            <button class="secondary" id="page-prev" type="button">上一页</button>
+            <button class="secondary" id="page-next" type="button">下一页</button>
+            <button class="secondary" id="page-latest" type="button">回到最新</button>
+          </nav>
         </div>
       </section>
     </main>
@@ -1507,8 +1522,16 @@
       const imageViewerImage = $("#image-viewer-image");
       const imageViewerClose = $("#image-viewer-close");
       const counter = $("#counter");
-      const history = $("#history");
-      const entryCount = $("#entry-count");
+      const pinnedGroup = $("#pinned-group");
+      const pinnedHistory = $("#pinned-history");
+      const pinnedCount = $("#pinned-count");
+      const latestGroup = $("#latest-group");
+      const latestHistory = $("#latest-history");
+      const latestCount = $("#latest-count");
+      const latestPager = $("#latest-pager");
+      const pagePrev = $("#page-prev");
+      const pageNext = $("#page-next");
+      const pageLatest = $("#page-latest");
       const toast = $("#toast");
       const installButton = $("#install-button");
       const forceRefreshButton = $("#force-refresh");
@@ -1521,8 +1544,11 @@
       const clearSearch = $("#clear-search");
       const encoder = new TextEncoder();
 
-      let entries = [];
-      let entriesLoaded = false;
+      const PAGE_SIZE = 20;
+      let pinnedEntries = [], pinnedLoaded = false, pinnedRequestSequence = 0;
+      let latestEntries = [], latestLoaded = false, latestRequestSequence = 0;
+      // Start cursor of every page visited; the last one is the current page, `null` is the newest page.
+      let pageCursors = [null], nextCursor = null;
       let draftFiles = [];
       let pendingSave = null;
       let saving = false;
@@ -1534,7 +1560,7 @@
       let deferredInstallPrompt = null;
       let cameraStream = null;
       let reloadingForServiceWorker = false;
-      let searchTimer, searchComposing = false, entryRequestSequence = 0;
+      let searchTimer, searchComposing = false;
 
       function byteLength(text) {
         return encoder.encode(text).length;
@@ -1688,12 +1714,20 @@
         return terms.every(term => fields.some(field => field.includes(term)));
       }
 
+      function runSearch() {
+        clearTimeout(searchTimer);
+        pageCursors = [null];
+        nextCursor = null;
+        loadEntries({ force: true });
+      }
+
       function scheduleSearch() {
         clearTimeout(searchTimer);
-        entryRequestSequence++;
+        pinnedRequestSequence++;
+        latestRequestSequence++;
         clearSearch.hidden = !searchInput.value;
         if (searchComposing) return;
-        searchTimer = setTimeout(() => loadEntries({ force: true }), 250);
+        searchTimer = setTimeout(runSearch, 250);
       }
 
       searchInput.addEventListener('input', scheduleSearch);
@@ -1702,7 +1736,7 @@
       clearSearch.addEventListener('click', () => { searchInput.value = ''; scheduleSearch(); searchInput.focus(); });
       searchInput.addEventListener('keydown', event => {
         if (event.key === 'Escape' && !event.isComposing) { searchInput.value = ''; scheduleSearch(); }
-        if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); clearTimeout(searchTimer); loadEntries({ force: true }); }
+        if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); runSearch(); }
       });
 
       // ===== 安装与外壳 =====
@@ -1986,25 +2020,48 @@
         return block;
       }
 
-      function renderEntries() {
-        const scroll = { x: window.scrollX, y: window.scrollY };
-        const visibleEntries = entries.filter(matchesSearch);
-        history.replaceChildren();
-        entryCount.textContent = searchQuery() ? `${visibleEntries.length} 条匹配` : `${entries.length} 条`;
+      function renderEmpty(container, titleText, descriptionText) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        const title = document.createElement('strong');
+        title.textContent = titleText;
+        const description = document.createElement('span');
+        description.textContent = descriptionText;
+        empty.append(title, description);
+        container.replaceChildren(empty);
+      }
 
-        if (!visibleEntries.length) {
-          const empty = document.createElement('div');
-          empty.className = 'empty';
-          const title = document.createElement('strong');
-          title.textContent = searchQuery() ? '没有找到匹配的记忆' : '还没有保存内容';
-          const description = document.createElement('span');
-          description.textContent = searchQuery() ? '试试其他关键词，或清除搜索查看全部记忆。' : '在上方写点什么或添加文件，第一条记录会显示在这里。';
-          empty.append(title, description);
-          history.append(empty);
-          return;
+      function renderPinned() {
+        pinnedGroup.hidden = !pinnedEntries.length;
+        pinnedCount.textContent = pinnedEntries.length ? `${pinnedEntries.length} 条` : '';
+        renderList(pinnedHistory, pinnedEntries);
+      }
+
+      function renderLatest({ keepScroll = true } = {}) {
+        const page = pageCursors.length - 1;
+        const start = page * PAGE_SIZE;
+        latestCount.textContent = latestEntries.length ? `第 ${start + 1}-${start + latestEntries.length} 条` : '';
+        latestPager.hidden = page === 0 && !nextCursor;
+        pagePrev.disabled = page === 0;
+        pageNext.disabled = !nextCursor;
+        pageLatest.hidden = page < 2;
+        if (latestEntries.length) {
+          renderList(latestHistory, latestEntries, keepScroll);
+        } else if (searchQuery()) {
+          renderEmpty(latestHistory, '没有找到匹配的记忆', '试试其他关键词，或清除搜索查看全部记忆。');
+        } else if (page > 0) {
+          renderEmpty(latestHistory, '没有更早的记忆了', '点“上一页”或“回到最新”继续浏览。');
+        } else if (pinnedEntries.length) {
+          renderEmpty(latestHistory, '没有未置顶的记忆', '新记录会显示在这里。');
+        } else {
+          renderEmpty(latestHistory, '还没有保存内容', '在上方写点什么或添加文件，第一条记录会显示在这里。');
         }
+      }
 
-        for (const entry of visibleEntries) {
+      function renderList(container, list, keepScroll = true) {
+        const scroll = { x: window.scrollX, y: window.scrollY };
+        container.replaceChildren();
+        for (const entry of list) {
           const article = document.createElement('article');
           article.className = 'entry';
           article.dataset.entryId = entry.id;
@@ -2051,35 +2108,88 @@
             article.append(content);
           }
           if (entry.files.length) article.append(renderFileBlock(entry));
-          history.append(article);
+          container.append(article);
         }
-        requestAnimationFrame(() => window.scrollTo(scroll.x, scroll.y));
+        if (keepScroll) requestAnimationFrame(() => window.scrollTo(scroll.x, scroll.y));
       }
 
-      async function loadEntries({ silent = false, force = false } = {}) {
+      function renderLoadError(container) {
+        const message = document.createElement('div');
+        message.className = 'empty';
+        message.textContent = navigator.onLine ? '服务器暂时无法连接，请稍后重试。' : '当前处于离线状态，联网后会自动恢复。';
+        container.replaceChildren(message);
+      }
+
+      // The pinned and latest sections load independently, so one failing never blocks the other or the composer.
+      async function loadPinned({ silent = false, force = false } = {}) {
         const query = searchQuery();
-        const sequence = ++entryRequestSequence;
+        const sequence = ++pinnedRequestSequence;
         try {
-          const data = await api(query ? `/api/documents?q=${encodeURIComponent(query)}` : '/api/documents');
-          if (sequence !== entryRequestSequence || query !== searchQuery()) return false;
-          if (!force && entriesLoaded && JSON.stringify(entries) === JSON.stringify(data.documents)) return true;
-          entries = data.documents;
-          entriesLoaded = true;
-          renderEntries();
+          const data = await api(`/api/documents?${new URLSearchParams({ section: 'pinned', q: query })}`);
+          if (sequence !== pinnedRequestSequence || query !== searchQuery()) return false;
+          if (!force && pinnedLoaded && JSON.stringify(pinnedEntries) === JSON.stringify(data.documents)) return true;
+          pinnedEntries = data.documents;
+          pinnedLoaded = true;
+          renderPinned();
+          if (latestLoaded && !latestEntries.length) renderLatest();
           return true;
         } catch (error) {
-          if (sequence !== entryRequestSequence || query !== searchQuery()) return false;
+          if (sequence !== pinnedRequestSequence || query !== searchQuery()) return false;
           if (!silent) {
-            history.replaceChildren();
-            const message = document.createElement('div');
-            message.className = 'empty';
-            message.textContent = navigator.onLine ? '服务器暂时无法连接，请稍后重试。' : '当前处于离线状态，联网后会自动恢复。';
-            history.append(message);
+            pinnedGroup.hidden = false;
+            renderLoadError(pinnedHistory);
+          }
+          return false;
+        }
+      }
+
+      async function loadLatest({ silent = false, force = false, cursors = pageCursors, scrollToTop = false } = {}) {
+        const query = searchQuery();
+        const sequence = ++latestRequestSequence;
+        const params = new URLSearchParams({ section: 'latest', q: query, limit: String(PAGE_SIZE) });
+        const before = cursors[cursors.length - 1];
+        if (before) params.set('before', before);
+        try {
+          const data = await api(`/api/documents?${params}`);
+          if (sequence !== latestRequestSequence || query !== searchQuery()) return false;
+          const unchanged = latestLoaded && cursors === pageCursors && nextCursor === data.nextCursor
+            && JSON.stringify(latestEntries) === JSON.stringify(data.documents);
+          if (!force && unchanged) return true;
+          pageCursors = cursors;
+          latestEntries = data.documents;
+          nextCursor = data.nextCursor;
+          latestLoaded = true;
+          renderLatest({ keepScroll: !scrollToTop });
+          if (scrollToTop) latestGroup.scrollIntoView({ block: 'start', behavior: 'smooth' });
+          return true;
+        } catch (error) {
+          if (sequence !== latestRequestSequence || query !== searchQuery()) return false;
+          if (!silent) {
+            renderLoadError(latestHistory);
             showToast(error.message, true);
           }
           return false;
         }
       }
+
+      async function loadEntries(options = {}) {
+        const results = await Promise.all([loadPinned(options), loadLatest(options)]);
+        return results.every(Boolean);
+      }
+
+      async function goToPage(cursors) {
+        pagePrev.disabled = pageNext.disabled = pageLatest.disabled = true;
+        const loaded = await loadLatest({ silent: true, force: true, cursors, scrollToTop: true });
+        pageLatest.disabled = false;
+        if (!loaded) {
+          renderLatest();
+          showToast(navigator.onLine ? '加载失败，请稍后重试' : '当前处于离线状态', true);
+        }
+      }
+
+      pageNext.addEventListener('click', () => { if (nextCursor) goToPage([...pageCursors, nextCursor]); });
+      pagePrev.addEventListener('click', () => { if (pageCursors.length > 1) goToPage(pageCursors.slice(0, -1)); });
+      pageLatest.addEventListener('click', () => goToPage([null]));
 
       // ===== 输入区：文字块 + 文件块 =====
 
@@ -2560,11 +2670,15 @@
             headers: { 'Idempotency-Key': pendingSave.key },
             json: { content, fileIds },
           });
-          entries = [data.document, ...entries.filter(entry => entry.id !== data.document.id)];
           saving = false;
           clearDraft();
-          renderEntries();
-          loadEntries({ silent: true, force: true });
+          if (pageCursors.length === 1) {
+            if (matchesSearch(data.document)) {
+              latestEntries = [data.document, ...latestEntries.filter(entry => entry.id !== data.document.id)].slice(0, PAGE_SIZE);
+              renderLatest();
+            }
+            loadLatest({ silent: true, force: true });
+          }
           showToast(fileIds.length ? `已存入 Memory（${fileIds.length} 个文件）` : '记忆已存入 Memory');
           return true;
         } catch (error) {
@@ -2776,8 +2890,14 @@
       setServerStatus(navigator.onLine);
       updateCounter();
       queueDraftTask(restoreDraft);
-      loadEntries();
-      setInterval(() => { if (!saving) loadEntries({ silent: true }); }, 30000);
+      if (window.matchMedia('(pointer: fine)').matches) editor.focus({ preventScroll: true });
+      // History waits until the composer has painted, so recording is never held up by the list.
+      requestAnimationFrame(() => setTimeout(() => loadEntries(), 0));
+      setInterval(() => {
+        if (saving) return;
+        loadPinned({ silent: true });
+        if (pageCursors.length === 1) loadLatest({ silent: true });
+      }, 30000);
     </script>
   </body>
 </html>

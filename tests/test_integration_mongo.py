@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.filestore import FileStore
+from app.services.documents import LATEST_SORT, parse_cursor
 from conftest import upload
 from scripts.migrate_v51 import migrate
 
@@ -32,6 +33,21 @@ def test_upload_ingest_read_roundtrip(live):
     doc = live.post('/api/ingest', json={'content': 'x', 'fileIds': [file['id']]}).json()['document']
     assert live.get(f"/api/files/{file['id']}/content").content == b'hello world'
     assert live.get('/api/documents', params={'q': 'a.txt'}).json()['documents'][0]['id'] == doc['id']
+
+
+def test_latest_page_uses_index_without_memory_sort(live, real_db):
+    for i in range(30):
+        live.post('/api/ingest', json={'content': str(i)})
+    data = live.get('/api/documents', params={'section': 'latest'}).json()
+    assert len(data['documents']) == 20 and data['nextCursor']
+    second = live.get('/api/documents', params={'section': 'latest', 'before': data['nextCursor']}).json()
+    assert len(second['documents']) == 10 and second['nextCursor'] is None
+
+    captured, doc_id = parse_cursor(data['nextCursor'])
+    query = {'$and': [{'status': 'active'}, {'pinnedAt': None},
+                      {'$or': [{'capturedAt': {'$lt': captured}}, {'capturedAt': captured, '_id': {'$lt': doc_id}}]}]}
+    plan = str(real_db.documents.find(query).sort(LATEST_SORT).limit(21).explain()['queryPlanner']['winningPlan'])
+    assert 'timeline_pinned' in plan and "'SORT'" not in plan
 
 
 def test_migration_rerun_on_real_indexes(real_db, tmp_path):

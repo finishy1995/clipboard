@@ -66,7 +66,9 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供迁移和回退读取。
 | `PATCH /api/uploads/{id}` | 追加分片，需要 `Upload-Offset` 请求头 |
 | `POST /api/uploads/{id}/complete` | 校验并提交文件，返回 `fileId` |
 | `DELETE /api/uploads/{id}` | 取消未完成的上传 |
-| `GET /api/documents?q=&limit=` | 列表与搜索 |
+| `GET /api/documents?q=&limit=` | 列表与搜索（置顶在前，默认 100 条） |
+| `GET /api/documents?section=pinned&q=` | 全部置顶记录，按置顶时间倒序 |
+| `GET /api/documents?section=latest&q=&limit=20&before=` | 未置顶记录按时间倒序分页，返回 `{documents, nextCursor}`；把 `nextCursor` 作为 `before` 取下一页，为 `null` 时没有更多 |
 | `GET /api/documents/{id}` | 单条记录 |
 | `PATCH /api/documents/{id}/pin` | `{pinned: true/false}` |
 | `GET /api/timeline?date=YYYY-MM-DD` | 某一天（按 `TIMEZONE`）的记录 |
@@ -80,6 +82,9 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
   -F content='会议纪要' -F files=@slides.pdf -F files=@photo.jpg \
   https://memory.finishy1995.win/api/ingest
 ```
+
+网页的“我的记忆”分为置顶栏和最新栏，两栏独立加载，且在输入区显示之后才开始加载，不影响记录。最新栏每页 20 条，
+按 `(capturedAt, _id)` 做 `$lt` 键集分页，复用 `timeline_pinned` 索引，不用 `skip` 也不计总数，翻到深页也不变慢。
 
 错误统一返回 `{"error": "..."}`；数据库不可用返回 503，磁盘写满返回 507，不会返回假成功。
 重试时带同一个 `Idempotency-Key` 只会产生一条记录。
@@ -162,7 +167,8 @@ BASE_URL=http://127.0.0.1:8016 PLAYWRIGHT_MODULE=/path/to/playwright node tests/
 ## PWA 维护
 
 Safari 通过“分享 → 添加到主屏幕”安装，Chrome 通过菜单中的“安装应用”安装。Service Worker 只缓存 HTML、
-manifest 和图标，不缓存 `/api/`、`/health` 或文件内容；首次安装不刷新页面，之后的更新只在输入区为空时刷新。
+manifest 和图标，不缓存 `/api/`、`/health` 或文件内容。打开页面时先返回缓存的页面外壳并在后台更新，网络慢时也能立即记录；
+新版本通过新的 Service Worker 生效，首次安装不刷新页面，之后的更新只在输入区为空时刷新。
 
 ## 版本号
 

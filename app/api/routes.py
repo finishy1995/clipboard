@@ -140,8 +140,15 @@ def cancel_upload(upload_id: str, request: Request):
 # ===== 读取 =====
 
 @router.get('/documents', summary='记录列表与搜索')
-def list_documents(request: Request, q: str = '', limit: int | None = None):
-    return {'documents': request.app.state.documents.list(q, limit)}
+def list_documents(request: Request, q: str = '', limit: int | None = None,
+                   section: str = '', before: str | None = None):
+    documents = request.app.state.documents
+    if section == 'pinned':
+        return {'documents': documents.pinned_list(q)}
+    if section == 'latest':
+        return documents.latest_page(q, limit, before)
+    require(section == '', 'section 只能是 pinned 或 latest')
+    return {'documents': documents.list(q, limit)}
 
 
 @router.get('/documents/{doc_id}', summary='单条记录')

@@ -13,6 +13,21 @@ from ..core import ApiError, iso, require, utcnow
 from .uploads import public_file
 
 SORT = [('pinnedAt', DESCENDING), ('capturedAt', DESCENDING), ('_id', DESCENDING)]
+# With pinnedAt fixed to null, this sort is a suffix of the `timeline_pinned` index, so no in-memory sort.
+LATEST_SORT = [('capturedAt', DESCENDING), ('_id', DESCENDING)]
+PAGE_SIZE = 20
+PINNED_LIMIT = 500
+
+
+def parse_cursor(cursor: str) -> tuple[datetime, str]:
+    captured, sep, doc_id = cursor.partition('|')
+    require(sep and doc_id, '翻页参数无效')
+    try:
+        value = datetime.fromisoformat(captured.replace('Z', '+00:00'))
+    except ValueError:
+        raise ApiError(400, '翻页参数无效')
+    require(value.tzinfo is not None, '翻页参数无效')
+    return value, doc_id
 
 
 class DocumentService:
@@ -41,16 +56,40 @@ class DocumentService:
         require(doc is not None, '这条记录不存在', 404)
         return self.public([doc])[0]
 
-    def list(self, query: str = '', limit: int | None = None) -> list[dict]:
+    @staticmethod
+    def _filters(query: str) -> list[dict]:
         query = query.strip()
         require(len(query) <= 200, '搜索关键词不能超过 200 个字符')
-        limit = min(limit or self.settings.list_limit, 500)
         filters: list[dict] = [{'status': 'active'}]
         for term in query.split():
             regex = {'$regex': re.escape(term), '$options': 'i'}
             filters.append({'$or': [{'content': regex}, {'fileNames': regex}]})
-        docs = list(self.documents.find({'$and': filters}).sort(SORT).limit(limit))
+        return filters
+
+    def list(self, query: str = '', limit: int | None = None) -> list[dict]:
+        limit = min(limit or self.settings.list_limit, 500)
+        docs = list(self.documents.find({'$and': self._filters(query)}).sort(SORT).limit(limit))
         return self.public(docs)
+
+    def pinned_list(self, query: str = '') -> list[dict]:
+        filters = self._filters(query) + [{'pinnedAt': {'$type': 'date'}}]
+        docs = self.documents.find({'$and': filters}).sort([('pinnedAt', DESCENDING), ('_id', DESCENDING)])
+        return self.public(list(docs.limit(PINNED_LIMIT)))
+
+    def latest_page(self, query: str = '', limit: int | None = None, before: str | None = None) -> dict:
+        """Unpinned documents newest first, keyset-paginated on (capturedAt, _id) so deep pages stay cheap."""
+        limit = min(limit or PAGE_SIZE, 100)
+        require(limit > 0, '每页条数必须大于 0')
+        filters = self._filters(query) + [{'pinnedAt': None}]
+        if before:
+            captured, doc_id = parse_cursor(before)
+            filters.append({'$or': [{'capturedAt': {'$lt': captured}},
+                                    {'capturedAt': captured, '_id': {'$lt': doc_id}}]})
+        docs = list(self.documents.find({'$and': filters}).sort(LATEST_SORT).limit(limit + 1))
+        has_next = len(docs) > limit
+        docs = docs[:limit]
+        cursor = f"{iso(docs[-1]['capturedAt'])}|{docs[-1]['_id']}" if has_next else None
+        return {'documents': self.public(docs), 'nextCursor': cursor}
 
     def timeline(self, day: str) -> list[dict]:
         try:
