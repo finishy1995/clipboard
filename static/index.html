@@ -161,17 +161,6 @@
         box-shadow: none;
       }
 
-      .status-pill.offline {
-        border-color: var(--line);
-        background: #fff0f0;
-        color: var(--danger);
-      }
-
-      .status-pill.offline .status-dot {
-        background: #b7792f;
-        box-shadow: 0 0 0 4px rgba(183, 121, 47, 0.14);
-      }
-
       .install-button {
         min-height: 38px;
         padding: 8px 13px;
@@ -1329,6 +1318,36 @@
       }
       .restore-link:hover { color: #1267bd; }
       .restore-link:disabled { cursor: default; opacity: 0.5; }
+      .status-pill { cursor: pointer; }
+      .status-pill:hover { background: rgba(255, 255, 255, 0.68); }
+      .status-pill.warning { background: rgba(255, 149, 0, 0.18); color: #8f5200; font-weight: 650; }
+      .status-pill.error { background: rgba(255, 59, 48, 0.14); color: #c4271d; font-weight: 650; }
+      .status-dot.warning, .status-pill.warning .status-dot { background: #ff9500; box-shadow: 0 0 0 4px rgba(255, 149, 0, 0.2); }
+      .status-dot.error, .status-pill.error .status-dot { background: #ff3b30; box-shadow: 0 0 0 4px rgba(255, 59, 48, 0.16); }
+      .status-dot.unknown { background: #aeb4bd; box-shadow: 0 0 0 4px rgba(142, 148, 158, 0.16); }
+      .status-header-action { margin-left: auto; }
+      .status-section-title { margin: 6px 2px -2px; font-size: 17px; font-weight: 700; }
+      .status-clear { margin: 0; padding: 16px 18px; color: #146c2e; font-size: 14px; }
+      .status-alert.warning { border-left: 4px solid #ff9500; }
+      .status-alert.error { border-left: 4px solid #ff3b30; }
+      .status-alert .level-badge { background: rgba(255, 149, 0, 0.18); color: #8f5200; }
+      .status-alert.error .level-badge { background: rgba(255, 59, 48, 0.14); color: #c4271d; }
+      .status-alert-body { display: grid; gap: 6px; padding: 14px 16px 4px; }
+      .status-alert-body strong { font-size: 15px; }
+      .status-alert-body p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+      .status-alert .version-footer { padding: 6px 14px 12px; }
+      .status-alert .version-footer .primary { min-width: 88px; min-height: 36px; padding: 7px 16px; font-size: 13px; }
+      .status-checks { display: grid; }
+      .status-row { display: flex; align-items: flex-start; gap: 12px; padding: 13px 16px; }
+      .status-row + .status-row { border-top: 1px solid rgba(255, 255, 255, 0.68); }
+      .status-row .status-dot { flex: none; margin-top: 6px; }
+      .status-row-text { display: grid; gap: 3px; min-width: 0; }
+      .status-row-text strong { font-size: 14px; }
+      .status-row-text span { color: var(--muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+      .status-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+      @media (max-width: 640px) {
+        .status-alert .version-footer .primary { min-height: 44px; }
+      }
       @media (max-width: 640px) {
         .entry-editor-footer .secondary, .entry-editor-footer .primary { width: auto; min-height: 44px; }
         .restore-link { min-height: 44px; }
@@ -1362,15 +1381,16 @@
           >
             安装 Memory
           </button>
-          <div
+          <button
             class="status-pill"
             id="service-status"
-            aria-label="服务器在线"
-            aria-live="polite"
+            type="button"
+            aria-haspopup="dialog"
+            aria-label="服务器在线，查看系统状态"
           >
             <span class="status-dot"></span>
-            <span id="status-text">服务器在线</span>
-          </div>
+            <span id="status-text" aria-live="polite">服务器在线</span>
+          </button>
           <button
             class="refresh-button"
             id="force-refresh"
@@ -1519,6 +1539,15 @@
       <div class="version-list" id="version-list"></div>
     </dialog>
 
+    <dialog class="version-page" id="status-page" aria-labelledby="status-title">
+      <div class="version-header">
+        <button class="secondary" id="status-back" type="button">返回</button>
+        <h2 id="status-title">系统状态</h2>
+        <button class="secondary status-header-action" id="status-ack-all" type="button" hidden>全部收到</button>
+      </div>
+      <div class="version-list" id="status-body"></div>
+    </dialog>
+
     <template id="diary-template"># 日记｜{{date}} {{weekday}}
 心情/能量：😊 /5｜⚡ /5
 
@@ -1547,6 +1576,7 @@
       const QUICK_PHOTO_MAX_EDGE = 1280;
       const QUICK_PHOTO_QUALITY = 0.72;
       const TOKEN_KEY = "memory-api-token";
+      const STATUS_LEVEL_LABELS = { ok: "正常", unknown: "未知", warning: "警告", error: "严重" };
       const PREVIEW_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"]);
       const COMPRESSIBLE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "image/avif"]);
 
@@ -1594,6 +1624,10 @@
       const versionBack = $("#version-back");
       const versionCount = $("#version-count");
       const versionList = $("#version-list");
+      const statusPage = $("#status-page");
+      const statusBack = $("#status-back");
+      const statusAckAll = $("#status-ack-all");
+      const statusBody = $("#status-body");
       const encoder = new TextEncoder();
 
       const PAGE_SIZE = 20;
@@ -1616,6 +1650,8 @@
       // The list is re-rendered on every refresh, so the inline editor's text lives here, not in the DOM.
       let editing = null;
       let versionState = null, versionRequestSequence = 0;
+      let liveOnline = true, statusReport = null, statusError = "", statusRequest = null, statusPreviousOverflow = "";
+      let acknowledging = false;
 
       function byteLength(text) {
         return encoder.encode(text).length;
@@ -1650,9 +1686,8 @@
       }
 
       function setServerStatus(online) {
-        serviceStatus.classList.toggle("offline", !online);
-        statusText.textContent = online ? "服务器在线" : "服务器未连接";
-        serviceStatus.setAttribute("aria-label", statusText.textContent);
+        liveOnline = online;
+        renderStatusPill();
       }
 
       // ===== API 与 Token =====
@@ -1711,15 +1746,207 @@
         return data;
       }
 
-      async function checkServerStatus() {
+      // ===== 系统状态与告警 =====
+      // The server keeps alerts and acknowledgements, so every device shows the same list. Status is read once when the
+      // page opens; after that only the “重新检查” button on the status page refreshes it.
+
+      function pendingAlerts() {
+        return statusReport?.alerts || [];
+      }
+
+      async function acknowledgeAlerts(ids) {
+        if (acknowledging) return;
+        acknowledging = true;
+        renderStatusPage();
         try {
-          const response = await fetch("/health", { cache: "no-store" });
-          setServerStatus(response.ok);
-          return response.ok;
-        } catch {
-          setServerStatus(false);
-          return false;
+          await api("/api/status/acks", { method: "POST", json: { ids } });
+          statusReport.alerts = statusReport.alerts.filter(alert => !ids.includes(alert.id));
+          showToast(ids.length > 1 ? `已收到 ${ids.length} 条告警` : "已收到告警");
+        } catch (error) {
+          showToast(error.message, true);
+        } finally {
+          acknowledging = false;
+          renderStatus();
+          if (!pendingAlerts().length && statusPage.open) statusBack.focus({ preventScroll: true });
         }
+      }
+
+      function renderStatusPill() {
+        const pending = pendingAlerts();
+        let level = "ok", text = "服务器在线";
+        if (!liveOnline) {
+          level = "error";
+          text = "服务器未连接";
+        } else if (pending.length) {
+          level = pending.some(alert => alert.level === "error") ? "error" : "warning";
+          text = pending.length === 1 ? pending[0].title : `${pending.length} 条告警`;
+        }
+        serviceStatus.classList.toggle("warning", level === "warning");
+        serviceStatus.classList.toggle("error", level === "error");
+        statusText.textContent = text;
+        serviceStatus.setAttribute("aria-label", `${text}，查看系统状态`);
+      }
+
+      function renderStatus() {
+        renderStatusPill();
+        if (statusPage.open) renderStatusPage();
+      }
+
+      async function checkServerStatus() {
+        if (statusRequest) return statusRequest;
+        statusRequest = (async () => {
+          try {
+            // Never prompts for a token; loading the list already does.
+            const response = await request("/api/status", {}, true);
+            if (response.status === 401) {
+              statusError = "需要 API Token 才能查看系统状态";
+              return true;
+            }
+            if (!response.ok) {
+              statusError = `服务器返回 ${response.status}，可能是应用容器或 Cloudflare Tunnel 异常`;
+              setServerStatus(false);
+              return false;
+            }
+            statusReport = await response.json();
+            statusError = "";
+            return true;
+          } catch {
+            statusError = navigator.onLine ? "无法连接服务器" : "当前设备没有网络";
+            return false;
+          } finally {
+            statusRequest = null;
+            renderStatus();
+          }
+        })();
+        return statusRequest;
+      }
+
+      function statusRow(level, label, summary, at, atLabel) {
+        const row = document.createElement("div");
+        row.className = "status-row";
+        const dot = document.createElement("span");
+        dot.className = `status-dot ${level}`;
+        const text = document.createElement("div");
+        text.className = "status-row-text";
+        const title = document.createElement("strong");
+        title.textContent = `${label} · ${STATUS_LEVEL_LABELS[level] || level}`;
+        const description = document.createElement("span");
+        description.textContent = summary;
+        text.append(title, description);
+        if (at) {
+          const time = document.createElement("time");
+          time.dateTime = at;
+          time.textContent = `${atLabel || "时间"} ${formatTime(at)}`;
+          text.append(time);
+        }
+        row.append(dot, text);
+        return row;
+      }
+
+      function alertCard(alert) {
+        const article = document.createElement("article");
+        article.className = `entry status-alert ${alert.level === "error" ? "error" : "warning"}`;
+        const meta = document.createElement("div");
+        meta.className = "entry-meta";
+        const metaLeft = document.createElement("div");
+        metaLeft.className = "meta-left";
+        const badge = document.createElement("span");
+        badge.className = "kind-badge level-badge";
+        badge.textContent = STATUS_LEVEL_LABELS[alert.level] || "警告";
+        const time = document.createElement("time");
+        time.dateTime = alert.at;
+        time.textContent = `发生于 ${formatTime(alert.at)}`;
+        metaLeft.append(badge, time);
+        const note = document.createElement("span");
+        note.className = "version-note";
+        note.textContent = alert.resolvedAt ? `已恢复于 ${formatTime(alert.resolvedAt)}` : "仍未恢复";
+        metaLeft.append(note);
+        meta.append(metaLeft);
+        const body = document.createElement("div");
+        body.className = "status-alert-body";
+        const title = document.createElement("strong");
+        title.textContent = alert.title;
+        body.append(title);
+        if (alert.detail) {
+          const detail = document.createElement("p");
+          detail.textContent = alert.detail;
+          body.append(detail);
+        }
+        const footer = document.createElement("div");
+        footer.className = "version-footer";
+        const ack = button("收到", "primary", () => acknowledgeAlerts([alert.id]), `收到告警：${alert.title}`);
+        ack.disabled = acknowledging;
+        footer.append(ack);
+        article.append(meta, body, footer);
+        return article;
+      }
+
+      function renderStatusPage() {
+        const pending = pendingAlerts();
+        statusAckAll.hidden = pending.length < 2;
+        statusAckAll.disabled = acknowledging;
+        const nodes = [];
+        const alertsTitle = document.createElement("h3");
+        alertsTitle.className = "status-section-title";
+        alertsTitle.textContent = pending.length ? `未处理的告警（${pending.length}）` : "告警";
+        nodes.push(alertsTitle);
+        if (pending.length) {
+          nodes.push(...pending.map(alertCard));
+        } else {
+          const clear = document.createElement("div");
+          clear.className = "entry";
+          const text = document.createElement("p");
+          text.className = "status-clear";
+          text.textContent = "没有未处理的告警";
+          clear.append(text);
+          nodes.push(clear);
+        }
+
+        const checksTitle = document.createElement("h3");
+        checksTitle.className = "status-section-title";
+        checksTitle.textContent = "当前状态";
+        const list = document.createElement("div");
+        list.className = "entry status-checks";
+        if (statusError) list.append(statusRow(liveOnline ? "unknown" : "error", "服务器", statusError));
+        else if (statusReport) list.append(statusRow("ok", "服务器", "在线"));
+        else list.append(statusRow("unknown", "服务器", statusRequest ? "正在检查……" : "还没有检查"));
+        for (const check of statusReport?.checks || []) {
+          list.append(statusRow(check.level, check.label, check.summary, check.at, check.atLabel));
+        }
+        nodes.push(checksTitle, list);
+
+        const footer = document.createElement("div");
+        footer.className = "status-footer";
+        const checked = document.createElement("span");
+        checked.className = "version-note";
+        checked.textContent = statusReport
+          ? `${statusError ? "上次成功检查于" : "检查于"} ${formatTime(statusReport.checkedAt)} · v${statusReport.version}`
+          : "";
+        const recheck = button(statusRequest ? "检查中…" : "重新检查", "secondary", () => {
+          checkServerStatus();
+          renderStatusPage();
+        });
+        recheck.disabled = Boolean(statusRequest);
+        footer.append(checked, recheck);
+        nodes.push(footer);
+        statusBody.replaceChildren(...nodes);
+      }
+
+      function openStatusPage() {
+        if (statusPage.open) return;
+        statusPreviousOverflow = document.documentElement.style.overflow;
+        document.documentElement.style.overflow = "hidden";
+        renderStatusPage();
+        statusPage.showModal();
+        statusPage.scrollTop = 0;
+        history.pushState({ memoryStatus: true }, "");
+        statusBack.focus({ preventScroll: true });
+      }
+
+      function closeStatusPage() {
+        if (!statusPage.open) return;
+        if (history.state?.memoryStatus) history.back();
+        else statusPage.close();
       }
 
       async function copyText(text) {
@@ -2248,6 +2475,20 @@
       });
       window.addEventListener('popstate', () => {
         if (versionPage.open) versionPage.close();
+        if (statusPage.open) statusPage.close();
+      });
+
+      serviceStatus.addEventListener('click', openStatusPage);
+      statusBack.addEventListener('click', closeStatusPage);
+      statusAckAll.addEventListener('click', () => acknowledgeAlerts(pendingAlerts().map(alert => alert.id)));
+      statusPage.addEventListener('cancel', event => {
+        event.preventDefault();
+        closeStatusPage();
+      });
+      statusPage.addEventListener('close', () => {
+        statusBody.replaceChildren();
+        document.documentElement.style.overflow = statusPreviousOverflow;
+        serviceStatus.focus({ preventScroll: true });
       });
 
       function renderFileBlock(entry) {
@@ -3146,9 +3387,8 @@
         forceRefreshButton.textContent = '刷新中…';
         try {
           await updateApplicationShell();
-          const online = await checkServerStatus();
           const loaded = await loadEntries({ force: true });
-          if (online && loaded) showToast('已强制刷新为服务器最新内容');
+          if (loaded) showToast('已强制刷新为服务器最新内容');
         } finally {
           forceRefreshButton.disabled = false;
           forceRefreshButton.textContent = '强制刷新';
@@ -3160,7 +3400,6 @@
         document.documentElement.dataset.standalone = 'true';
       });
       window.addEventListener('online', () => {
-        checkServerStatus();
         loadEntries();
         if (retryWhenOnline && !saving) saveEntry();
       });
@@ -3196,7 +3435,7 @@
       queueDraftTask(restoreDraft);
       if (window.matchMedia('(pointer: fine)').matches) editor.focus({ preventScroll: true });
       // History waits until the composer has painted, so recording is never held up by the list.
-      requestAnimationFrame(() => setTimeout(() => loadEntries(), 0));
+      requestAnimationFrame(() => setTimeout(() => loadEntries().finally(checkServerStatus), 0));
       setInterval(() => {
         if (saving || editing) return;
         loadPinned({ silent: true });

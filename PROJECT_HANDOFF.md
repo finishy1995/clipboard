@@ -110,5 +110,13 @@ MongoDB 8.0 容器和本地文件系统 restic 仓库验证备份、增量、`ch
 **还没有对阿里云 OSS 实测**（S3 参数 `bucket-lookup=dns`、`region`，以及 RAM 策略），首次启用时按上面的第 7 步确认。
 生产尚未启用，旧的 03:25 cron 仍在运行。v51 迁移早已完成，`scripts/migrate_v51.py` 及其测试已删除。
 
+2026-12-03：v0.4.0，首页状态按钮可点击，进入“系统状态”子页面；数据库、文件存储、磁盘空间、异地备份和备份检查
+出现异常时显示橙色或红色告警，用户点“收到”后才变回绿色，所有设备同步（见 README“功能”和 `GET /api/status`）。
+状态只在打开页面时查一次，之后在子页面手动“重新检查”。新增接口 `GET /api/status`、`POST /api/status/acks`，
+可选配置 `BACKUP_MAX_AGE_HOURS`（默认 30），新集合 `status_incidents`、`alert_acks` 首次写入时自动创建，不需要索引或迁移。
+应用的 Mongo 账号需要能读 `backup_runs`、读写这两个新集合。异地备份启用前，备份项显示“还没有备份记录”，不告警。
+已通过 mongomock 单元测试，并在 393 px 的 Chromium 视口用两个独立浏览器上下文验证：一台点“收到”后，另一台
+“重新检查”即变绿，新打开的设备直接是绿色；打开页面只请求一次状态，打开子页面不会再请求。
+
 v0.1.0 已验证：mongomock、独立 MongoDB 8.0 测试容器、只读根文件系统的 Docker 镜像、Chromium 桌面与移动视口模拟。
 iOS Safari 和 Android 真机未实测。

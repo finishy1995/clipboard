@@ -31,6 +31,7 @@ class Settings:
     list_limit: int = 100
     timezone: str = 'Asia/Shanghai'
     hot_disk_min_free_bytes: int = 1024 * MB
+    backup_max_age_hours: int = 30
     api_token_hashes: frozenset[str] = field(default_factory=frozenset)
 
     @classmethod
@@ -43,5 +44,6 @@ class Settings:
             upload_session_ttl_hours=_int('UPLOAD_SESSION_TTL_HOURS', 24),
             timezone=os.environ.get('TIMEZONE', 'Asia/Shanghai'),
             hot_disk_min_free_bytes=_int('HOT_DISK_MIN_FREE_MB', 1024) * MB,
+            backup_max_age_hours=_int('BACKUP_MAX_AGE_HOURS', 30),
             api_token_hashes=_token_hashes(os.environ.get('API_TOKENS', '')),
         )

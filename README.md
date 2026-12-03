@@ -27,6 +27,11 @@
 - 编辑过的记录多一个“历史”按钮，打开全屏页面查看所有版本的时间和文字。每个旧版本底部有不显眼的“恢复为此版本”，
   确认后用旧文字生成新版本，旧版本本身不变。全部版本永久保留。
 - 记录不可删除；可变状态只有置顶和版本切换。未完成的上传和未挂到记录的文件 24 小时后清理。
+- 首页右上角的状态按钮只在打开页面、记忆列表加载后异步读取一次 `/api/status`，之后不轮询，要更新就点进子页面按“重新检查”。
+  一切正常时显示绿色“服务器在线”；有未处理的告警时，警告显示橙色、严重显示红色，并显示告警标题或条数。点开进入全屏的
+  “系统状态”页，可以看到告警（发生时间、是否已恢复）以及数据库、文件存储、异地备份、备份完整性检查的当前状态。
+  只有点了“收到”（或“全部收到”）才会变回绿色，问题已经自行恢复也一样。“收到”保存在服务端，所有设备同步，
+  其他设备在下次打开页面或“重新检查”后变绿。页面请求失败时显示红色“服务器未连接”，这是实时状态，不记告警。
 - PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存用户内容。
 
 本版不做：理解、冷热分层、连接器、每日回顾等可选 worker，以及 NAS、App、CLI。
@@ -45,6 +50,7 @@
 | `app/services/ingest.py` | 唯一写入路径：新建记录、编辑与回滚生成新版本；文件与元数据都提交后才返回成功，支持 `Idempotency-Key` |
 | `app/services/uploads.py` | 分片上传会话与过期清理 |
 | `app/services/documents.py` | 列表、搜索、时间线、历史版本、置顶 |
+| `app/services/status.py` | 首页系统状态：数据库、文件存储、异地备份检查与告警（只读） |
 | `app/filestore.py` | 热层文件：先写 `.tmp`、边写边算 sha256、fsync 后原子 rename |
 | `app/db.py`、`app/config.py` | MongoDB 索引、环境变量 |
 | `static/index.html` | 单页界面，包含全部 CSS 与 JavaScript |
@@ -54,7 +60,8 @@
 | `scripts/fetch_backup_tools.sh` | 下载固定版本的 restic、mongodump、mongorestore 并校验 sha256，供备份镜像打包 |
 | `tests/` | pytest 单元／集成测试与 Playwright 冒烟测试 |
 
-数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）、`backup_runs`（备份运行记录，只追加）；
+数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）、`backup_runs`（备份运行记录，只追加）、
+`status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）；
 文件字节只存在数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
 v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 
@@ -96,6 +103,8 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `PATCH /api/documents/{id}/pin` | `{pinned: true/false}`，置顶状态跟随记录，编辑后保留 |
 | `GET /api/timeline?date=YYYY-MM-DD` | 某一天（按 `TIMEZONE`）的记录 |
 | `GET /api/files/{id}/content[?download=1]` | 读取文件，支持 Range |
+| `GET /api/status` | 系统状态与未收到的告警，见下文 |
+| `POST /api/status/acks` | 收到告警：`{ids: [...]}`（1–100 个告警 ID），重复提交无副作用，所有设备同步 |
 | `GET /health`、`GET /api/health/storage` | 健康检查（无需 Token） |
 
 网页先分片上传再调用 `POST /api/ingest`；脚本可直接用 multipart：
@@ -111,6 +120,19 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
 网页的“我的记忆”分为置顶栏和最新栏，两栏独立加载，且在输入区显示之后才开始加载，不影响记录。最新栏每页 20 条，
 按 `(revisedAt, _id)` 做 `$lt` 键集分页，复用 `active_timeline` 索引，不用 `skip` 也不计总数，翻到深页也不变慢。
 
+`GET /api/status` 始终返回 200，返回 `{checkedAt, version, checks, alerts}`：
+
+- `checks`：`database`、`storage`、`backup`、`backup-check` 四项，每项有 `level`（`ok`／`unknown`／`warning`／`error`）、
+  `summary` 和可选的 `at`、`atLabel`。磁盘剩余低于 `HOT_DISK_MIN_FREE_MB` 为警告；还没有任何 `backup_runs` 时备份为 `unknown`，不告警。
+- `alerts`：最近 30 天内还没收到的告警（仍未恢复的不受 30 天限制），每条有稳定的 `id`、`level`、`title`、`detail`、`at`、
+  `resolvedAt`（未恢复时为 `null`）。来源有三种：
+  1. `backup_runs` 中失败的备份或检查（`id` 就是运行记录的 `_id`），之后有成功的运行时带 `resolvedAt`；
+  2. 最近一次成功备份已超过 `BACKUP_MAX_AGE_HOURS`（`id` 为 `backup-stale:<最近成功的运行 _id>`）；
+  3. 数据库或文件存储故障、磁盘空间不足。只要有接口返回 503／507，或状态检查本身失败，就先在进程内存里记一条
+     （数据库可能正是出故障的那个），数据库可用时写入 `status_incidents`，下次检查正常时标记为已恢复，重启后也不丢失。
+- “收到”写入 `alert_acks`（`_id` 为告警 ID，`ackedAt` 为首次收到时间，只插入不修改）。数据库不可用时读不到收到记录，
+  会显示进程内存里的全部故障告警。
+
 错误统一返回 `{"error": "..."}`；数据库不可用返回 503，磁盘写满返回 507，不会返回假成功。
 重试时带同一个 `Idempotency-Key` 只会产生一条记录。
 
@@ -125,7 +147,8 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
 | `UPLOAD_SESSION_TTL_HOURS` | `24` | 过期上传会话和未挂载文件在启动和新建上传时清理 |
 | `API_TOKENS` | 空 | 逗号分隔；为空时不鉴权（生产环境前面有 Cloudflare） |
 | `TIMEZONE` | `Asia/Shanghai` | 时间线按此时区划分日期 |
-| `HOT_DISK_MIN_FREE_MB` | `1024` | `/api/health/storage` 中 `lowSpace` 的阈值 |
+| `HOT_DISK_MIN_FREE_MB` | `1024` | `/api/health/storage` 中 `lowSpace` 的阈值，也是首页“磁盘空间不足”告警的阈值 |
+| `BACKUP_MAX_AGE_HOURS` | `30` | 超过这么多小时没有成功的异地备份时，首页显示警告 |
 
 `.secrets/memory.env` 保存专用账号的 `MONGO_URI`；应用通过外部网络 `mongodb-shared` 连接 `mongodb:27017`。
 

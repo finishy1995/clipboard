@@ -20,6 +20,7 @@ from .db import connect, ensure_indexes
 from .filestore import FileStore
 from .services.documents import DocumentService
 from .services.ingest import IngestService
+from .services.status import StatusService
 from .services.uploads import UploadService
 
 HTML_HEADERS = {
@@ -61,6 +62,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         state.uploads = UploadService(state.db, state.store, settings)
         state.ingest = IngestService(state.db, state.store, state.uploads, settings)
         state.documents = DocumentService(state.db, settings)
+        state.status = StatusService(state.db, state.store, settings)
         state.ingest.finish_pending()
         state.uploads.expire()
         yield
@@ -80,11 +82,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         return error(400, '请求参数无效', detail=jsonable(exc.errors()))
 
     @app.exception_handler(PyMongoError)
-    async def mongo_error(_: Request, __: PyMongoError):
+    async def mongo_error(request: Request, __: PyMongoError):
+        request.app.state.status.open_incident('database')
         return error(503, '数据库暂时无法连接，请稍后重试')
 
     @app.exception_handler(OSError)
-    async def os_error(_: Request, exc: OSError):
+    async def os_error(request: Request, exc: OSError):
+        request.app.state.status.open_incident('storage')
         if exc.errno in (errno.ENOSPC, errno.EDQUOT):
             return error(507, '存储空间不足，记录未保存')
         return error(503, '文件存储暂时不可用，请稍后重试')

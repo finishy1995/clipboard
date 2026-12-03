@@ -194,6 +194,18 @@ def timeline(request: Request, date: str):
     return {'documents': request.app.state.documents.timeline(date)}
 
 
+@router.get('/status', summary='系统状态与告警（数据库、文件存储、异地备份）')
+def system_status(request: Request):
+    return request.app.state.status.report()
+
+
+@router.post('/status/acks', summary='收到告警：{ids}，所有设备同步')
+async def acknowledge_alerts(request: Request):
+    payload = await read_json(request)
+    count = await run_in_threadpool(request.app.state.status.acknowledge, payload.get('ids'))
+    return {'acknowledged': count}
+
+
 @router.get('/files/{file_id}/content', summary='读取文件，支持 Range')
 def file_content(file_id: str, request: Request, download: bool = False):
     state = request.app.state
