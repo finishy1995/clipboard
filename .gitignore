@@ -28,6 +28,12 @@
 !scripts/
 !scripts/*.py
 !scripts/*.sh
+!skills/
+!skills/memory-analysis/
+!skills/memory-analysis/SKILL.md
+!skills/memory-analysis/scripts/
+!skills/memory-analysis/scripts/run.py
+!skills/memory-analysis/scripts/prompt.txt
 !backup/
 !backup/Dockerfile
 !backup/Dockerfile.dockerignore
