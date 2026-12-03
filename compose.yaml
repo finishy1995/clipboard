@@ -6,8 +6,8 @@ services:
       context: .
       network: host
       args:
-        HTTP_PROXY: ${HTTP_PROXY:-http://127.0.0.1:7890}
-        HTTPS_PROXY: ${HTTPS_PROXY:-http://127.0.0.1:7890}
+        HTTP_PROXY: ${HTTP_PROXY:-http://host.docker.internal:7897}
+        HTTPS_PROXY: ${HTTPS_PROXY:-http://host.docker.internal:7897}
     image: memory:latest
     container_name: lan-clipboard-8016
     restart: unless-stopped
@@ -48,8 +48,8 @@ services:
       dockerfile: backup/Dockerfile
       network: host
       args:
-        HTTP_PROXY: ${HTTP_PROXY:-http://127.0.0.1:7890}
-        HTTPS_PROXY: ${HTTPS_PROXY:-http://127.0.0.1:7890}
+        HTTP_PROXY: ${HTTP_PROXY:-http://host.docker.internal:7897}
+        HTTPS_PROXY: ${HTTPS_PROXY:-http://host.docker.internal:7897}
     image: memory-backup:latest
     container_name: memory-backup
     restart: unless-stopped
