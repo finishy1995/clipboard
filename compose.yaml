@@ -47,9 +47,10 @@ services:
       context: .
       dockerfile: backup/Dockerfile
       network: host
+      # Not ${HTTPS_PROXY}: a shell proxy on 127.0.0.1 is unreachable from the Docker Desktop VM.
       args:
-        HTTP_PROXY: ${HTTP_PROXY:-http://host.docker.internal:7897}
-        HTTPS_PROXY: ${HTTPS_PROXY:-http://host.docker.internal:7897}
+        HTTP_PROXY: ${BACKUP_BUILD_PROXY:-http://host.docker.internal:7897}
+        HTTPS_PROXY: ${BACKUP_BUILD_PROXY:-http://host.docker.internal:7897}
     image: memory-backup:latest
     container_name: memory-backup
     restart: unless-stopped

@@ -13,7 +13,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY requirements.txt /tmp/requirements.txt
 # The official mongodump links against Kerberos even when GSSAPI is unused.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgssapi-krb5-2 ca-certificates \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libgssapi-krb5-2 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir $(grep -E '^(pymongo|tzdata)==' /tmp/requirements.txt) \
     && rm /tmp/requirements.txt \
