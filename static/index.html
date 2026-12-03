@@ -1246,6 +1246,18 @@
       [hidden] { display:none !important; }
       textarea.rich-editor { display: block; resize: vertical; }
       textarea.rich-editor::placeholder { color: #7a7a7a; }
+      .question-inbox { margin-block: 1rem; }
+      .question-card { margin-block: .6rem; overflow-wrap: anywhere; }
+      .question-card summary { cursor: pointer; min-height: 44px; padding-block: .5rem; }
+      .question-card form { display: grid; gap: .65rem; padding-block: .5rem; }
+      .question-card label { display: grid; gap: .3rem; }
+      .question-card textarea, .question-card select {
+        width: 100%;
+        padding: .5rem;
+        font: inherit;
+        font-size: 16px;
+      }
+      .question-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
       #file-input { display: none; }
       .composer.dragging .rich-editor {
         border-color: rgba(0, 122, 255, 0.5);
@@ -1440,6 +1452,12 @@
         <input id="file-input" type="file" multiple />
       </section>
 
+      <section id="question-inbox" class="question-inbox" aria-labelledby="question-title" hidden>
+        <h2 id="question-title">待回答的问题</h2>
+        <div id="question-list"></div>
+        <button id="question-more" class="secondary" type="button" hidden>查看更多问题</button>
+      </section>
+
       <section aria-labelledby="history-title">
         <div class="history-heading">
           <div class="history-title">
@@ -1628,6 +1646,9 @@
       const statusBack = $("#status-back");
       const statusAckAll = $("#status-ack-all");
       const statusBody = $("#status-body");
+      const questionInbox = $("#question-inbox");
+      const questionList = $("#question-list");
+      const questionMore = $("#question-more");
       const encoder = new TextEncoder();
 
       const PAGE_SIZE = 20;
@@ -1744,6 +1765,111 @@
           throw error;
         }
         return data;
+      }
+
+      // ===== 整理提问 =====
+      let questionCursor = null;
+      let questionsLoaded = false;
+      let questionsLoading = false;
+      let questionWrites = 0;
+
+      function questionDraftOpen() {
+        return questionWrites > 0 || [...questionList.querySelectorAll('textarea, select')].some(input => input.value.trim());
+      }
+
+      function showQuestionInbox() {
+        questionMore.hidden = !questionCursor;
+        questionInbox.hidden = !questionList.childElementCount && !questionCursor;
+      }
+
+      function questionCard(question) {
+        const card = document.createElement('details');
+        card.className = 'question-card';
+        const title = document.createElement('summary');
+        title.textContent = question.question;
+        const form = document.createElement('form');
+        const option = document.createElement('select');
+        if (question.options.length) {
+          const label = document.createElement('label');
+          label.textContent = '可选回答';
+          option.append(new Option('也可以只填写文字', ''));
+          for (const choice of question.options) option.append(new Option(choice, choice));
+          label.append(option);
+          form.append(label);
+        }
+        const label = document.createElement('label');
+        label.textContent = '自由输入回答';
+        const answer = document.createElement('textarea');
+        answer.rows = 3;
+        answer.maxLength = 10000;
+        label.append(answer);
+        const actions = document.createElement('div');
+        actions.className = 'question-actions';
+        const submit = document.createElement('button');
+        submit.className = 'primary';
+        submit.type = 'submit';
+        submit.textContent = '提交回答';
+        const later = button('稍后再答', 'secondary', () => remove('下次打开网页还可以回答'));
+        const skip = button('跳过', 'secondary', () => send({ action: 'skip' }, '已跳过'));
+        actions.append(submit, later, skip);
+        form.append(label, actions);
+        card.append(title, form);
+
+        function remove(message) {
+          const next = card.nextElementSibling?.querySelector('summary') || (!questionMore.hidden ? questionMore : editor);
+          card.remove();
+          showQuestionInbox();
+          next.focus();
+          showToast(message);
+        }
+
+        async function send(json, message) {
+          const buttons = [submit, later, skip];
+          for (const button of buttons) button.disabled = true;
+          questionWrites++;
+          try {
+            await api(`/api/questions/${encodeURIComponent(question.id)}/response`, { method: 'POST', json });
+            remove(message);
+          } catch (error) {
+            if (error.status === 409) remove('这个问题已处理');
+            else showToast(error.message || '操作失败，请重试', true);
+          } finally {
+            questionWrites--;
+            for (const button of buttons) button.disabled = false;
+          }
+        }
+
+        form.addEventListener('submit', event => {
+          event.preventDefault();
+          if (submit.disabled) return;
+          const text = answer.value.trim();
+          if (!text && !option.value) {
+            showToast('请输入回答或选择一个选项', true);
+            answer.focus();
+            return;
+          }
+          send({ action: 'answer', text, option: option.value || null }, '已提交回答');
+        });
+        return card;
+      }
+
+      async function loadQuestions() {
+        if (questionsLoading || (questionsLoaded && !questionCursor)) return;
+        questionsLoading = true;
+        questionMore.disabled = true;
+        try {
+          const query = questionCursor ? `?before=${encodeURIComponent(questionCursor)}` : '';
+          const page = await api('/api/questions' + query);
+          questionList.append(...page.questions.map(questionCard));
+          questionCursor = page.nextCursor;
+          questionsLoaded = true;
+          showQuestionInbox();
+        } catch (error) {
+          showToast(error.message || '读取待回答问题失败', true);
+        } finally {
+          questionsLoading = false;
+          questionMore.disabled = false;
+        }
       }
 
       // ===== 系统状态与告警 =====
@@ -3358,8 +3484,9 @@
       });
       window.addEventListener('pagehide', stopQuickCamera);
       window.addEventListener('beforeunload', event => {
-        if (saving || editDirty() || editing?.saving) event.preventDefault();
+        if (saving || editDirty() || editing?.saving || questionDraftOpen()) event.preventDefault();
       });
+      questionMore.addEventListener('click', loadQuestions);
 
       window.addEventListener('beforeinstallprompt', event => {
         event.preventDefault();
@@ -3401,6 +3528,7 @@
       });
       window.addEventListener('online', () => {
         loadEntries();
+        if (!questionsLoaded) loadQuestions();
         if (retryWhenOnline && !saving) saveEntry();
       });
       window.addEventListener('offline', () => setServerStatus(false));
@@ -3410,7 +3538,7 @@
         const hadController = Boolean(navigator.serviceWorker.controller);
         navigator.serviceWorker.addEventListener('controllerchange', () => {
           if (!hadController || reloadingForServiceWorker || saving) return;
-          if (editor.value.trim() || draftFiles.length || editing) return;
+          if (editor.value.trim() || draftFiles.length || editing || questionDraftOpen()) return;
           reloadingForServiceWorker = true;
           window.location.reload();
         });
@@ -3435,7 +3563,10 @@
       queueDraftTask(restoreDraft);
       if (window.matchMedia('(pointer: fine)').matches) editor.focus({ preventScroll: true });
       // History waits until the composer has painted, so recording is never held up by the list.
-      requestAnimationFrame(() => setTimeout(() => loadEntries().finally(checkServerStatus), 0));
+      requestAnimationFrame(() => setTimeout(() => loadEntries().finally(() => {
+        checkServerStatus();
+        loadQuestions();
+      }), 0));
       setInterval(() => {
         if (saving || editing) return;
         loadPinned({ silent: true });

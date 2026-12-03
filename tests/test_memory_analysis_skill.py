@@ -34,6 +34,10 @@ class FakeMemory(skill.Memory):
 
     def request(self, path, method='GET', payload=None, *, key=None, image=False):
         url = urlsplit(path)
+        if url.path == '/api/assistant/profile':
+            return {'evidence': [], 'nextCursor': None}
+        if url.path == '/api/assistant/answers':
+            return {'answers': [], 'nextCursor': None}
         if url.path == '/api/documents':
             cursor = parse_qs(url.query).get('before', [None])[0]
             docs, next_cursor = self.pages[cursor]
@@ -56,7 +60,7 @@ def model_response(records):
         {'versionId': record['versionId'], 'tags': ['测试'], 'aliases': [], 'description': '示例',
          'images': [{'fileId': file['fileId'], 'ocrText': '样例', 'description': '样例图'}
                     for file in record['files'] if 'imageNumber' in file],
-         'note': '待确认' if record['versionId'] == 'v-2' else None}
+         'note': '待确认' if record['versionId'] == 'v-2' else None, 'question': None}
         for record in records]}
 
 
@@ -96,7 +100,7 @@ class MemorySkillTest(unittest.TestCase):
         api.rejected.add(2)
         api.changed.add(3)
 
-        def analyze(codex, directory, records, attachments):
+        def analyze(codex, directory, records, attachments, profile):
             return {record['versionId']: record for record in model_response(records)['results']}
 
         with patch.object(skill, 'analyze', side_effect=analyze), \

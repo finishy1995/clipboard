@@ -5,23 +5,10 @@ from pymongo import DESCENDING, ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
-from ..core import ApiError, check_idempotency_key, iso, new_id, require, utcnow
+from ..core import ApiError, check_idempotency_key, iso, new_id, require, text_field, text_terms, utcnow
 
 IMAGE_TYPES = {'image/jpeg', 'image/png', 'image/webp'}
 NOTE_PAGE_SIZE = 100
-
-
-def _text(value: object, field: str, limit: int, *, required: bool = False) -> str:
-    require(isinstance(value, str) and len(value) <= limit, f'{field} 必须是最多 {limit} 字符的文本')
-    value = value.strip()
-    require(not required or value, f'{field} 不能为空')
-    require(not any('\ud800' <= char <= '\udfff' for char in value), f'{field} 含有无效字符')
-    return value
-
-
-def _terms(value: object, field: str) -> list[str]:
-    require(isinstance(value, list) and len(value) <= 50, f'{field} 必须是最多 50 项的列表')
-    return list(dict.fromkeys(_text(item, field, 200, required=True) for item in value))
 
 
 def _public_analysis(row: dict) -> dict:
@@ -47,7 +34,7 @@ class AnalysisService:
                 '记录版本正在切换，请刷新后重试', 409)
         raise ApiError(404, '这条记录不存在')
 
-    def _target(self, doc_id: str, version_id: object) -> dict:
+    def target(self, doc_id: str, version_id: object) -> dict:
         require(isinstance(version_id, str) and version_id, 'versionId 必须是版本 ID')
         current = self._current(doc_id)
         require(current['_id'] == version_id, '记录版本已变化，请刷新后重试', 409)
@@ -59,11 +46,11 @@ class AnalysisService:
         return {'versionId': version_id, 'analysis': _public_analysis(row) if row else None}
 
     def put(self, doc_id: str, payload: dict) -> dict:
-        current = self._target(doc_id, payload.get('versionId'))
+        current = self.target(doc_id, payload.get('versionId'))
         fields = {
-            'tags': _terms(payload.get('tags', []), 'tags'),
-            'aliases': _terms(payload.get('aliases', []), 'aliases'),
-            'description': _text(payload.get('description', ''), 'description', 2000),
+            'tags': text_terms(payload.get('tags', []), 'tags'),
+            'aliases': text_terms(payload.get('aliases', []), 'aliases'),
+            'description': text_field(payload.get('description', ''), 'description', 2000),
             'images': self._images(payload.get('images', []), current.get('fileIds', [])),
         }
         version_id = current['_id']
@@ -74,6 +61,19 @@ class AnalysisService:
             {'_id': version_id}, {'$set': fields | {'updatedAt': utcnow()}},
             upsert=True, return_document=ReturnDocument.AFTER)
         return _public_analysis(row)
+
+    def apply_feedback(self, doc_id: str, version_id: str, question_id: str, fields: dict) -> bool:
+        if self._current(doc_id)['_id'] != version_id:
+            return False
+        try:
+            self.analysis.update_one({'_id': version_id, 'feedbackIds': {'$ne': question_id}}, {
+                '$set': fields | {'updatedAt': utcnow()}, '$setOnInsert': {'images': []},
+                '$addToSet': {'feedbackIds': question_id},
+            }, upsert=True)
+        except DuplicateKeyError:
+            if self.analysis.find_one({'_id': version_id, 'feedbackIds': question_id}, {'_id': 1}) is None:
+                raise
+        return True
 
     def _images(self, value: object, attached_ids: list[str]) -> list[dict]:
         require(isinstance(value, list) and len(value) <= len(attached_ids), 'images 必须是已挂载的图片列表')
@@ -89,12 +89,12 @@ class AnalysisService:
             require(isinstance(file_id, str) and file_id in available,
                     'fileId 必须是当前记录中未重复的 JPEG、PNG 或 WebP 图片')
             available.remove(file_id)
-            images.append({'fileId': file_id, 'ocrText': _text(item.get('ocrText', ''), 'ocrText', 30000),
-                           'description': _text(item.get('description', ''), '图片描述', 1000)})
+            images.append({'fileId': file_id, 'ocrText': text_field(item.get('ocrText', ''), 'ocrText', 30000),
+                           'description': text_field(item.get('description', ''), '图片描述', 1000)})
         return images
 
     def append_note(self, doc_id: str, payload: dict, key: str | None) -> tuple[dict, bool]:
-        version_id = self._target(doc_id, payload.get('versionId'))['_id']
+        version_id = self.target(doc_id, payload.get('versionId'))['_id']
         key = check_idempotency_key(key)
         require(key is not None, '缺少 Idempotency-Key')
         parent = payload.get('parentNoteId')
@@ -103,7 +103,7 @@ class AnalysisService:
             require(self.notes.find_one({'_id': parent, 'versionId': version_id}, {'_id': 1}),
                     '父思考不属于当前记录版本')
         fields = {'versionId': version_id, 'parentNoteId': parent,
-                  'content': _text(payload.get('content'), 'content', 10000, required=True)}
+                  'content': text_field(payload.get('content'), 'content', 10000, required=True)}
         note = fields | {'_id': new_id('note'), 'createdAt': utcnow(), 'idempotencyKey': key}
         try:
             self.notes.insert_one(note)

@@ -38,3 +38,9 @@ def require_reader(request: Request) -> None:
 
 def require_analysis_token(request: Request) -> None:
     _authorize(request, allow_assistant=True, required=True)
+
+
+def require_assistant(request: Request) -> None:
+    _authorize(request, allow_assistant=True, required=True)
+    if not getattr(request.state, 'assistant', False):
+        raise ApiError(403, '需要整理助手凭据')

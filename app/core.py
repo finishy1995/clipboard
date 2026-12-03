@@ -28,6 +28,19 @@ def check_idempotency_key(key: str | None) -> str | None:
     return key
 
 
+def text_field(value: object, field: str, limit: int, *, required: bool = False) -> str:
+    require(isinstance(value, str) and len(value) <= limit, f'{field} 必须是最多 {limit} 字符的文本')
+    value = value.strip()
+    require(not required or value, f'{field} 不能为空')
+    require(not any('\ud800' <= char <= '\udfff' for char in value), f'{field} 含有无效字符')
+    return value
+
+
+def text_terms(value: object, field: str) -> list[str]:
+    require(isinstance(value, list) and len(value) <= 50, f'{field} 必须是最多 50 项的列表')
+    return list(dict.fromkeys(text_field(item, field, 200, required=True) for item in value))
+
+
 def utcnow() -> datetime:
     # Mongo stores millisecond precision; truncate so round-trips compare equal.
     now = datetime.now(timezone.utc)

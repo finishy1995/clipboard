@@ -54,3 +54,5 @@ def ensure_indexes(db: Database) -> None:
     _index(db.upload_sessions, 'status_expires', [('status', ASCENDING), ('expiresAt', ASCENDING)])
     _index(db.document_analysis_notes, 'analysis_note_key', [('idempotencyKey', ASCENDING)], unique=True)
     _index(db.document_analysis_notes, 'analysis_notes_version', [('versionId', ASCENDING), ('_id', DESCENDING)])
+    _index(db.assistant_questions, 'question_version', [('versionId', ASCENDING)], unique=True)
+    _index(db.assistant_questions, 'question_status', [('status', ASCENDING), ('_id', DESCENDING)])

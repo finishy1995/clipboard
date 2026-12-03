@@ -13,13 +13,14 @@ from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from . import __version__
-from .api.routes import analysis_router, reader_router, router
+from .api.routes import analysis_router, assistant_router, reader_router, router
 from .config import Settings
 from .core import ApiError
 from .db import connect, ensure_indexes
 from .filestore import FileStore
 from .services.analysis import AnalysisService
 from .services.documents import DocumentService
+from .services.feedback import FeedbackService
 from .services.ingest import IngestService
 from .services.status import StatusService
 from .services.uploads import UploadService
@@ -64,6 +65,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         state.ingest = IngestService(state.db, state.store, state.uploads, settings)
         state.documents = DocumentService(state.db, settings)
         state.analysis = AnalysisService(state.db)
+        state.feedback = FeedbackService(state.db, state.analysis)
         state.status = StatusService(state.db, state.store, settings)
         state.ingest.finish_pending()
         state.uploads.expire()
@@ -99,6 +101,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     app.include_router(router)
     app.include_router(reader_router)
     app.include_router(analysis_router)
+    app.include_router(assistant_router)
 
     @app.get('/health', include_in_schema=False)
     def health(request: Request):

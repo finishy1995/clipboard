@@ -31,7 +31,14 @@
    已对 API 启用 Access，给 API 的 Access 策略添加对应的 Service Token，沿用原有网页登录策略。凭据通过私有配置传递。
 3. 在 Dot 云端手动验证 API 读取和整理写回，确认网页按图片文字和简写展开能搜到记录，再启用定时任务。接口和任务指令见 README“Dot 整理”。
 4. 暂停定时任务即可停止后续运行。需要撤销助手访问时，从服务端私有配置移除其 token 并重建应用服务，有单独的 Cloudflare Service Token 时一并撤销。
-   回滚程序可以保留两个整理集合，旧版本仍可访问原始记录和文件。
+   回滚程序可以保留整理和提问集合，旧版本仍可访问原始记录和文件。
+
+### 上线整理提问
+
+v0.6.0 启动时会为 `assistant_questions` 建索引，原记录无需迁移，备份自动纳入该集合。
+先部署应用，再更新本机 `memory-analysis` skill 或 cron 调用的脚本。部署后用独立助手凭据核对
+`GET /api/assistant/answers` 与 `GET /api/assistant/profile`，用网页凭据核对待回答区。
+回滚应用时，暂停依赖新接口的 skill 或定时任务。
 
 ## 回滚
 
