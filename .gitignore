@@ -34,6 +34,7 @@
 !skills/memory-analysis/scripts/
 !skills/memory-analysis/scripts/run.py
 !skills/memory-analysis/scripts/prompt.txt
+!skills/memory-analysis/scripts/answer.txt
 !backup/
 !backup/Dockerfile
 !backup/Dockerfile.dockerignore

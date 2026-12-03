@@ -10,11 +10,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.datastructures import UploadFile
 
 from ..core import ApiError, check_idempotency_key, require
-from .deps import require_analysis_token, require_reader, require_token
+from .deps import require_analysis_token, require_assistant, require_reader, require_token
 
 router = APIRouter(prefix='/api', dependencies=[Depends(require_token)])
 reader_router = APIRouter(prefix='/api', dependencies=[Depends(require_reader)])
 analysis_router = APIRouter(prefix='/api', dependencies=[Depends(require_analysis_token)])
+assistant_router = APIRouter(prefix='/api/assistant', dependencies=[Depends(require_assistant)])
 
 MAX_JSON_BYTES = 1024 * 1024
 INLINE_TYPES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/heic', 'image/avif',
@@ -185,6 +186,48 @@ async def append_analysis_note(doc_id: str, request: Request):
     note, created = await run_in_threadpool(request.app.state.analysis.append_note, doc_id, payload,
                                            request.headers.get('idempotency-key'))
     return JSONResponse({'note': note}, status_code=201 if created else 200)
+
+
+# ===== 整理提问与反馈 =====
+
+def feedback_response(body: dict) -> JSONResponse:
+    return JSONResponse(body, headers={'Cache-Control': 'no-store'})
+
+
+@router.get('/questions', summary='读取待回答的问题')
+def pending_questions(request: Request, before: str | None = None):
+    return feedback_response(request.app.state.feedback.pending(before))
+
+
+@router.post('/questions/{question_id}/response', summary='回答或永久跳过问题')
+async def respond_to_question(question_id: str, request: Request):
+    payload = await read_json(request)
+    question = await run_in_threadpool(request.app.state.feedback.respond, question_id, payload)
+    return feedback_response({'question': question})
+
+
+@assistant_router.post('/questions', summary='为当前版本提交问题')
+async def create_question(request: Request):
+    payload = await read_json(request)
+    question = await run_in_threadpool(request.app.state.feedback.create, payload)
+    return feedback_response({'question': question})
+
+
+@assistant_router.get('/answers', summary='读取待消化的回答')
+def unprocessed_answers(request: Request, before: str | None = None):
+    return feedback_response(request.app.state.feedback.answers(before))
+
+
+@assistant_router.put('/answers/{question_id}/result', summary='应用回答整理并保存私有笔记')
+async def process_answer(question_id: str, request: Request):
+    payload = await read_json(request)
+    result = await run_in_threadpool(request.app.state.feedback.process, question_id, payload)
+    return feedback_response(result)
+
+
+@assistant_router.get('/profile', summary='读取助手私有笔记及证据来源')
+def assistant_profile(request: Request, before: str | None = None):
+    return feedback_response(request.app.state.feedback.profile(before))
 
 
 @router.get('/documents/{doc_id}/versions', summary='历史版本，最新在前')

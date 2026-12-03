@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -22,6 +23,7 @@ BATCH_SIZE = 10
 IMAGE_EXTENSIONS = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp'}
 MAX_IMAGE_BYTES = 100 * 1024 * 1024
 PROMPT = Path(__file__).with_name('prompt.txt')
+ANSWERS = '/api/assistant/answers'
 
 
 class RunError(Exception):
@@ -121,6 +123,29 @@ class Memory:
         if batch:
             yield batch
 
+    def feedback_pages(self, path, key):
+        cursor = None
+        seen = set()
+        while True:
+            page = self.request(path + ('?' + urlencode({'before': cursor}) if cursor else ''))
+            yield from page[key]
+            cursor = page['nextCursor']
+            if cursor is None:
+                return
+            if cursor in seen:
+                raise RunError('反馈分页游标重复')
+            seen.add(cursor)
+
+    def profile(self):
+        learned = {}
+        for row in self.feedback_pages('/api/assistant/profile', 'evidence'):
+            for observation in row['observations']:
+                key, context, value = (observation[field] for field in ('key', 'context', 'value'))
+                learned.setdefault((key, context), Counter())[value] += 1
+        return [{'key': key, 'context': context, 'sampleSize': sum(counts.values()),
+                 'values': [{'value': value, 'count': count} for value, count in counts.most_common()]}
+                for (key, context), counts in learned.items()]
+
     def save(self, doc, result):
         path = document_path(doc) + '/analysis'
         current = self.request(path)
@@ -131,6 +156,10 @@ class Memory:
 
         payload = dict(result)
         note = payload.pop('note')
+        question = payload.pop('question')
+        if question:
+            self.request('/api/assistant/questions', 'POST',
+                         {'documentId': doc['id'], 'versionId': doc['versionId'], **question})
         if note:
             key = hashlib.sha256((doc['versionId'] + '\n' + note).encode()).hexdigest()
             self.request(path + '/notes', 'POST',
@@ -143,17 +172,28 @@ class Memory:
         return True
 
 
-def schema():
-    def obj(**fields):
-        return {'type': 'object', 'properties': fields, 'required': list(fields),
-                'additionalProperties': False}
+def object_schema(**fields):
+    return {'type': 'object', 'properties': fields, 'required': list(fields),
+            'additionalProperties': False}
 
-    string = {'type': 'string'}
-    words = {'type': 'array', 'items': string}
-    image = obj(fileId=string, ocrText=string, description=string)
-    item = obj(versionId=string, tags=words, aliases=words, description=string,
-               images={'type': 'array', 'items': image}, note={'type': ['string', 'null']})
-    return obj(results={'type': 'array', 'items': item})
+
+STRING = {'type': 'string'}
+WORDS = {'type': 'array', 'items': STRING}
+ANALYSIS_FIELDS = {'tags': WORDS, 'aliases': WORDS, 'description': STRING}
+QUESTION = object_schema(question=STRING, options=WORDS)
+IMAGE = object_schema(fileId=STRING, ocrText=STRING, description=STRING)
+OBSERVATION = object_schema(key=STRING, context=STRING, value=STRING)
+
+
+def schema():
+    item = object_schema(versionId=STRING, **ANALYSIS_FIELDS, images={'type': 'array', 'items': IMAGE},
+                         note={'type': ['string', 'null']}, question={'anyOf': [QUESTION, {'type': 'null'}]})
+    return object_schema(results={'type': 'array', 'items': item})
+
+
+def answer_schema():
+    return object_schema(analysis={'anyOf': [object_schema(**ANALYSIS_FIELDS), {'type': 'null'}]},
+                         observations={'type': 'array', 'items': OBSERVATION})
 
 
 def checked_text(value, limit):
@@ -180,6 +220,13 @@ def checked_result(doc, result):
          'description': checked_text(image['description'], 1000)} for image in images]
     fields['description'] = checked_text(result['description'], 2000)
     fields['note'] = checked_text(result['note'], 10000) if result['note'] is not None else None
+    question = result['question']
+    fields['question'] = None
+    if question is not None:
+        prompt = checked_text(question['question'], 1000)
+        options = list(dict.fromkeys(filter(None, (checked_text(option, 200) for option in question['options'][:50]))))
+        if prompt:
+            fields['question'] = {'question': prompt, 'options': options}
     if not (fields['tags'] or fields['aliases'] or fields['description']
             or any(image['ocrText'] or image['description'] for image in fields['images'])):
         raise RunError('模型没有生成可检索内容')
@@ -207,17 +254,16 @@ def model_input(api, doc, directory, offset):
     return metadata, attachments
 
 
-def analyze(codex, directory, records, attachments):
+def run_model(codex, directory, prompt, output_schema, attachments=()):
     output = directory / 'result.json'
     schema_path = directory / 'schema.json'
-    schema_path.write_text(json.dumps(schema()))
+    schema_path.write_text(json.dumps(output_schema))
     command = [str(codex), '-a', 'never', 'exec', '--sandbox', 'read-only',
                '--skip-git-repo-check', '--ignore-user-config', '--ephemeral',
                '--output-schema', str(schema_path), '--output-last-message', str(output)]
     if attachments:
         command.extend(['--image', *attachments])
     command.extend(['--', '-'])
-    prompt = PROMPT.read_text() + '\n\nMemory 输入资料（JSON）\n' + json.dumps(records, ensure_ascii=False)
     env = {name: os.environ[name] for name in ('HOME', 'USER', 'LOGNAME', 'PATH', 'TMPDIR',
                                               'LANG', 'LC_ALL', 'CODEX_HOME') if name in os.environ}
     env['PATH'] = str(codex.parent) + os.pathsep + env.get('PATH', os.defpath)
@@ -225,11 +271,56 @@ def analyze(codex, directory, records, attachments):
                                encoding='utf-8', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if completed.returncode or not output.is_file():
         raise RunError(f'Codex 未返回整理结果（退出码 {completed.returncode}）')
-    results = json.loads(output.read_text())['results']
+    return json.loads(output.read_text())
+
+
+def analyze(codex, directory, records, attachments, profile):
+    prompt = (PROMPT.read_text() + '\n\n已有私有笔记（JSON）\n' + json.dumps(profile, ensure_ascii=False)
+              + '\n\nMemory 输入资料（JSON）\n' + json.dumps(records, ensure_ascii=False))
+    results = run_model(codex, directory, prompt, schema(), attachments)['results']
     by_version = {item['versionId']: item for item in results}
     if len(results) != len(by_version) or set(by_version) != {doc['versionId'] for doc in records}:
         raise RunError('Codex 输出的版本与批次不匹配')
     return by_version
+
+
+def process_answer(api, row, resolve_codex, profile):
+    path = ANSWERS + '/' + quote(row['id'], safe='') + '/result'
+    result = {}
+    if not row['staged']:
+        doc_path = document_path({'id': row['documentId']})
+        current = api.request(doc_path)['document']
+        context = {'question': row['question'], 'answer': row['answer'], 'profile': profile}
+        can_update = current['versionId'] == row['versionId']
+        if can_update:
+            state = api.request(doc_path + '/analysis')
+            existing = state['analysis']
+            if state['versionId'] != row['versionId']:
+                raise RunError('当前版本已切换')
+            if existing is None and image_ids(current):
+                # The question may have arrived before its initial image analysis was committed.
+                with tempfile.TemporaryDirectory(prefix='memory-answer-images-') as tmp:
+                    directory = Path(tmp)
+                    record, attachments = model_input(api, current, directory, 0)
+                    first_pass = analyze(resolve_codex(), directory, [record], attachments, profile)
+                draft = checked_result(current, first_pass[current['versionId']])
+                draft['question'] = None
+                api.save(current, draft)
+                state = api.request(doc_path + '/analysis')
+                if state['versionId'] != row['versionId']:
+                    raise RunError('当前版本已切换')
+                existing = state['analysis']
+            context['content'] = current['content']
+            context['analysis'] = ({key: existing[key] for key in ANALYSIS_FIELDS} if existing else None)
+        context['canUpdateAnalysis'] = can_update
+        prompt = Path(__file__).with_name('answer.txt').read_text() + '\n\n' + json.dumps(context, ensure_ascii=False)
+        with tempfile.TemporaryDirectory(prefix='memory-answer-') as tmp:
+            result = run_model(resolve_codex(), Path(tmp), prompt, answer_schema())
+        if not can_update:
+            result['analysis'] = None
+    saved = api.request(path, 'PUT', result)
+    if not saved.get('processedAt'):
+        raise RunError('回答尚未完成处理')
 
 
 def error_reason(exc):
@@ -249,7 +340,7 @@ def error_reason(exc):
 RUN_ERRORS = (RunError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired)
 
 
-def process_batch(api, docs, codex, batch_number):
+def process_batch(api, docs, codex, batch_number, profile):
     ready, records, attachments = [], [], []
     saved = skipped = failed = 0
     with tempfile.TemporaryDirectory(prefix='memory-analysis-') as temp:
@@ -268,7 +359,7 @@ def process_batch(api, docs, codex, batch_number):
         if not ready:
             return saved, skipped, failed
         try:
-            results = analyze(codex, directory, records, attachments)
+            results = analyze(codex, directory, records, attachments, profile)
         except RUN_ERRORS as exc:
             print(f'第 {batch_number} 批分析失败（{error_reason(exc)}）', file=sys.stderr)
             return saved, skipped, failed + len(ready)
@@ -288,18 +379,38 @@ def process_batch(api, docs, codex, batch_number):
 def run(api, *, dry_run, codex_bin):
     pending = saved = skipped = failed = batches = 0
     codex = None
+    def resolve_codex():
+        nonlocal codex
+        if codex is None:
+            codex_path = shutil.which(codex_bin)
+            if not codex_path:
+                raise RunError('找不到 Codex CLI，请用 --codex-bin 指定路径')
+            codex = Path(codex_path).absolute()
+        return codex
+
     try:
+        if not dry_run:
+            answers = api.feedback_pages(ANSWERS, 'answers')
+            profile = api.profile()
+            processed = answer_failed = 0
+            for row in answers:
+                try:
+                    process_answer(api, row, resolve_codex, profile)
+                    processed += 1
+                except RUN_ERRORS as exc:
+                    print(f'回答处理失败（{error_reason(exc)}）', file=sys.stderr)
+                    answer_failed += 1
+            if processed or answer_failed:
+                print(f'回答处理 {processed} 条，失败 {answer_failed} 条', flush=True)
+            failed += answer_failed
+            if processed:
+                profile = api.profile()
         for batch in api.batches():
-            if not dry_run and codex is None:
-                codex_path = shutil.which(codex_bin)
-                if not codex_path:
-                    raise RunError('找不到 Codex CLI，请用 --codex-bin 指定路径')
-                codex = Path(codex_path).absolute()
             batches += 1
             pending += len(batch)
             print(f'第 {batches} 批，{len(batch)} 条', flush=True)
             if not dry_run:
-                new_saved, new_skipped, new_failed = process_batch(api, batch, codex, batches)
+                new_saved, new_skipped, new_failed = process_batch(api, batch, resolve_codex(), batches, profile)
                 saved += new_saved
                 skipped += new_skipped
                 failed += new_failed

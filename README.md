@@ -64,7 +64,8 @@
 
 数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）、`backup_runs`（备份运行记录，只追加）、
 `status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）、
-`document_analysis`（每个版本的可搜索整理字段）、`document_analysis_notes`（只追加的思考）；
+`document_analysis`（每个版本的可搜索整理字段）、`document_analysis_notes`（只追加的思考）、
+`assistant_questions`（整理提问、回答状态及助手私有学习证据）；
 文件字节只存在数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
 v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 
@@ -105,6 +106,12 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `PUT /api/documents/{id}/analysis` | 按 `versionId` 替换该版本的可搜索整理字段 |
 | `GET /api/documents/{id}/analysis/notes?before=` | 当前版本的思考，返回 `{versionId, notes, nextCursor}`，每页最多 100 条 |
 | `POST /api/documents/{id}/analysis/notes` | 追加思考，可引用同一版本的父思考，要求 `Idempotency-Key` |
+| `GET /api/questions?before=` | 网页待回答的问题，返回 `{questions, nextCursor}` |
+| `POST /api/questions/{id}/response` | 用 `{action:"answer", text?, option?}` 作答，或用 `{action:"skip"}` 永久跳过 |
+| `POST /api/assistant/questions` | 助手提问，提交 `{documentId, versionId, question, options?}` |
+| `GET /api/assistant/answers?before=` | 助手读取已回答但尚未消化的项目，返回 `{answers, nextCursor}` |
+| `PUT /api/assistant/answers/{id}/result` | 助手写入回答对应的整理更新和私有学习证据 |
+| `GET /api/assistant/profile?before=` | 助手读取分页学习证据，返回 `{evidence, nextCursor}` |
 | `POST /api/documents/{id}/versions` | 编辑：`{content, baseVersionId}`，可带 `Idempotency-Key`。生成新版本返回 201；文字没变或重放返回 200；`baseVersionId` 已不是当前版本返回 409 |
 | `GET /api/documents/{id}/versions` | 全部版本，最新在前，带 `current`、`restoredFromVersion` |
 | `POST /api/documents/{id}/versions/{versionId}/restore` | 回滚：`{baseVersionId}`，用该版本的文字生成新版本 |
@@ -192,6 +199,22 @@ python3 skills/memory-analysis/scripts/run.py --env-file .secrets/memory.env --d
 移除 `--dry-run` 执行整理。脚本默认访问本机 `127.0.0.1:8016`，用已登录的 Codex CLI 分析正文和图片，
 以助手凭据提交整理字段并回读校验。计划任务可用绝对路径调用脚本、私有配置和 `--codex-bin`，
 以退出状态和汇总日志检查结果。编辑生成的新版本会再次进入待整理列表。
+
+### 整理提问与私有笔记
+
+首页打开时加载待回答问题。每题都能自由输入，也可以选择助手提供的一个选项并补充文字。
+「稍后再答」仅在这次打开时收起问题，重开网页会再次出现。「跳过」会永久关闭该问题，并同步到其他设备。
+每个记录版本保留第一条成功提交的问题，同一版本重复请求返回原问题。编辑生成的新版本可以再次提问。
+
+每次正式运行时，skill 先处理所有已回答项目，再读取更新后的私有笔记并整理新记录。回答结果形如
+`{analysis: {tags, aliases, description} | null, observations: [{key, context, value}]}`。
+空的 `observations` 表示这次回答没有可迁移的学习内容。每个主题在同一回答里最多提供一个样本。
+服务先保存处理结果，再更新当前版本的搜索字段，最后标记回答已处理。重试沿用已保存的结果。
+来源版本已被编辑时仍可保存学习证据，整理更新只应用于仍是当前版本的来源。原文、附件和已有图片整理数据保持原样。
+
+私有笔记及其来源仅通过助手 Bearer 凭据访问。它们不出现在网页、记录搜索或普通记录接口中。
+skill 按主题和适用范围汇总已确认的样本，例如同一场景下 10 个已回答的数字速记有 7 个是房间号。
+样本比例只是该范围内的整理线索，反例也会保留。
 
 ## 配置
 
@@ -325,7 +348,7 @@ BASE_URL=http://127.0.0.1:8016 PLAYWRIGHT_MODULE=/path/to/playwright node tests/
 393 px 宽视口，不代表 iOS Safari 或 Android 真机。涉及界面时，另在 `393 × 852`、`432 × 960` 和 320 px
 宽视口检查：没有横向滚动，Safari 聚焦输入框不自动放大，刘海和底部手势区不遮挡内容。
 若测试实例配置了两类凭据，同时给测试进程提供 `MEMORY_SMOKE_OWNER_TOKEN` 和 `MEMORY_SMOKE_ASSISTANT_TOKEN`，
-还会通过助手 API 写入图片文字、画面描述和简写展开，再用现有搜索框逐项验证。
+还会验证助手写入图片文字和简写展开后的搜索，以及提问的提交回答、暂缓、跳过和手机视口。
 
 ## PWA 维护
 

@@ -14,6 +14,7 @@ const PNG = Buffer.from(
 
 async function run() {
   const browser = await chromium.launch({
+    channel: process.env.PLAYWRIGHT_CHANNEL || undefined,
     args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
   });
   const context = await browser.newContext({ viewport: { width: 1200, height: 900 }, permissions: ['camera'] });
@@ -191,6 +192,52 @@ async function run() {
 
   // Mobile layout has no horizontal scroll.
   await page.setViewportSize({ width: 393, height: 852 });
+  if (OWNER_TOKEN && ASSISTANT_TOKEN) {
+    const owner = { Authorization: `Bearer ${OWNER_TOKEN}` };
+    const assistant = { Authorization: `Bearer ${ASSISTANT_TOKEN}` };
+    const firstQuestion = '这串数字记录的是什么？';
+    const secondQuestion = '这条速记需要解释吗？';
+    for (const [question, options] of [[firstQuestion, ['房间号', '订单号', '日期', '其他']], [secondQuestion, []]]) {
+      const record = await context.request.post(`${BASE_URL}/api/ingest`, {
+        headers: owner, data: { content: question },
+      });
+      assert.equal(record.status(), 201, await record.text());
+      const doc = (await record.json()).document;
+      const created = await context.request.post(`${BASE_URL}/api/assistant/questions`, {
+        headers: assistant, data: { documentId: doc.id, versionId: doc.versionId, question, options },
+      });
+      assert.equal(created.status(), 200, await created.text());
+    }
+
+    await page.reload();
+    const firstCard = page.locator('.question-card', { hasText: firstQuestion });
+    const secondCard = page.locator('.question-card', { hasText: secondQuestion });
+    await firstCard.locator('summary').click();
+    await firstCard.getByRole('button', { name: '稍后再答' }).click();
+    await firstCard.waitFor({ state: 'detached' });
+    await secondCard.locator('summary').click();
+    await secondCard.getByRole('button', { name: '跳过', exact: true }).click();
+    await secondCard.waitFor({ state: 'detached' });
+
+    await page.reload();
+    await firstCard.locator('summary').click();
+    await page.setViewportSize({ width: 320, height: 852 });
+    assert.equal(await firstCard.locator('select option').count(), 5);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
+    await firstCard.getByLabel('可选回答').selectOption('房间号');
+    await firstCard.getByLabel('自由输入回答').fill('是酒店房间号');
+    await firstCard.getByRole('button', { name: '提交回答' }).click();
+    await firstCard.waitFor({ state: 'detached' });
+    await page.reload();
+    await page.waitForSelector('.empty, .entry');
+    assert.equal(await page.locator('.question-card').count(), 0);
+    const pending = await context.request.get(`${BASE_URL}/api/assistant/answers`, { headers: assistant });
+    const answer = (await pending.json()).answers.find(item => item.question === firstQuestion);
+    assert.deepEqual(answer.answer, { text: '是酒店房间号', option: '房间号' });
+    assert.ok(!(await context.request.get(`${BASE_URL}/api/questions`, { headers: owner }).then(r => r.json()))
+      .questions.some(item => item.question === firstQuestion || item.question === secondQuestion));
+    await page.setViewportSize({ width: 393, height: 852 });
+  }
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   assert.equal(overflow, false);
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/mobile.png`, fullPage: true });
