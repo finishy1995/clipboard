@@ -16,10 +16,12 @@ from ..core import ApiError, iso, require, utcnow
 from .uploads import public_file
 
 SORT = [('pinnedAt', DESCENDING), ('revisedAt', DESCENDING), ('_id', DESCENDING)]
-# With pinnedAt fixed to null, this sort is a suffix of the `active_timeline` index, so no in-memory sort.
+# Both the all-record index and the unpinned view use this revision order.
 LATEST_SORT = [('revisedAt', DESCENDING), ('_id', DESCENDING)]
 PAGE_SIZE = 20
 PINNED_LIMIT = 500
+SEARCH_FIELDS = ('content', 'fileNames', '_analysis.tags', '_analysis.aliases', '_analysis.description',
+                 '_analysis.images.ocrText', '_analysis.images.description')
 
 
 def parse_cursor(cursor: str) -> tuple[datetime, str]:
@@ -36,6 +38,7 @@ def parse_cursor(cursor: str) -> tuple[datetime, str]:
 class DocumentService:
     def __init__(self, db: Database, settings: Settings):
         self.documents, self.files, self.settings = db.documents, db.files, settings
+        self.analysis = db.document_analysis
 
     def public(self, docs: list[dict]) -> list[dict]:
         ids = [fid for d in docs for fid in d.get('fileIds', [])]
@@ -78,40 +81,60 @@ class DocumentService:
                                   'restoredFromVersion': numbers.get(doc.get('restoredFromVersionId'))})
         return result
 
-    @staticmethod
-    def _filters(query: str) -> list[dict]:
+    def _find(self, query: str, filters: list[dict], sort: list[tuple[str, int]], limit: int) -> list[dict]:
         query = query.strip()
         require(len(query) <= 200, '搜索关键词不能超过 200 个字符')
-        filters: list[dict] = [{'status': 'active'}]
+        active = {'$and': [{'status': 'active'}, *filters]}
+        if not query:
+            return list(self.documents.find(active).sort(sort).limit(limit))
+
+        terms = []
         for term in query.split():
             regex = {'$regex': re.escape(term), '$options': 'i'}
-            filters.append({'$or': [{'content': regex}, {'fileNames': regex}]})
-        return filters
+            terms.append({'$or': [{field: regex} for field in SEARCH_FIELDS]})
+        pipeline = [
+            {'$match': active},
+            {'$sort': dict(sort)},
+            {'$lookup': {'from': self.analysis.name, 'localField': '_id',
+                         'foreignField': '_id', 'as': '_analysis'}},
+            {'$match': {'$and': terms}},
+            {'$limit': limit},
+            {'$project': {'_analysis': 0}},
+        ]
+        return list(self.documents.aggregate(pipeline))
 
     def list(self, query: str = '', limit: int | None = None) -> list[dict]:
-        limit = min(limit or self.settings.list_limit, 500)
-        docs = list(self.documents.find({'$and': self._filters(query)}).sort(SORT).limit(limit))
-        return self.public(docs)
+        limit = abs(min(limit or self.settings.list_limit, 500))
+        return self.public(self._find(query, [], SORT, limit))
 
     def pinned_list(self, query: str = '') -> list[dict]:
-        filters = self._filters(query) + [{'pinnedAt': {'$type': 'date'}}]
-        docs = self.documents.find({'$and': filters}).sort([('pinnedAt', DESCENDING), ('_id', DESCENDING)])
-        return self.public(list(docs.limit(PINNED_LIMIT)))
+        return self.public(self._find(query, [{'pinnedAt': {'$type': 'date'}}],
+                                      [('pinnedAt', DESCENDING), ('_id', DESCENDING)], PINNED_LIMIT))
 
-    def latest_page(self, query: str = '', limit: int | None = None, before: str | None = None) -> dict:
-        """Unpinned documents most recently revised first, keyset-paginated on (revisedAt, _id)."""
+    def latest_page(self, query: str = '', limit: int | None = None, before: str | None = None,
+                    *, include_pinned: bool = False) -> dict:
+        """Keyset pagination by revision time. The web list keeps pinned records in a separate section."""
         limit = min(limit or PAGE_SIZE, 100)
         require(limit > 0, '每页条数必须大于 0')
-        filters = self._filters(query) + [{'pinnedAt': None}]
+        filters = [] if include_pinned else [{'pinnedAt': None}]
         if before:
             revised, doc_id = parse_cursor(before)
             filters.append({'$or': [{'revisedAt': {'$lt': revised}},
                                     {'revisedAt': revised, '_id': {'$lt': doc_id}}]})
-        docs = list(self.documents.find({'$and': filters}).sort(LATEST_SORT).limit(limit + 1))
+        docs = self._find(query, filters, LATEST_SORT, limit + 1)
         has_next = len(docs) > limit
         docs = docs[:limit]
         cursor = f"{iso(docs[-1]['revisedAt'])}|{docs[-1]['_id']}" if has_next else None
-        return {'documents': self.public(docs), 'nextCursor': cursor}
+        result = self.public(docs)
+        if include_pinned and result:
+            version_ids = [item['versionId'] for item in result]
+            analyzed = {row['_id'] for row in self.analysis.find({'_id': {'$in': version_ids}}, {'_id': 1})}
+            for item in result:
+                item['analyzed'] = item['versionId'] in analyzed
+        return {'documents': result, 'nextCursor': cursor}
+
+    def has_active_attachment(self, doc_id: str, file_id: str) -> bool:
+        return self.documents.find_one({'rootId': doc_id, 'status': 'active', 'fileIds': file_id}, {'_id': 1}) is not None
 
     def timeline(self, day: str) -> list[dict]:
         try:

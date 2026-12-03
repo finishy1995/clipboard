@@ -5,7 +5,6 @@ Versions are append-only: an edit inserts a new version and only flips the old o
 from __future__ import annotations
 
 import hashlib
-import re
 from datetime import datetime, timezone
 from typing import BinaryIO
 
@@ -13,12 +12,9 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from ..config import Settings
-from ..core import ApiError, new_id, require, utcnow
+from ..core import ApiError, check_idempotency_key, new_id, require, utcnow
 from ..filestore import FileStore
 from .uploads import UploadService, clean_filename, clean_mime_type
-
-IDEMPOTENCY_KEY = re.compile(r'[A-Za-z0-9._:-]{8,128}')
-
 
 def _doc_id_for(key: str | None) -> str:
     # Deterministic per key, so a retry after an ambiguous failure claims the same files.
@@ -50,12 +46,6 @@ class IngestService:
         self.documents, self.files = db.documents, db.files
         self.store, self.uploads, self.settings = store, uploads, settings
 
-    def check_key(self, key: str | None) -> str | None:
-        if key is None or key == '':
-            return None
-        require(IDEMPOTENCY_KEY.fullmatch(key), 'Idempotency-Key 格式无效（8-128 位字母、数字或 ._:-）')
-        return key
-
     def existing(self, key: str | None) -> dict | None:
         return self.documents.find_one({'source.clientRequestId': key}) if key else None
 
@@ -70,7 +60,7 @@ class IngestService:
                 f'每条记录最多 {self.settings.max_files_per_entry} 个文件', 413)
         require(content.strip() or file_ids, '文字和文件不能同时为空')
         captured = parse_captured_at(captured_at)
-        key = self.check_key(key)
+        key = check_idempotency_key(key)
 
         if (found := self.existing(key)) is not None:
             require(found.get('content') == content and found.get('fileIds') == file_ids,
@@ -116,7 +106,7 @@ class IngestService:
         """
         content = self._check_content(content)
         require(isinstance(base_version_id, str) and base_version_id, 'baseVersionId 必须是版本 ID')
-        key = self.check_key(key)
+        key = check_idempotency_key(key)
         if (found := self.existing(key)) is not None:
             return self._replay(found, root_id, content, base_version_id), False
 

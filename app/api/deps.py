@@ -9,11 +9,32 @@ from ..core import ApiError
 TOKEN_COOKIE = 'memory_token'
 
 
-def require_token(request: Request) -> None:
-    hashes = request.app.state.settings.api_token_hashes
-    if not hashes:
+def _authorize(request: Request, *, allow_assistant: bool = False, required: bool = False) -> None:
+    settings = request.app.state.settings
+    if not required and not settings.api_token_hashes:
         return
     header = request.headers.get('authorization', '')
-    token = header[7:].strip() if header.lower().startswith('bearer ') else request.cookies.get(TOKEN_COOKIE, '')
-    if not token or hashlib.sha256(token.encode()).hexdigest() not in hashes:
-        raise ApiError(401, '需要有效的 API Token')
+    bearer = header.lower().startswith('bearer ')
+    token = header[7:].strip() if bearer else request.cookies.get(TOKEN_COOKIE, '')
+    if token:
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        if digest in settings.api_token_hashes:
+            return
+        if bearer and digest in settings.assistant_token_hashes:
+            if not allow_assistant:
+                raise ApiError(403, '整理助手没有此接口的权限')
+            request.state.assistant = True
+            return
+    raise ApiError(401, '需要有效的 API Token')
+
+
+def require_token(request: Request) -> None:
+    _authorize(request)
+
+
+def require_reader(request: Request) -> None:
+    _authorize(request, allow_assistant=True)
+
+
+def require_analysis_token(request: Request) -> None:
+    _authorize(request, allow_assistant=True, required=True)

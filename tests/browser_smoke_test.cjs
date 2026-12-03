@@ -6,6 +6,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const BASE_URL = process.env.BASE_URL || 'http://127.0.0.1:8099';
 const SHOTS = process.env.SCREENSHOT_DIR || '';
+const OWNER_TOKEN = process.env.MEMORY_SMOKE_OWNER_TOKEN;
+const ASSISTANT_TOKEN = process.env.MEMORY_SMOKE_ASSISTANT_TOKEN;
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==',
   'base64');
@@ -15,6 +17,10 @@ async function run() {
     args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
   });
   const context = await browser.newContext({ viewport: { width: 1200, height: 900 }, permissions: ['camera'] });
+  if (OWNER_TOKEN) {
+    await context.addInitScript(token => localStorage.setItem('memory-api-token', token), OWNER_TOKEN);
+    await context.addCookies([{ name: 'memory_token', value: OWNER_TOKEN, url: BASE_URL }]);
+  }
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -71,6 +77,37 @@ async function run() {
   assert.equal(await page.locator('.search-highlight').first().innerText(), report);
   await page.click('#clear-search');
   await entriesAre(2);
+
+  if (ASSISTANT_TOKEN) {
+    const headers = { Authorization: `Bearer ${ASSISTANT_TOKEN}` };
+    const match = await context.request.get(`${BASE_URL}/api/documents`, { headers, params: { q: report } });
+    assert.equal(match.status(), 200);
+    const [record] = (await match.json()).documents;
+    const image = record.files.find(file => file.name === 'photo.png');
+    const suffix = Date.now();
+    const terms = [`房间号${suffix}`, `截图店名${suffix}`, `蓝色招牌${suffix}`];
+    const saved = await context.request.put(`${BASE_URL}/api/documents/${record.id}/analysis`, {
+      headers,
+      data: { versionId: record.versionId, aliases: [terms[0]],
+        images: [{ fileId: image.id, ocrText: terms[1], description: terms[2] }] },
+    });
+    assert.equal(saved.status(), 200, await saved.text());
+    for (const term of terms) {
+      const result = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname === '/api/documents' && url.searchParams.get('q') === term
+          && url.searchParams.get('section') === 'pinned';
+      });
+      await page.fill('#memory-search', term);
+      assert.equal((await result).status(), 200);
+      await page.waitForFunction(id => {
+        const entries = document.querySelectorAll('.entry');
+        return entries.length === 1 && entries[0].dataset.entryId === id;
+      }, record.id);
+      await page.click('#clear-search');
+      await entriesAre(2);
+    }
+  }
 
   // Quick camera captures a frame and saves it immediately.
   await page.click('#quick-camera');

@@ -24,6 +24,15 @@
    然后打上版本标签供回滚：`docker tag memory:latest memory:v$(python3 -c 'import app; print(app.__version__)')`。
 7. 检查公网 `/service-worker.js` 的缓存名带新版本号，以及 `/api/health/storage`。
 
+### 启用 Dot 整理
+
+1. 按上述步骤发版。应用启动时创建整理用索引，历史记录无需迁移；每日备份自动纳入新增集合。
+2. 在服务端私有环境配置独立的 `ASSISTANT_API_TOKENS`，并确认已配置与其不同的 `API_TOKENS`。若 Cloudflare Zero Trust
+   已对 API 启用 Access，给 API 的 Access 策略添加对应的 Service Token，沿用原有网页登录策略。凭据通过私有配置传递。
+3. 在 Dot 云端手动验证 API 读取和整理写回，确认网页按图片文字和简写展开能搜到记录，再启用定时任务。接口和任务指令见 README“Dot 整理”。
+4. 暂停定时任务即可停止后续运行。需要撤销助手访问时，从服务端私有配置移除其 token 并重建应用服务，有单独的 Cloudflare Service Token 时一并撤销。
+   回滚程序可以保留两个整理集合，旧版本仍可访问原始记录和文件。
+
 ## 回滚
 
 1. 查看 `docker compose ps` 和 `docker compose logs clipboard`。

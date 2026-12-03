@@ -33,6 +33,13 @@ class Settings:
     hot_disk_min_free_bytes: int = 1024 * MB
     backup_max_age_hours: int = 30
     api_token_hashes: frozenset[str] = field(default_factory=frozenset)
+    assistant_token_hashes: frozenset[str] = field(default_factory=frozenset)
+
+    def __post_init__(self) -> None:
+        if self.assistant_token_hashes and not self.api_token_hashes:
+            raise ValueError('ASSISTANT_API_TOKENS 需要同时配置 API_TOKENS')
+        if self.assistant_token_hashes & self.api_token_hashes:
+            raise ValueError('ASSISTANT_API_TOKENS 和 API_TOKENS 必须使用不同的凭据')
 
     @classmethod
     def from_env(cls) -> 'Settings':
@@ -46,4 +53,5 @@ class Settings:
             hot_disk_min_free_bytes=_int('HOT_DISK_MIN_FREE_MB', 1024) * MB,
             backup_max_age_hours=_int('BACKUP_MAX_AGE_HOURS', 30),
             api_token_hashes=_token_hashes(os.environ.get('API_TOKENS', '')),
+            assistant_token_hashes=_token_hashes(os.environ.get('ASSISTANT_API_TOKENS', '')),
         )

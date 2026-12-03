@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pymongo.errors import DuplicateKeyError
 
+from app.config import _token_hashes
 from app.main import create_app
 from app.services.documents import LATEST_SORT, parse_cursor
 from conftest import upload
@@ -46,8 +47,14 @@ def test_latest_page_uses_index_without_memory_sort(live, real_db):
     revised, doc_id = parse_cursor(data['nextCursor'])
     query = {'$and': [{'status': 'active'}, {'pinnedAt': None},
                       {'$or': [{'revisedAt': {'$lt': revised}}, {'revisedAt': revised, '_id': {'$lt': doc_id}}]}]}
-    plan = str(real_db.documents.find(query).sort(LATEST_SORT).limit(21).explain()['queryPlanner']['winningPlan'])
-    assert 'active_timeline' in plan and "'SORT'" not in plan
+    def plan_for(filters):
+        explain = real_db.documents.find(filters).sort(LATEST_SORT).limit(21).explain()
+        return str(explain['queryPlanner']['winningPlan'])
+
+    plan = plan_for(query)
+    assert ('active_timeline' in plan or 'active_revised' in plan) and "'SORT'" not in plan
+    all_records = plan_for({'status': 'active'})
+    assert 'active_revised' in all_records and "'SORT'" not in all_records
 
 
 def test_history_versions_stay_out_of_list_index(live, real_db):
@@ -80,3 +87,29 @@ def test_concurrent_edits_on_same_base_yield_one_version(live, real_db):
     assert codes.count(201) == 1 and codes.count(409) == 7
     assert real_db.documents.count_documents({'rootId': doc['id'], 'status': 'active'}) == 1
     assert real_db.documents.count_documents({'rootId': doc['id']}) == 2
+
+
+def test_analysis_lookup_and_concurrent_note_replay(settings, real_db):
+    secured = replace(settings, api_token_hashes=_token_hashes('test-owner'),
+                      assistant_token_hashes=_token_hashes('test-assistant'))
+    owner = {'Authorization': 'Bearer test-owner'}
+    assistant = {'Authorization': 'Bearer test-assistant'}
+    with TestClient(create_app(secured, real_db)) as client:
+        client.headers.update(owner)
+        image = upload(client, b'example', name='photo.webp', mime='image/webp')
+        doc = client.post('/api/ingest', json={'content': '出差', 'fileIds': [image['id']]}).json()['document']
+        path = f"/api/documents/{doc['id']}/analysis"
+        assert client.put(path, headers=assistant, json={'versionId': doc['versionId'], 'images': [
+            {'fileId': image['id'], 'ocrText': '门牌 1208', 'description': '白色门牌'}]}).status_code == 200
+        matches = client.get('/api/documents', params={'section': 'latest', 'q': '出差 1208 白色'}).json()['documents']
+        assert [item['versionId'] for item in matches] == [doc['versionId']]
+
+        def attempt(_):
+            return client.post(f'{path}/notes', headers=assistant | {'Idempotency-Key': 'integration-note-replay'},
+                               json={'versionId': doc['versionId'], 'content': '住宿记录'})
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            replies = list(pool.map(attempt, range(8)))
+        assert sorted(reply.status_code for reply in replies) == [200] * 7 + [201]
+        assert len({reply.json()['note']['id'] for reply in replies}) == 1
+        assert real_db.document_analysis_notes.count_documents({}) == 1

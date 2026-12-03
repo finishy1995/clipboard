@@ -9,10 +9,12 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.datastructures import UploadFile
 
-from ..core import ApiError, require
-from .deps import require_token
+from ..core import ApiError, check_idempotency_key, require
+from .deps import require_analysis_token, require_reader, require_token
 
 router = APIRouter(prefix='/api', dependencies=[Depends(require_token)])
+reader_router = APIRouter(prefix='/api', dependencies=[Depends(require_reader)])
+analysis_router = APIRouter(prefix='/api', dependencies=[Depends(require_analysis_token)])
 
 MAX_JSON_BYTES = 1024 * 1024
 INLINE_TYPES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/heic', 'image/avif',
@@ -87,7 +89,7 @@ def _kind(request: Request) -> str:
 
 def _ingest_multipart(state, content, uploads, captured_at, key):
     service = state.ingest
-    key = service.check_key(key)
+    key = check_idempotency_key(key)
     if (found := service.existing(key)) is not None:
         return found, False
     file_ids = [service.store_stream(f.file, f.filename, f.content_type) for f in uploads]
@@ -139,7 +141,7 @@ def cancel_upload(upload_id: str, request: Request):
 
 # ===== 读取 =====
 
-@router.get('/documents', summary='记录列表与搜索')
+@reader_router.get('/documents', summary='记录列表与搜索')
 def list_documents(request: Request, q: str = '', limit: int | None = None,
                    section: str = '', before: str | None = None):
     documents = request.app.state.documents
@@ -147,13 +149,42 @@ def list_documents(request: Request, q: str = '', limit: int | None = None,
         return {'documents': documents.pinned_list(q)}
     if section == 'latest':
         return documents.latest_page(q, limit, before)
-    require(section == '', 'section 只能是 pinned 或 latest')
+    if section == 'all':
+        return documents.latest_page(q, limit, before, include_pinned=True)
+    require(section == '', 'section 只能是 pinned、latest 或 all')
     return {'documents': documents.list(q, limit)}
 
 
-@router.get('/documents/{doc_id}', summary='单条记录')
+@reader_router.get('/documents/{doc_id}', summary='单条记录')
 def get_document(doc_id: str, request: Request):
     return {'document': request.app.state.documents.get(doc_id)}
+
+
+# ===== 整理 =====
+
+@analysis_router.get('/documents/{doc_id}/analysis', summary='读取当前版本的整理结果')
+def get_analysis(doc_id: str, request: Request):
+    return request.app.state.analysis.get(doc_id)
+
+
+@analysis_router.put('/documents/{doc_id}/analysis', summary='更新当前版本的整理结果')
+async def put_analysis(doc_id: str, request: Request):
+    payload = await read_json(request)
+    analysis = await run_in_threadpool(request.app.state.analysis.put, doc_id, payload)
+    return {'analysis': analysis}
+
+
+@analysis_router.get('/documents/{doc_id}/analysis/notes', summary='分页读取当前版本的整理思考')
+def list_analysis_notes(doc_id: str, request: Request, before: str | None = None):
+    return request.app.state.analysis.list_notes(doc_id, before)
+
+
+@analysis_router.post('/documents/{doc_id}/analysis/notes', summary='追加一条整理思考', status_code=201)
+async def append_analysis_note(doc_id: str, request: Request):
+    payload = await read_json(request)
+    note, created = await run_in_threadpool(request.app.state.analysis.append_note, doc_id, payload,
+                                           request.headers.get('idempotency-key'))
+    return JSONResponse({'note': note}, status_code=201 if created else 200)
 
 
 @router.get('/documents/{doc_id}/versions', summary='历史版本，最新在前')
@@ -206,11 +237,13 @@ async def acknowledge_alerts(request: Request):
     return {'acknowledged': count}
 
 
-@router.get('/files/{file_id}/content', summary='读取文件，支持 Range')
+@reader_router.get('/files/{file_id}/content', summary='读取文件，支持 Range')
 def file_content(file_id: str, request: Request, download: bool = False):
     state = request.app.state
     row = state.db.files.find_one({'_id': file_id, 'state': 'committed'})
     require(row is not None and row.get('docId'), '文件不存在', 404)
+    if getattr(request.state, 'assistant', False):
+        require(state.documents.has_active_attachment(row['docId'], file_id), '文件不存在', 404)
     path = state.store.final_path(file_id)
     require(path.is_file(), '文件不存在', 404)
     mime = row['mimeType']

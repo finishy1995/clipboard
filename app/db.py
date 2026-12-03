@@ -40,6 +40,8 @@ def ensure_indexes(db: Database) -> None:
     _index(documents, 'active_timeline', [('pinnedAt', DESCENDING), ('revisedAt', DESCENDING), ('_id', DESCENDING)],
            partialFilterExpression=ACTIVE)
     _index(documents, 'active_captured', [('capturedAt', DESCENDING)], partialFilterExpression=ACTIVE)
+    _index(documents, 'active_revised', [('revisedAt', DESCENDING), ('_id', DESCENDING)],
+           partialFilterExpression=ACTIVE)
     _index(documents, 'client_request_id', [('source.clientRequestId', ASCENDING)], unique=True,
            partialFilterExpression={'source.clientRequestId': {'$type': 'string'}})
     _index(documents, 'legacy_id', [('legacy.id', ASCENDING)], unique=True,
@@ -50,3 +52,5 @@ def ensure_indexes(db: Database) -> None:
             documents.drop_index(name)
     _index(db.files, 'doc_state', [('docId', ASCENDING), ('state', ASCENDING)])
     _index(db.upload_sessions, 'status_expires', [('status', ASCENDING), ('expiresAt', ASCENDING)])
+    _index(db.document_analysis_notes, 'analysis_note_key', [('idempotencyKey', ASCENDING)], unique=True)
+    _index(db.document_analysis_notes, 'analysis_notes_version', [('versionId', ASCENDING), ('_id', DESCENDING)])

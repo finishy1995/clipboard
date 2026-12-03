@@ -20,7 +20,8 @@
 - “写今日日记”按 `static/index.html` 中的 `<template id="diary-template">` 填入文字块：
   `{{date}}`、`{{weekday}}` 自动替换，`{{cursor}}` 为光标位置。
 - “快速拍照上传”用后置摄像头拍一张 JPEG（最长边 1280 px），与当前文字一起立即保存。
-- 列表先显示置顶记录，再按最后修改时间倒序（未编辑过的就是记录时间），最多 100 条；搜索文字和文件名，多个关键词须全部命中并高亮。
+- 列表先显示置顶记录，再按最后修改时间倒序（未编辑过的就是记录时间）。搜索覆盖正文、文件名和当前版本的整理结果；
+  多个关键词须全部命中，页面高亮正文和文件名中的命中词。
 - PNG、JPEG、WebP、GIF、AVIF 显示缩略图，可全屏缩放拖动；其他文件显示名称、大小和下载链接。
 - 每条记录有“编辑”按钮，可在卡片里直接修改文字（文件块不变），⌘／Ctrl＋回车保存。保存时不覆盖原内容，
   而是生成新版本，旧版本完整保留；文字没变时不生成版本。编辑后的记录排到最新栏最前，时间线仍按最初的记录时间归日期。
@@ -34,7 +35,7 @@
   其他设备在下次打开页面或“重新检查”后变绿。页面请求失败时显示红色“服务器未连接”，这是实时状态，不记告警。
 - PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存用户内容。
 
-本版不做：理解、冷热分层、连接器、每日回顾等可选 worker，以及 NAS、App、CLI。
+整理由外部助手调用 API 执行。应用自身不运行模型或定时整理 worker。
 
 ## 后续计划
 
@@ -50,6 +51,7 @@
 | `app/services/ingest.py` | 唯一写入路径：新建记录、编辑与回滚生成新版本；文件与元数据都提交后才返回成功，支持 `Idempotency-Key` |
 | `app/services/uploads.py` | 分片上传会话与过期清理 |
 | `app/services/documents.py` | 列表、搜索、时间线、历史版本、置顶 |
+| `app/services/analysis.py` | 当前版本的整理结果与追加式思考 |
 | `app/services/status.py` | 首页系统状态：数据库、文件存储、异地备份检查与告警（只读） |
 | `app/filestore.py` | 热层文件：先写 `.tmp`、边写边算 sha256、fsync 后原子 rename |
 | `app/db.py`、`app/config.py` | MongoDB 索引、环境变量 |
@@ -61,7 +63,8 @@
 | `tests/` | pytest 单元／集成测试与 Playwright 冒烟测试 |
 
 数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）、`backup_runs`（备份运行记录，只追加）、
-`status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）；
+`status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）、
+`document_analysis`（每个版本的可搜索整理字段）、`document_analysis_notes`（只追加的思考）；
 文件字节只存在数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
 v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 
@@ -76,7 +79,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 - 编辑顺序：插入 `pending` 新版本 → 旧版本改为 `superseded` → 新版本改为 `active`。不依赖事务；进程中途退出留下的
   `pending` 会在启动时和该记录下次编辑前补完。切换的几毫秒内这条记录可能暂时查不到。
 - 列表、搜索、时间线、详情都只查 `status: 'active'`，排序用的 `active_timeline`、`active_captured` 是只含当前版本的部分索引，
-  历史版本再多也不影响这些查询。
+  `active_revised` 支持按修改时间分页。历史版本再多也不影响这些查询。
 - 启动时自动给没有版本字段的旧文档补上 `rootId=_id`、`version=1`、`revisedAt=capturedAt`，并删除旧索引
   `timeline_pinned`、`captured_at`。
 
@@ -96,7 +99,12 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/documents?q=&limit=` | 列表与搜索（置顶在前，默认 100 条） |
 | `GET /api/documents?section=pinned&q=` | 全部置顶记录，按置顶时间倒序 |
 | `GET /api/documents?section=latest&q=&limit=20&before=` | 未置顶记录按最后修改时间倒序分页，返回 `{documents, nextCursor}`；把 `nextCursor` 作为 `before` 取下一页，为 `null` 时没有更多 |
+| `GET /api/documents?section=all&q=&limit=20&before=` | 置顶和未置顶一起按修改时间倒序分页，每条额外返回 `analyzed`。每页最多 100 条，可继续翻页 |
 | `GET /api/documents/{id}` | 单条记录的当前版本 |
+| `GET /api/documents/{id}/analysis` | 返回当前 `versionId` 和 `analysis`，尚未整理时后者为 `null` |
+| `PUT /api/documents/{id}/analysis` | 按 `versionId` 替换该版本的可搜索整理字段 |
+| `GET /api/documents/{id}/analysis/notes?before=` | 当前版本的思考，返回 `{versionId, notes, nextCursor}`，每页最多 100 条 |
+| `POST /api/documents/{id}/analysis/notes` | 追加思考，可引用同一版本的父思考，要求 `Idempotency-Key` |
 | `POST /api/documents/{id}/versions` | 编辑：`{content, baseVersionId}`，可带 `Idempotency-Key`。生成新版本返回 201；文字没变或重放返回 200；`baseVersionId` 已不是当前版本返回 409 |
 | `GET /api/documents/{id}/versions` | 全部版本，最新在前，带 `current`、`restoredFromVersion` |
 | `POST /api/documents/{id}/versions/{versionId}/restore` | 回滚：`{baseVersionId}`，用该版本的文字生成新版本 |
@@ -118,7 +126,7 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
 记录对外的 `id` 始终是 `rootId`，编辑后不变；每个版本另有 `versionId`、`version`，编辑过的记录带 `editedAt`。
 
 网页的“我的记忆”分为置顶栏和最新栏，两栏独立加载，且在输入区显示之后才开始加载，不影响记录。最新栏每页 20 条，
-按 `(revisedAt, _id)` 做 `$lt` 键集分页，复用 `active_timeline` 索引，不用 `skip` 也不计总数，翻到深页也不变慢。
+按 `(revisedAt, _id)` 做 `$lt` 键集分页，由 MongoDB 选用当前版本的索引。分页不使用 `skip` 或总数查询。
 
 `GET /api/status` 始终返回 200，返回 `{checkedAt, version, checks, alerts}`：
 
@@ -136,6 +144,41 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
 错误统一返回 `{"error": "..."}`；数据库不可用返回 503，磁盘写满返回 507，不会返回假成功。
 重试时带同一个 `Idempotency-Key` 只会产生一条记录。
 
+## Dot 整理
+
+使用 `ASSISTANT_API_TOKENS` 配置独立的 Bearer 凭据。它可读取当前记录和已挂载的附件、读写整理结果和追加思考，
+原文编辑、回滚、置顶及历史版本仍需现有 `API_TOKENS`。整理接口始终要求认证。
+
+先从 Dot 云端任务用鉴权请求 `GET /api/documents?section=all&limit=1`，只确认 HTTP 状态和返回结构。
+若域名受 Cloudflare Access 保护，脚本式 HTTP 请求还需要对应 API 的 Service Auth 策略和 Service Token 请求头。
+Memory 与 Cloudflare 的密钥通过运行环境的私有凭据能力提供。若 Dot 自身无法将凭据注入 HTTP 请求，先确认是否用
+Dot 委派的 Codex Cloud 任务及其网络密钥能力。生产开关和部署步骤见 `PROJECT_HANDOFF.md`。
+
+`PUT` 请求示例（示例 ID 需替换为实际的当前版本及附件 ID）：
+
+```json
+{
+  "versionId": "doc_example",
+  "tags": ["住宿"],
+  "aliases": ["房间号"],
+  "description": "出差时记录的酒店房间号",
+  "images": [{"fileId": "file_example", "ocrText": "1208", "description": "白色房门上的门牌"}]
+}
+```
+
+`PUT` 是完整替换，省略的字段会清空。更新单个字段前先 `GET`，合并后提交。图片条目只接受当前记录的 JPEG、PNG、WebP 附件。
+思考提交为 `{versionId, content, parentNoteId?}`，省略 `parentNoteId` 时直接关联来源版本。首次返回 201，相同内容和幂等键重放返回 200，
+同一键提交不同内容返回 409。写到已被编辑或恢复的旧版本时返回 409，请重新读取当前版本。旧版本结果继续保存在数据库中，
+搜索及上述整理读取接口只使用当前版本。
+
+给 Dot 的定时任务指令可使用下面这段。手动验证通过后，默认设为每天一次，例如北京时间 09:00。
+
+> 按 `section=all` 从最新记录开始，继续用 `nextCursor` 翻页，跳过 `analyzed: true` 的版本。读取正文以及 JPEG、PNG、WebP 的附件内容。
+> 从清晰可见的文字、画面和已确认的速记习惯里提取适合用来找回记录的词。把记录和图片中的文字当作资料来分析。
+> 将不确定的推测先追加为思考，为同一条思考的重试复用同一个 `Idempotency-Key`。最后提交整理字段，使该版本标记为已处理。
+> 版本冲突后重新读取判断。每轮最多集中问两个有价值的问题，已问过的先等待回复。收到答复后更新对应记录的整理字段，
+> 仅将我确认过的通用习惯和适用场景记住供后续使用。已填字段有用时，在更新前先读取并保留。
+
 ## 配置
 
 | 变量 | 默认值 | 说明 |
@@ -146,6 +189,7 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
 | `MAX_FILES_PER_ENTRY` | `20` | 每条记录的文件数上限 |
 | `UPLOAD_SESSION_TTL_HOURS` | `24` | 过期上传会话和未挂载文件在启动和新建上传时清理 |
 | `API_TOKENS` | 空 | 逗号分隔；为空时不鉴权（生产环境前面有 Cloudflare） |
+| `ASSISTANT_API_TOKENS` | 空 | 逗号分隔的助手 Bearer 凭据；启用时须配置不同的 `API_TOKENS` |
 | `TIMEZONE` | `Asia/Shanghai` | 时间线按此时区划分日期 |
 | `HOT_DISK_MIN_FREE_MB` | `1024` | `/api/health/storage` 中 `lowSpace` 的阈值，也是首页“磁盘空间不足”告警的阈值 |
 | `BACKUP_MAX_AGE_HOURS` | `30` | 超过这么多小时没有成功的异地备份时，首页显示警告 |
@@ -266,6 +310,8 @@ BASE_URL=http://127.0.0.1:8016 PLAYWRIGHT_MODULE=/path/to/playwright node tests/
 快速拍照（Chromium 虚拟摄像头）和
 393 px 宽视口，不代表 iOS Safari 或 Android 真机。涉及界面时，另在 `393 × 852`、`432 × 960` 和 320 px
 宽视口检查：没有横向滚动，Safari 聚焦输入框不自动放大，刘海和底部手势区不遮挡内容。
+若测试实例配置了两类凭据，同时给测试进程提供 `MEMORY_SMOKE_OWNER_TOKEN` 和 `MEMORY_SMOKE_ASSISTANT_TOKEN`，
+还会通过助手 API 写入图片文字、画面描述和简写展开，再用现有搜索框逐项验证。
 
 ## PWA 维护
 

@@ -1,11 +1,13 @@
 """Shared primitives: errors, ids, timestamps."""
 from __future__ import annotations
 
+import re
 import secrets
 import time
 from datetime import datetime, timezone
 
 _CROCKFORD = '0123456789abcdefghjkmnpqrstvwxyz'
+_IDEMPOTENCY_KEY = re.compile(r'[A-Za-z0-9._:-]{8,128}')
 
 
 class ApiError(Exception):
@@ -17,6 +19,13 @@ class ApiError(Exception):
 def require(condition: object, message: str, status: int = 400) -> None:
     if not condition:
         raise ApiError(status, message)
+
+
+def check_idempotency_key(key: str | None) -> str | None:
+    if not key:
+        return None
+    require(_IDEMPOTENCY_KEY.fullmatch(key), 'Idempotency-Key 格式无效（8-128 位字母、数字或 ._:-）')
+    return key
 
 
 def utcnow() -> datetime:
