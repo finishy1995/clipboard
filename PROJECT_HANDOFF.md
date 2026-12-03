@@ -7,7 +7,7 @@
 - GitHub：<https://github.com/finishy1995/clipboard>
 - 生产地址：<https://memory.finishy1995.win/>
 - 宿主机目录：`/Users/david/Desktop/clipboard`（macOS），应用端口 `8016`
-- 生产 `compose.yaml` 额外包含 Cloudflare Tunnel 服务，并只把端口绑定到 `127.0.0.1:8016`。
+- 公网入口由 Cloudflare 保护。本机健康检查用 `http://127.0.0.1:8016`。
   **不能用仓库中的 `compose.yaml` 覆盖它，也不能覆盖生产 `.env`。**
 - Cloudflare、GitHub 和服务器凭据只保存在服务器私有配置中，不写入仓库、日志、Issue、提交信息或文档。
 
@@ -138,6 +138,10 @@ MongoDB 8.0 容器和本地文件系统 restic 仓库验证备份、增量、`ch
 应用的 Mongo 账号需要能读 `backup_runs`、读写这两个新集合。异地备份启用前，备份项显示“还没有备份记录”，不告警。
 已通过 mongomock 单元测试，并在 393 px 的 Chromium 视口用两个独立浏览器上下文验证：一台点“收到”后，另一台
 “重新检查”即变绿，新打开的设备直接是绿色；打开页面只请求一次状态，打开子页面不会再请求。
+
+2026-12-04：v0.6.0 已在生产上线并更新本机 `memory-analysis` skill。生产容器健康，现有 71 条有效记录、74 个版本。
+已核对首页、PWA 缓存版本、存储健康、待回答接口及助手私有笔记的权限。
+旧镜像保留为 `memory:pre-v0.6.0`，部署前备份位于 `.deploy-backups/v0.6.0-20261204-075047/`。
 
 v0.1.0 已验证：mongomock、独立 MongoDB 8.0 测试容器、只读根文件系统的 Docker 镜像、Chromium 桌面与移动视口模拟。
 iOS Safari 和 Android 真机未实测。
