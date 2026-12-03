@@ -18,4 +18,5 @@ README.md
 .secrets
 .env*
 backups
+backup
 tests

@@ -1,0 +1,8 @@
+*
+!requirements.txt
+!app/__init__.py
+!app/core.py
+!app/db.py
+!app/filestore.py
+!scripts/offsite_backup.py
+!backup/bin/

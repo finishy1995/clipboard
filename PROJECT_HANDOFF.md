@@ -22,9 +22,7 @@
 5. `docker compose up -d --build clipboard`，只重建应用服务。
 6. 等容器变为 `healthy`，确认内部地址和公网 `/health` 返回的 `version` 是新版本。
    然后打上版本标签供回滚：`docker tag memory:latest memory:v$(python3 -c 'import app; print(app.__version__)')`。
-7. 首次上线 v0.1.0 时执行 v51 迁移（见 README）：先 `--dry-run`，报告无缺失和校验错误后正式执行并保存 `--report`；
-   核对 `entries` 数量与 `documents` 中带 `legacy.id` 的数量一致。
-8. 检查公网 `/service-worker.js` 的缓存名带新版本号，以及 `/api/health/storage`。
+7. 检查公网 `/service-worker.js` 的缓存名带新版本号，以及 `/api/health/storage`。
 
 ## 回滚
 
@@ -36,6 +34,58 @@
 4. 迁移没有改动 `entries` 和 `/data/uploads`，v51 可直接使用；切换后新增的记录只在 `documents` / `files` 中，需要时单独导出。
 
 不要通过删除数据卷来排查应用问题。
+
+## 异地备份（restic + 阿里云 OSS）
+
+流程和配置见 README“备份”。restic 仓库密码存进密码管理器，另存一份到 Google Drive；**密码丢失后备份无法解密**。
+
+### 首次启用
+
+1. OSS 新建私有 bucket，开启**版本控制**。生命周期规则：历史版本 30 天后删除，同时清理过期的删除标记。
+   30 天内被覆盖或删除的对象都能找回。
+2. 新建两个 RAM 用户：
+   - **备份用户**（凭证放在服务器的 `.secrets/backup.env`）：只授权下面的策略，不给 `DeleteObjectVersion`、
+     `PutBucket*` 或任何管理权限。
+     ```json
+     {"Version": "1", "Statement": [
+       {"Effect": "Allow", "Action": ["oss:GetObject", "oss:PutObject"], "Resource": ["acs:oss:*:*:<bucket>/memory/*"]},
+       {"Effect": "Allow", "Action": ["oss:ListObjects", "oss:GetBucketInfo"], "Resource": ["acs:oss:*:*:<bucket>"]},
+       {"Effect": "Allow", "Action": ["oss:DeleteObject"], "Resource": ["acs:oss:*:*:<bucket>/memory/locks/*"]}
+     ]}
+     ```
+   - **管理用户**（只放在你自己的电脑上，不放服务器）：拥有这个 bucket 的完整读写权限，用于 `forget --prune` 和恢复。
+3. 给备份单独建一个 Mongo 账号：对 `memory` 只读，另加 `backup_runs` 集合的 `insert` 权限（自定义角色）。
+4. 在服务器创建 `.secrets/backup.env`（变量见 README），`chmod 600`。
+5. 在仓库目录运行 `scripts/fetch_backup_tools.sh`。把仓库 `compose.yaml` 里的 `backup` 服务和 `backup-work`、
+   `backup-cache` 两个卷**手工合并**进生产 `compose.yaml`（不要覆盖整个文件），然后执行
+   `docker compose --profile backup build backup`。
+6. 初始化仓库（只做一次）：`docker compose --profile backup run --rm backup sh -c 'restic $BACKUP_RESTIC_OPTIONS init'`。
+7. 先试跑：`docker compose --profile backup run --rm backup python scripts/offsite_backup.py run --once`，
+   再执行 `... check --read-data`。确认 `backup_runs` 里有 `ok: true` 的记录，用 `restic snapshots` 能看到 snapshot。
+8. `docker compose --profile backup up -d backup` 常驻。用 `crontab -e` 删除旧的 03:25 `backup_memory.py` 任务，
+   本地备份只在部署前手动运行。
+
+### 保留策略（管理用户，在你的电脑上执行）
+
+每周或每月执行一次。这里需要用管理用户的 AK，并使用同一个 `RESTIC_REPOSITORY`、`RESTIC_PASSWORD`：
+
+```sh
+restic -o s3.bucket-lookup=dns -o s3.region=oss-cn-<region> forget --host memory --tag daily \
+  --keep-daily 7 --keep-weekly 4 --keep-monthly 3 --prune
+```
+
+被 prune 掉的对象在 OSS 的历史版本里还会保留 30 天。服务器上的备份用户删不掉数据，所以备份不会被服务器上的误操作或勒索软件清空。
+
+### 恢复
+
+1. 用管理用户（或备份用户，它也有读权限）把 snapshot 恢复到空目录。仓库只读时加 `--no-lock`：
+   `restic restore latest --no-lock --target /restore`。
+   恢复出的目录是 `/restore/work/dump/memory/`（数据库）、`/restore/data/hot/files`、`/restore/data/uploads`。
+2. 先导入到新库核对：`mongorestore --uri=<mongo> --dir=/restore/work/dump --nsFrom='memory.*' --nsTo='memory_restore.*'`。
+3. `python scripts/offsite_backup.py verify-restore --hot-root /restore/data/hot/files --mongo-uri <mongo>/memory_restore`。
+   报告 `ok: true` 才继续；`pendingVersions` 会在应用启动时自动补完。
+4. 停应用，把文件拷回数据卷的 `hot/files`、`uploads`，再把数据导入正式的 `memory` 库，然后启动应用并检查 `/api/health/storage`。
+   导入正式库前，先用 `scripts/backup_memory.py` 备份现有数据。
 
 ## 当前状态
 
@@ -53,6 +103,12 @@ IndexedDB 支持刷新后续传。直传 S3 协议对象存储留作 TODO（见 
 回滚到 v0.2.1 不需要处理数据：旧代码只读 `status: 'active'`，看到的就是各记录的当前版本，启动时会重建自己的旧索引；
 再升级时会补齐期间新建记录的版本字段。已在 mongomock、独立 MongoDB 8.0 容器（含 8 路并发编辑）和 393／320 px
 Chromium 视口验证；`tests/browser_smoke_test.cjs` 尚未覆盖编辑与历史页面。
+
+2026-12-03：新增每日异地备份 worker（`scripts/offsite_backup.py`、`backup/Dockerfile`，restic 0.20.0 + MongoDB
+Database Tools 100.20.1），不停写，结果写入 `backup_runs`；应用代码与版本号未变。已用 mongomock 单元测试、本地
+MongoDB 8.0 容器和本地文件系统 restic 仓库验证备份、增量、`check --read-data-subset`、恢复和 `verify-restore`。
+**还没有对阿里云 OSS 实测**（S3 参数 `bucket-lookup=dns`、`region`，以及 RAM 策略），首次启用时按上面的第 7 步确认。
+生产尚未启用，旧的 03:25 cron 仍在运行。v51 迁移早已完成，`scripts/migrate_v51.py` 及其测试已删除。
 
 v0.1.0 已验证：mongomock、独立 MongoDB 8.0 测试容器、只读根文件系统的 Docker 镜像、Chromium 桌面与移动视口模拟。
 iOS Safari 和 Android 真机未实测。

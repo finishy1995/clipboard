@@ -40,9 +40,47 @@ services:
       start_period: 5s
       retries: 3
 
+  # Daily off-site backup to S3-compatible storage; start with `docker compose --profile backup up -d backup`.
+  backup:
+    profiles: ["backup"]
+    build:
+      context: .
+      dockerfile: backup/Dockerfile
+      network: host
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-http://127.0.0.1:7890}
+        HTTPS_PROXY: ${HTTPS_PROXY:-http://127.0.0.1:7890}
+    image: memory-backup:latest
+    container_name: memory-backup
+    restart: unless-stopped
+    init: true
+    read_only: true
+    env_file:
+      - path: ./.secrets/backup.env
+        required: false
+    networks:
+      - default
+      - database
+    volumes:
+      - clipboard-data:/data:ro
+      - backup-work:/work
+      - backup-cache:/cache
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_READ_SEARCH
+    security_opt:
+      - no-new-privileges:true
+
 volumes:
   clipboard-data:
     name: lan-clipboard-8016-data
+  backup-work:
+    name: memory-backup-work
+  backup-cache:
+    name: memory-backup-cache
 
 networks:
   database:

@@ -7,10 +7,8 @@ from fastapi.testclient import TestClient
 from pymongo.errors import DuplicateKeyError
 
 from app.main import create_app
-from app.filestore import FileStore
 from app.services.documents import LATEST_SORT, parse_cursor
 from conftest import upload
-from scripts.migrate_v51 import migrate
 
 pytestmark = pytest.mark.integration
 
@@ -82,15 +80,3 @@ def test_concurrent_edits_on_same_base_yield_one_version(live, real_db):
     assert codes.count(201) == 1 and codes.count(409) == 7
     assert real_db.documents.count_documents({'rootId': doc['id'], 'status': 'active'}) == 1
     assert real_db.documents.count_documents({'rootId': doc['id']}) == 2
-
-
-def test_migration_rerun_on_real_indexes(real_db, tmp_path):
-    uploads = tmp_path / 'uploads'
-    uploads.mkdir()
-    real_db.entries.insert_many([
-        {'_id': 1, 'entry_type': 'text', 'content': 'a', 'created_at': '2026-01-01T00:00:00Z'},
-        {'_id': 2, 'entry_type': 'text', 'content': 'b', 'created_at': '2026-01-02T00:00:00Z'},
-    ])
-    store = FileStore(tmp_path / 'hot')
-    assert migrate(real_db.entries, real_db, store, uploads)['imported'] == 2
-    assert migrate(real_db.entries, real_db, store, uploads)['skippedExisting'] == 2

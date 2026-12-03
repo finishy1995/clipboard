@@ -29,7 +29,7 @@
 - 记录不可删除；可变状态只有置顶和版本切换。未完成的上传和未挂到记录的文件 24 小时后清理。
 - PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存用户内容。
 
-本版不做：理解、冷热分层、备份 worker、连接器、每日回顾等可选 worker，以及 NAS、App、CLI。
+本版不做：理解、冷热分层、连接器、每日回顾等可选 worker，以及 NAS、App、CLI。
 
 ## 后续计划
 
@@ -49,13 +49,14 @@
 | `app/db.py`、`app/config.py` | MongoDB 索引、环境变量 |
 | `static/index.html` | 单页界面，包含全部 CSS 与 JavaScript |
 | `static/manifest.webmanifest`、`static/service-worker.js` | PWA 配置与应用外壳缓存 |
-| `scripts/migrate_v51.py` | 从 v51 `entries` 集合一次性迁移 |
-| `scripts/backup_memory.py` | 宿主机上的成套备份（数据库 + 文件） |
+| `scripts/backup_memory.py` | 部署前在宿主机上做的本地成套备份（数据库 + 文件，会短暂停应用） |
+| `scripts/offsite_backup.py`、`backup/Dockerfile` | 每日异地备份 worker（mongodump + restic → 阿里云 OSS），以及恢复校验 |
+| `scripts/fetch_backup_tools.sh` | 下载固定版本的 restic、mongodump、mongorestore 并校验 sha256，供备份镜像打包 |
 | `tests/` | pytest 单元／集成测试与 Playwright 冒烟测试 |
 
-数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）；
+数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）、`backup_runs`（备份运行记录，只追加）；
 文件字节只存在数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
-v51 遗留的 `entries` 集合和 `/data/uploads` 只供迁移和回退读取。
+v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 
 ### 版本
 
@@ -140,26 +141,81 @@ docker compose down
 只运行一个 uvicorn worker（上传会话依赖进程内锁）。**不要执行 `docker compose down -v`，也不要删除数据卷
 `lan-clipboard-8016-data`。**
 
-## 从 v51 迁移
+## v51 数据
 
-旧 `entries` 转为 `documents` / `files`：文字作为文字块，图片和附件按原顺序进入文件块（不再保留图文位置），
-待办拼成每行一项的 `- [Stage n] 内容`。置顶、创建时间（作为 `capturedAt`）保留，旧 ID 记在 `legacy.id`。
-文件复制进热层，旧集合和 `/data/uploads` 保持原样。
-
-```sh
-docker compose exec clipboard python scripts/migrate_v51.py --dry-run
-docker compose exec clipboard python scripts/migrate_v51.py --report /data/migrate-v51.json
-```
-
-报告列出条目数、文件数、字节数，以及缺失文件、sha256 或大小不一致的清单；有问题时退出码为 1。
-脚本可重复执行，已迁移的条目会跳过。
+v51 的 `entries` 已在上线 v0.1.0 时一次性迁移到 `documents` / `files`（旧 ID 记在 `legacy.id`），迁移脚本已删除。
+旧集合和 `/data/uploads` 保持原样、只读，供回退到 v51 时使用。
 
 ## 备份
 
-用户 cron 每天 **03:25（Asia/Shanghai）** 运行 `scripts/backup_memory.py`：短暂停止应用，备份 `memory`
-数据库（`memory.archive.gz`）和文件目录 `hot/`、`uploads/`（`files.tar.gz`），写入 SHA256 清单后恢复应用。
-默认保留最近 7 天，位于 `backups/memory-daily/`（已被 git 和 Docker 忽略），可用 `--backup-dir` 或
-`MEMORY_BACKUP_DIR` 修改。
+### 每日异地备份
+
+`backup` 服务（`memory-backup` 容器，compose profile `backup`）每天 **03:25（`TIMEZONE`）** 做一次备份，不停应用：
+
+1. `BACKUP_INCLUDE_DB=true`（默认）时，用 `mongodump` 逐个集合导出为目录（不压缩，交给 restic 去重压缩）。
+   顺序固定为 `documents` → `files` → 其余集合按名称排序。导出后逐个解析 bson，`documents` 条数不能少于导出前的数量。
+2. `restic backup` 把 dump 目录、`/data/hot/files`、`/data/uploads`（不存在就跳过；排除 `.tmp`）做成一个加密
+   snapshot，写入阿里云 OSS（S3 协议）。
+3. 校验：用 `restic ls` 确认运行开始前已挂到记录的每个文件（`files.hotPath`）和每个集合的 bson 都在 snapshot 里。
+4. 每周日备份之后执行 `restic check`；每月第一个周日改为 `restic check --read-data-subset=5%`。
+
+为什么不用停写：文件先原子落盘，再写元数据（`app/filestore.py`、`app/services/ingest.py`），挂到记录的文件不会被删除，
+所以“先导出数据库、后扫描文件”最坏只会多出孤儿文件。mongodump 不是时间点快照：编辑正好发生在导出期间时，
+可能留下 `pending` 版本，应用启动时会自动补完；更罕见的“记录没有当前版本”由 `verify-restore` 报告。
+
+保留策略 `--keep-daily 7 --keep-weekly 4 --keep-monthly 3` 不在服务器上执行：服务器上的 OSS 凭证没有删除权限
+（只能删除 `locks/`），`forget --prune` 由管理员凭证在服务器以外执行，步骤见 `PROJECT_HANDOFF.md`。
+
+每次备份和检查，无论成功失败，都会往 `memory.backup_runs` **追加**一条记录（不更新、不删除）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `_id` | `bkp_` 开头 |
+| `kind` | `backup` 或 `check` |
+| `startedAt`、`finishedAt`、`ok` | 起止时间、是否成功 |
+| `error` | 失败原因（简体中文加上 restic/mongodump 原始信息） |
+| `includeDb`、`dump` | 是否导出数据库，以及各集合导出的文档数 |
+| `snapshotId`、`summary` | restic snapshot ID 与统计（`files_new`、`data_added`、`total_bytes_processed` 等） |
+| `checks` | 备份后校验：`attachedFiles`（核对过的已挂载文件数）、`listedPaths` |
+| `readDataSubset` | 仅 `check`：抽查比例，没有抽查时为 `null` |
+
+写不进数据库时，记录写到 `memory-backup-work` 卷里的 `last-run.json`，并且始终打印到容器日志。
+
+配置（`.secrets/backup.env`，只放在服务器上）：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MONGO_URI` | 必填 | 带库名；用于导出、校验和写 `backup_runs` |
+| `RESTIC_REPOSITORY` | 必填 | 例如 `s3:https://oss-cn-hangzhou.aliyuncs.com/<bucket>/memory` |
+| `RESTIC_PASSWORD` | 必填 | 仓库密码，丢失后备份无法解密 |
+| `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` | 必填 | OSS 备份 RAM 用户（无删除权限） |
+| `BACKUP_RESTIC_OPTIONS` | 空 | 追加给每个 restic 命令，OSS 需要 `-o s3.bucket-lookup=dns -o s3.region=oss-cn-hangzhou` |
+| `BACKUP_INCLUDE_DB` | `true` | 数据库改用托管服务、由服务商备份时设为 `false`，只备份文件 |
+| `BACKUP_TIME` | `03:25` | 每日备份时间（按 `TIMEZONE`） |
+| `TIMEZONE` | `Asia/Shanghai` | |
+| `BACKUP_PATHS` | `/data/hot/files,/data/uploads` | 要备份的文件目录 |
+| `BACKUP_CHECK_WEEKDAY` | `6` | 哪天备份后做 `restic check`（0 为周一，6 为周日） |
+| `BACKUP_READ_DATA_SUBSET` | `5%` | 每月抽查比例 |
+| `BACKUP_HOST` | `memory` | snapshot 的 host 名，`forget` 按它分组 |
+
+命令（在 `memory-backup` 容器内）：
+
+```sh
+python scripts/offsite_backup.py run            # 常驻调度（容器默认命令）
+python scripts/offsite_backup.py run --once     # 立即备份一次，失败时退出码为 1
+python scripts/offsite_backup.py check [--read-data]
+python scripts/offsite_backup.py verify-restore --hot-root <恢复出的 hot/files> --mongo-uri <恢复后的库>
+```
+
+镜像构建前先运行 `scripts/fetch_backup_tools.sh`，把固定版本的 restic、mongodump、mongorestore（amd64 与 arm64）
+下载到 `backup/bin/`（不提交，也不进入应用镜像）。构建时不会再下载这些工具，只用 apt 装 `libgssapi-krb5-2`，用 pip 装 pymongo。
+容器以只读根文件系统运行，`/data` 只读挂载，去掉了全部 capability，只保留 `DAC_READ_SEARCH`（用来读取应用的文件）。
+
+### 部署前的本地备份
+
+`scripts/backup_memory.py` 在宿主机上运行：短暂停止应用，备份 `memory` 数据库（`memory.archive.gz`）和文件目录
+`hot/`、`uploads/`（`files.tar.gz`），写入 SHA256 清单后恢复应用。默认保留最近 7 天，位于 `backups/memory-daily/`
+（已被 git 和 Docker 忽略），可用 `--backup-dir` 或 `MEMORY_BACKUP_DIR` 修改。现在只在部署前手动运行，每日备份由上面的异地备份负责。
 
 ## 测试与验证
 
