@@ -62,8 +62,12 @@
 6. 初始化仓库（只做一次）：`docker compose --profile backup run --rm backup sh -c 'restic $BACKUP_RESTIC_OPTIONS init'`。
 7. 先试跑：`docker compose --profile backup run --rm backup python scripts/offsite_backup.py run --once`，
    再执行 `... check --read-data`。确认 `backup_runs` 里有 `ok: true` 的记录，用 `restic snapshots` 能看到 snapshot。
-8. `docker compose --profile backup up -d backup` 常驻。用 `crontab -e` 删除旧的 03:25 `backup_memory.py` 任务，
-   本地备份只在部署前手动运行。
+   运行结束时出现 `Remove(<lock/...>) failed` 说明备份用户缺少 `locks/*` 的删除权限：残留锁会让 `check` 失败。
+   补上权限后，在没有 restic 运行时执行 `restic $BACKUP_RESTIC_OPTIONS unlock --remove-all` 清理
+   （不带 `--remove-all` 不会删除 30 分钟内的锁，每次 `run --rm` 的容器主机名都不同），再用 `list locks --no-lock` 确认为空。
+   构建时 pip 需要联网；默认代理是 `http://host.docker.internal:7897`，可用 `BACKUP_BUILD_PROXY` 覆盖，不读 shell 的 `HTTPS_PROXY`。
+8. `docker compose --profile backup up -d backup` 常驻。`scripts/backup_memory.py` 只在部署前手动运行，不配置定时任务
+   （2026-12-03 核实：服务器上的用户和 root crontab、launchd 中都没有它的定时任务，此前只在 11-29 部署时手动运行过一次）。
 
 ### 保留策略（管理用户，在你的电脑上执行）
 
@@ -107,8 +111,9 @@ Chromium 视口验证；`tests/browser_smoke_test.cjs` 尚未覆盖编辑与历�
 2026-12-03：新增每日异地备份 worker（`scripts/offsite_backup.py`、`backup/Dockerfile`，restic 0.20.0 + MongoDB
 Database Tools 100.20.1），不停写，结果写入 `backup_runs`；应用代码与版本号未变。已用 mongomock 单元测试、本地
 MongoDB 8.0 容器和本地文件系统 restic 仓库验证备份、增量、`check --read-data-subset`、恢复和 `verify-restore`。
-**还没有对阿里云 OSS 实测**（S3 参数 `bucket-lookup=dns`、`region`，以及 RAM 策略），首次启用时按上面的第 7 步确认。
-生产尚未启用，旧的 03:25 cron 仍在运行。v51 迁移早已完成，`scripts/migrate_v51.py` 及其测试已删除。
+同日在生产启用：仓库 `s3:https://oss-cn-shanghai.aliyuncs.com/david-memory/memory`（`s3.region=oss-cn-shanghai`），
+首个 snapshot `00cabc53`（64 个文档版本、15 个已挂载文件全部核对通过），`check --read-data-subset=5%` 通过。
+默认外网域名可直接访问，不需要 CNAME。v51 迁移早已完成，`scripts/migrate_v51.py` 及其测试已删除。
 
 2026-12-03：v0.4.0，首页状态按钮可点击，进入“系统状态”子页面；数据库、文件存储、磁盘空间、异地备份和备份检查
 出现异常时显示橙色或红色告警，用户点“收到”后才变回绿色，所有设备同步（见 README“功能”和 `GET /api/status`）。
