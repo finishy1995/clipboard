@@ -150,5 +150,10 @@ MongoDB 8.0 容器和本地文件系统 restic 仓库验证备份、增量、`ch
 已核对首页、PWA 缓存版本、存储健康、待回答接口及助手私有笔记的权限。
 旧镜像保留为 `memory:pre-v0.6.0`，部署前备份位于 `.deploy-backups/v0.6.0-20261204-075047/`。
 
+2026-12-04：v0.6.1 已在生产上线并已同步本机 `memory-analysis` skill。容器健康，部署前后均为 72 条有效记录、75 个版本。
+通过生产宿主机核对存储、首页和 PWA 缓存版本，并手动触发 LaunchAgent，确认“记忆整理”显示 09:01 的成功执行时间。
+公网入口仍受 Cloudflare Access 保护。程序备份位于 `.deploy-backups/v0.6.1-20261204-085904/`，数据备份位于
+`backups/memory-daily/20261204-085919/`，可用 `memory:v0.6.0` 回滚应用镜像。
+
 v0.1.0 已验证：mongomock、独立 MongoDB 8.0 测试容器、只读根文件系统的 Docker 镜像、Chromium 桌面与移动视口模拟。
 iOS Safari 和 Android 真机未实测。
