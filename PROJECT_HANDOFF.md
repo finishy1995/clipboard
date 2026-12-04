@@ -13,16 +13,16 @@
 
 ## 部署
 
-1. 本地运行全部测试（见 README“测试与验证”）。
-2. 检查生产容器、健康状态和记录数量。
+1. 在隔离环境运行测试（见 README“测试与验证”）。生产应用、数据库、凭据和数据卷都不能作为测试目标。
+2. 从生产宿主机只读检查容器、健康状态和记录数量。
 3. 运行一次 `scripts/backup_memory.py`，并把 `Dockerfile`、`README.md`、`app`、`scripts`、`static`、`tests`
    备份到 `.deploy-backups/<时间戳>/`。
 4. 只更新程序文件，不覆盖 `compose.yaml`、`.env`、部署备份或数据卷。首次上线 v0.1.0 时，把生产 `compose.yaml`
    的镜像标签改为 `memory:latest`，之后发版不再修改。
 5. `docker compose up -d --build clipboard`，只重建应用服务。
-6. 等容器变为 `healthy`，确认内部地址和公网 `/health` 返回的 `version` 是新版本。
+6. 等容器变为 `healthy`，确认本机 `/health` 返回的 `version` 是新版本。
    然后打上版本标签供回滚：`docker tag memory:latest memory:v$(python3 -c 'import app; print(app.__version__)')`。
-7. 检查公网 `/service-worker.js` 的缓存名带新版本号，以及 `/api/health/storage`。
+7. 从生产宿主机只读检查 `/service-worker.js` 的缓存名和 `/api/health/storage`。公网和最终验收由用户负责。
 
 ### 启用 Dot 整理
 
@@ -45,7 +45,7 @@ v0.6.0 启动时会为 `assistant_questions` 建索引，原记录无需迁移�
 专用助手凭据，轮换时需同步更新这份配置。2026-12-04 已手动触发并确认成功退出。
 
 部署 v0.6.1 时，先更新服务，再同步本机 `memory-analysis` skill。新版本会创建 `analysis_runs` 的索引，
-每次正式执行由脚本登记结果。同步后可手动触发一次 LaunchAgent，再在“系统状态”页核对“记忆整理”的上次执行时间。
+每次正式执行由脚本登记结果。可在隔离环境验证登记流程，生产宿主机可只读查看最近一次正式运行的结果。
 
 ## 回滚
 

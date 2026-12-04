@@ -332,7 +332,7 @@ python scripts/offsite_backup.py verify-restore --hot-root <恢复出的 hot/fil
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/pytest                    # 单元测试，mongomock，无需数据库
 .venv/bin/pytest --cov              # 覆盖率
-TEST_MONGO_URI=mongodb://127.0.0.1:27017 .venv/bin/pytest -m integration   # 真实 MongoDB，随机库，结束后删除
+TEST_MONGO_URI="$ISOLATED_TEST_MONGO_URI" .venv/bin/pytest -m integration   # 独立测试 MongoDB，随机库，结束后删除
 git diff --check
 ```
 
@@ -341,6 +341,10 @@ git diff --check
 ```sh
 node -e 'const fs=require("fs"); const html=fs.readFileSync("static/index.html","utf8"); const m=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]; if(m.length!==1) throw new Error(m.length); new Function(m[0][1]); console.log("inline JavaScript syntax OK")'
 ```
+
+这台 Mac 是生产主机。集成和浏览器测试必须使用单独的测试实例、端口、临时存储和测试凭据。
+`ISOLATED_TEST_MONGO_URI` 要指向独立的测试 MongoDB。运行前确认测试目标没有连接生产应用、数据库或数据卷，
+可能影响生产资源的测试放到独立机器上运行。
 
 浏览器冒烟测试会写入数据，**只能对隔离的测试实例运行**：
 

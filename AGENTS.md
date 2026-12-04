@@ -7,12 +7,18 @@ Memory：私人服务器上的个人记忆库 MVP，每条记录 = 文字块 + �
 
 ```sh
 .venv/bin/pytest                    # 单元测试，mongomock，默认跳过 integration
-TEST_MONGO_URI=mongodb://127.0.0.1:27017 .venv/bin/pytest -m integration
+TEST_MONGO_URI="$ISOLATED_TEST_MONGO_URI" .venv/bin/pytest -m integration
 git diff --check
 ```
 
 修改 `static/index.html` 后运行 README“测试与验证”中的内联脚本语法检查。
-`tests/browser_smoke_test.cjs` 会写入数据，绝不能指向生产。
+`tests/browser_smoke_test.cjs` 会写入数据，只能指向隔离的测试实例。
+
+## 生产主机上的测试与验证
+
+- 这台 Mac 是 Memory 生产主机。单元测试使用 mongomock，集成和浏览器测试只使用独立实例、测试数据、测试凭据、临时存储和单独端口。
+  执行前确认目标未连接生产 MongoDB、应用或数据卷。可能影响生产资源的测试放到独立机器上跑。
+- 部署后通过宿主机做只读检查。公网和最终验收由用户负责，助手无需访问公网入口验证。
 
 ## 不可破坏的约束
 
