@@ -18,6 +18,7 @@ from .config import Settings
 from .core import ApiError
 from .db import connect, ensure_indexes
 from .filestore import FileStore
+from .oss import OssStore
 from .services.analysis import AnalysisService
 from .services.documents import DocumentService
 from .services.feedback import FeedbackService
@@ -49,7 +50,8 @@ def error(status: int, message: str, **extra) -> JSONResponse:
     return JSONResponse({'error': message, **extra}, status_code=status, headers={'Cache-Control': 'no-store'})
 
 
-def create_app(settings: Settings | None = None, db: Database | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, db: Database | None = None,
+               oss: OssStore | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     if spool := os.environ.get('TMPDIR'):
         Path(spool).mkdir(parents=True, exist_ok=True)
@@ -61,7 +63,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         state.store = FileStore(settings.hot_root)
         state.store.ensure()
         ensure_indexes(state.db)
-        state.uploads = UploadService(state.db, state.store, settings)
+        attachments = oss if oss is not None else OssStore(settings.oss) if settings.oss else None
+        state.uploads = UploadService(state.db, state.store, settings, attachments)
         state.ingest = IngestService(state.db, state.store, state.uploads, settings)
         state.documents = DocumentService(state.db, settings)
         state.analysis = AnalysisService(state.db)
@@ -134,7 +137,11 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
 
     @app.get('/', include_in_schema=False)
     def index():
-        return static_file('index.html', 'text/html; charset=utf-8', HTML_HEADERS)
+        headers = HTML_HEADERS.copy()
+        if settings.oss:
+            headers['Content-Security-Policy'] = headers['Content-Security-Policy'].replace(
+                "connect-src 'self';", f"connect-src 'self' {settings.oss.origin};")
+        return static_file('index.html', 'text/html; charset=utf-8', headers)
 
     def static_route(relative: str, media_type: str, cache: str):
         def handler():

@@ -29,7 +29,8 @@ git diff --check
 - `app/services/ingest.py` 是唯一写入路径（新建与新版本都在这里）：文件落盘且 MongoDB 元数据提交后才返回成功；
   保持 `Idempotency-Key` 语义（同一 key 只产生一条记录或版本，内容不同返回 409）。
 - 不返回假成功：数据库不可用为 503，磁盘写满为 507（`app/main.py`）。
-- 文件字节只存在热层磁盘，不进 MongoDB；不要绕过 `app/filestore.py` 的 `.tmp` → fsync → 原子 rename 流程。
+- 文件字节只存在热层磁盘或私有 OSS，不进 MongoDB。本地文件必须走 `app/filestore.py` 的 `.tmp` → fsync → 原子 rename。
+  OSS 直传对象用服务端分配的 key 和防覆盖签名，HEAD 确认后才能挂到记录；应用不下载、代理或删除对象。
 - 只运行一个 uvicorn worker：上传会话依赖进程内锁。
 - v51 遗留的 `entries` 集合和 `/data/uploads` 只读。
 - 不要执行 `docker compose down -v` 或删除数据卷 `lan-clipboard-8016-data`；不要用仓库的 `compose.yaml` 覆盖生产配置或 `.env`。

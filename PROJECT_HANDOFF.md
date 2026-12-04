@@ -62,6 +62,22 @@ v0.6.0 启动时会为 `assistant_questions` 建索引，原记录无需迁移�
 
 流程和配置见 README“备份”。restic 仓库密码存进密码管理器，另存一份到 Google Drive；**密码丢失后备份无法解密**。
 
+### 启用非图片 OSS 直传
+
+1. 预备独立的私有附件主桶和跨区域私有副本桶，与 restic 仓库分开。两桶保持从未启用版本控制，开启阻止公共访问，
+   保持 `attachments/` 无自动过期规则。主桶的禁止覆盖参数依赖其未启用版本控制的状态。
+2. 配置跨区域复制规则，只复制 `attachments/` 下的新增和修改，并关闭删除复制。使用独立的复制角色。
+   应用凭据只授予主桶该前缀的 `oss:PutObject` 和 `oss:GetObject`，备份 worker 使用副本桶该前缀的
+   `oss:GetObject` 只读凭据。HEAD 使用 `oss:GetObject` 权限。生产凭据只保存在服务器私有配置。
+3. 绑定附件桶的 HTTPS 端点。中国内地新 OSS 用户按阿里云要求用已备案的自定义域名、TLS 证书，并配置
+   `MEMORY_OSS_CNAME=true`。主桶的 CORS 只允许实际 Memory 网页来源，允许 PUT、`Content-Type` 和
+   `x-oss-forbid-overwrite`。应用自身的 CSP 由 `MEMORY_OSS_ENDPOINT` 生成准确的 OSS 来源。
+4. 按部署流程更新应用和备份镜像。在服务器私有环境设置 `MEMORY_OSS_*`、`API_TOKENS` 和 `BACKUP_OSS_*`，
+   保持 `BACKUP_INCLUDE_DB=true`。初次部署使用 `OSS_UPLOAD_MODE=legacy`，完成隔离桶签名、跨区域副本和恢复验收后切到
+   `enabled`。使用 multipart 的脚本按 README 改成直传协议。生产环境最终验收由用户负责。
+5. 故障时改用 `OSS_UPLOAD_MODE=paused` 暂停新授权和续签，保留 OSS 下载、既有上传确认及图片上传。首条 OSS 记录写入后，
+   回滚到支持 OSS 读取和备份校验的版本。避免用早于该版本的镜像读取现存数据。
+
 ### 首次启用
 
 1. OSS 新建私有 bucket，开启**版本控制**。生命周期规则：历史版本 30 天后删除，同时清理过期的删除标记。
@@ -105,11 +121,16 @@ restic -o s3.bucket-lookup=dns -o s3.region=oss-cn-<region> forget --host memory
 
 ### 恢复
 
-1. 用管理用户（或备份用户，它也有读权限）把 snapshot 恢复到空目录。仓库只读时加 `--no-lock`：
-   `restic restore latest --no-lock --target /restore`。
+1. 从成功的 `backup_runs` 选择 `kind=backup`、`ok=true`、`includeDb=true` 的最新 `snapshotId`，新备份的
+   `checks.ossFiles` 记录通过副本校验的对象数。使用有读权限的账号恢复到空目录。仓库只读时加 `--no-lock`。
+   执行 `restic restore <snapshotId> --no-lock --target /restore`。
    恢复出的目录是 `/restore/work/dump/memory/`（数据库）、`/restore/data/hot/files`、`/restore/data/uploads`。
-2. 先导入到新库核对：`mongorestore --uri=<mongo> --dir=/restore/work/dump --nsFrom='memory.*' --nsTo='memory_restore.*'`。
-3. `python scripts/offsite_backup.py verify-restore --hot-root /restore/data/hot/files --mongo-uri <mongo>/memory_restore`。
+2. 先导入到新库核对。mongorestore 的 URI 只指定连接和认证参数，数据库名由命名空间参数指定。
+   执行 `mongorestore --uri=<不带库名的连接地址> --dir=/restore/work/dump --nsFrom='memory.*' --nsTo='memory_restore.*'`。
+3. 给恢复进程提供用于读取该附件桶的 `BACKUP_OSS_*`，再执行
+   `python scripts/offsite_backup.py verify-restore --hot-root /restore/data/hot/files --mongo-uri <mongo>/memory_restore --expected-documents <dump.documents>`。
+   主桶丢失时，从跨区域副本按原 key 复制到新的私有主桶，核对长度和 ETag，绑定 HTTPS 域名并恢复 CORS 和复制规则，
+   再用新桶配置验证一次后切换应用。恢复读库时可以先指向副本做只读校验。
    报告 `ok: true` 才继续；`pendingVersions` 会在应用启动时自动补完。
 4. 停应用，把文件拷回数据卷的 `hot/files`、`uploads`，再把数据导入正式的 `memory` 库，然后启动应用并检查 `/api/health/storage`。
    导入正式库前，先用 `scripts/backup_memory.py` 备份现有数据。

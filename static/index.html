@@ -3160,7 +3160,7 @@
       function persistDraftMeta() {
         clearTimeout(draftTextTimer);
         const meta = draftMeta();
-        queueDraftTask(() => draftStore.put('meta', meta));
+        return queueDraftTask(() => draftStore.put('meta', meta));
       }
 
       function schedulePersistDraftText() {
@@ -3198,8 +3198,9 @@
           restored.push(newDraftFile(asFile(blobs.source, saved.name, saved.type), {
             key: saved.key, compressed, compressible: Boolean(saved.compressible), original: Boolean(saved.original),
             variant: saved.variant === 'compressed' && !compressed ? null : saved.variant,
+            fileId: saved.fileId,
             ...(fresh ? {
-              uploadId: saved.uploadId, fileId: saved.fileId, chunkSize: saved.chunkSize,
+              uploadId: saved.uploadId, chunkSize: saved.chunkSize,
               sent: saved.sent || 0, uploadCreatedAt: saved.uploadCreatedAt,
             } : {}),
           }));
@@ -3234,7 +3235,7 @@
         schedulePersistDraftText();
       }
 
-      // ===== 保存：分片上传 + ingest =====
+      // ===== 保存：上传 + ingest =====
 
       async function uploadChunk(uploadId, offset, chunk) {
         let lastError;
@@ -3266,33 +3267,89 @@
         throw lastError;
       }
 
-      async function resumeOffset(item) {
+      async function resumeUpload(item) {
         if (!item.uploadId) return null;
-        const response = await request(`/api/uploads/${encodeURIComponent(item.uploadId)}`, { method: 'HEAD' });
-        if (!response.ok) return null;
-        return Number(response.headers.get('Upload-Offset') || 0);
+        try {
+          return await api(`/api/uploads/${encodeURIComponent(item.uploadId)}`);
+        } catch (error) {
+          if (error.status === 404 || error.data?.code === 'upload_route_changed') return null;
+          throw error;
+        }
+      }
+
+      function putOssFile(upload, file, onProgress) {
+        return new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open(upload.method, upload.url);
+          xhr.timeout = 10 * 60 * 1000;
+          for (const [name, value] of Object.entries(upload.headers)) {
+            // The browser sets Content-Length from the Blob and Host from the URL.
+            if (!['content-length', 'host'].includes(name.toLowerCase())) xhr.setRequestHeader(name, value);
+          }
+          xhr.upload.onprogress = event => onProgress(event.loaded);
+          xhr.onload = () => resolve(xhr.status);
+          xhr.onerror = xhr.ontimeout = () => reject(new Error('OSS 上传连接中断'));
+          xhr.send(file);
+        });
+      }
+
+      async function completeOssUpload(path) {
+        try {
+          return await api(`${path}/complete`, { method: 'POST' });
+        } catch (error) {
+          if (error.data?.code === 'oss_object_missing') return null;
+          throw error;
+        }
+      }
+
+      async function uploadOssFile(path, signed, file, onProgress) {
+        if (!signed) {
+          const done = await completeOssUpload(path);
+          if (done) return done;
+        }
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (!signed) signed = (await api(`${path}/renew`, { method: 'POST' })).upload;
+          onProgress(0);
+          const status = await putOssFile(signed, file, onProgress);
+          // An existing object can mean the first PUT succeeded and its response was lost.
+          const done = await completeOssUpload(path);
+          if (done) return done;
+          if (status !== 403 || attempt) {
+            throw Object.assign(new Error(`OSS 上传未完成（${status}）`), { status });
+          }
+          signed = null;
+        }
       }
 
       async function uploadFile(item, onProgress) {
         const file = fileOf(item);
-        let offset = await resumeOffset(item).catch(() => null);
-        if (offset === null || !item.chunkSize) {
+        let info = await resumeUpload(item);
+        if (!info) {
           const created = await api('/api/uploads', {
             method: 'POST',
-            json: { filename: file.name, size: file.size, mimeType: file.type || 'application/octet-stream' },
+            json: { filename: file.name, size: file.size, mimeType: file.type },
           });
           item.uploadId = created.uploadId;
-          item.chunkSize = created.chunkSize;
+          item.chunkSize = created.chunkSize ?? null;
           item.uploadCreatedAt = Date.now();
-          offset = 0;
-          onProgress(offset);
+          info = created;
+          onProgress(0);
+          await persistDraftMeta();
         }
+        const path = `/api/uploads/${encodeURIComponent(item.uploadId)}`;
+        if (info.storageTier === 'oss') {
+          const done = await uploadOssFile(path, info.upload, file, onProgress);
+          item.fileId = done.file.id;
+          onProgress(file.size);
+          return;
+        }
+        let offset = info.received;
         while (offset < file.size) {
           const chunk = file.slice(offset, Math.min(offset + item.chunkSize, file.size));
           offset = await uploadChunk(item.uploadId, offset, chunk);
           onProgress(offset);
         }
-        const done = await api(`/api/uploads/${encodeURIComponent(item.uploadId)}/complete`, { method: 'POST' });
+        const done = await api(`${path}/complete`, { method: 'POST' });
         item.fileId = done.file.id;
         onProgress(file.size);
       }
@@ -3337,7 +3394,7 @@
           const signature = JSON.stringify([content, fileIds]);
           // Retrying the same draft reuses its key, so a lost response never creates a duplicate.
           if (pendingSave?.signature !== signature) pendingSave = { signature, key: randomKey() };
-          persistDraftMeta();
+          await persistDraftMeta();
           saveButton.textContent = '正在保存…';
           const data = await api('/api/ingest', {
             method: 'POST',
@@ -3356,6 +3413,13 @@
           showToast(fileIds.length ? `已存入 Memory（${fileIds.length} 个文件）` : '记忆已存入 Memory');
           return true;
         } catch (error) {
+          if (error.data?.code === 'attachment_expired') {
+            const item = draftFiles.find(candidate => candidate.fileId === error.data.fileId);
+            if (item) {
+              Object.assign(item, { fileId: null, uploadId: null, sent: 0, uploadCreatedAt: null });
+              persistDraftMeta();
+            }
+          }
           if (error.status) {
             showToast(error.message, true);
           } else {

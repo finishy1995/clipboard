@@ -15,7 +15,7 @@ COPY requirements.txt /tmp/requirements.txt
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libgssapi-krb5-2 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir $(grep -E '^(pymongo|tzdata)==' /tmp/requirements.txt) \
+    && pip install --no-cache-dir $(grep -E '^(pymongo|tzdata|alibabacloud-oss-v2)==' /tmp/requirements.txt) \
     && rm /tmp/requirements.txt \
     && mkdir -p /work /cache
 
@@ -23,7 +23,7 @@ COPY backup/bin/${TARGETARCH}/ /usr/local/bin/
 RUN restic version && mongodump --version && mongorestore --version
 
 WORKDIR /app
-COPY app/__init__.py app/core.py app/db.py app/filestore.py /app/app/
+COPY app/__init__.py app/core.py app/db.py app/filestore.py app/oss.py /app/app/
 COPY scripts/offsite_backup.py /app/scripts/
 
 # Runs as root with every capability dropped except DAC_READ_SEARCH (see compose.yaml),

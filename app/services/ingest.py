@@ -14,7 +14,7 @@ from pymongo.errors import DuplicateKeyError
 from ..config import Settings
 from ..core import ApiError, check_idempotency_key, new_id, require, utcnow
 from ..filestore import FileStore
-from .uploads import UploadService, clean_filename, clean_mime_type
+from .uploads import UploadService, attachment_mime_type, clean_filename
 
 def _doc_id_for(key: str | None) -> str:
     # Deterministic per key, so a retry after an ambiguous failure claims the same files.
@@ -71,7 +71,8 @@ class IngestService:
         rows = {r['_id']: r for r in self.files.find({'_id': {'$in': file_ids}})}
         for fid in file_ids:
             row = rows.get(fid)
-            require(row is not None, '文件不存在或已过期，请重新上传', 409)
+            if row is None:
+                raise ApiError(409, '文件不存在或已过期，请重新上传', code='attachment_expired', fileId=fid)
             require(row['state'] == 'committed', '文件尚未上传完成', 409)
             require(row['docId'] in (None, doc_id), '文件已属于其他记录', 409)
         # Claim files first: a claimed file is never expired, even if the document insert below fails.
@@ -94,6 +95,8 @@ class IngestService:
             self.documents.insert_one(doc)
         except DuplicateKeyError:
             if (found := self.existing(key)) is not None:
+                require(found.get('content') == content and found.get('fileIds') == file_ids,
+                        '该 Idempotency-Key 已用于不同的内容', 409)
                 return found, False
             raise
         return doc, True
@@ -184,9 +187,10 @@ class IngestService:
         file_id = new_id('file')
         size, digest = self.store.write_stream(file_id, stream, self.settings.max_file_bytes)
         final = self.store.commit(file_id)
+        name = clean_filename(filename)
         try:
             self.files.insert_one(self.uploads.new_file_record(
-                file_id, clean_filename(filename), clean_mime_type(mime_type), size, 'committed',
+                file_id, name, attachment_mime_type(name, mime_type), size, 'committed',
                 sha256=digest, hotPath=str(final)))
         except Exception:
             self.store.discard(file_id)

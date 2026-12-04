@@ -11,6 +11,7 @@ import bson
 import pytest
 
 from app.filestore import FileStore
+from app.oss import ObjectInfo
 from conftest import upload
 from scripts.offsite_backup import Config, OffsiteBackup, check_kind, next_run, ordered_collections, verify_restore
 
@@ -177,6 +178,7 @@ def test_verify_restore(db, stored, settings):
     hot_root, files = stored
     store = FileStore(hot_root)
     assert verify_restore(db, store)['ok']
+    assert not verify_restore(db, store, expected_documents=3)['ok']
 
     store.final_path(files[0]['id']).write_bytes(b'ALPHA')
     store.final_path(files[1]['id']).unlink()
@@ -189,3 +191,56 @@ def test_verify_restore(db, stored, settings):
     assert report['rootsWithoutActive'] == sorted([root, 'doc_other'])
     assert report['pendingVersions'] == ['doc_pending']
     assert hashlib.sha256(b'alpha').hexdigest() == db.files.find_one({'_id': files[0]['id']})['sha256']
+
+
+def test_backup_verifies_oss_in_dump_and_retries_replication(db, tmp_path, stored):
+    hot_root, _ = stored
+    worker, tools = make_worker(db, tmp_path, hot_root)
+    key = 'attachments/file_remote'
+    db.files.insert_one({'_id': 'file_remote', 'docId': 'doc_old', 'state': 'committed',
+                         'storageTier': 'oss', 'objectKey': key, 'objectETag': 'content-etag', 'size': 17})
+    # Cover attachments referenced only from a historical version.
+    db.documents.insert_many([
+        {'_id': 'doc_old', 'rootId': 'doc_old', 'status': 'superseded', 'fileIds': ['file_remote'], 'version': 1},
+        {'_id': 'doc_recent', 'rootId': 'doc_old', 'status': 'active', 'fileIds': [], 'version': 2},
+    ])
+
+    class Replica:
+        result = None
+
+        def head(self, object_key):
+            assert object_key == key
+            return self.result
+
+    worker.replica = Replica()
+    waits = []
+
+    def replicate(delay):
+        waits.append(delay)
+        worker.replica.result = ObjectInfo(17, 'content-etag')
+
+    worker.sleep = replicate
+    record = worker.backup()
+    assert record['ok'], record['error']
+    assert waits == [5] and record['checks']['ossFiles'] == 1 and record['checks']['attachedFiles'] == 3
+    assert verify_restore(db, FileStore(hot_root), worker.replica)['ok']
+    assert not verify_restore(db, FileStore(hot_root))['ok']
+
+    worker.replica.result = ObjectInfo(17, 'wrong-etag')
+    mismatch = worker.backup()
+    assert not mismatch['ok'] and 'ETag 不符' in mismatch['error']
+    assert 'file_remote' in verify_restore(db, FileStore(hot_root), worker.replica)['ossErrors']
+
+    def write_after_dump(args):
+        if args[0] == 'restic' and 'backup' in args:
+            db.documents.update_one({'_id': 'doc_recent'}, {'$set': {'fileIds': ['file_after_dump']}})
+        return tools(args)
+
+    worker.runner = write_after_dump
+    worker.replica.result = None
+    worker.sleep = waits.append
+    missing = worker.backup()
+    assert not missing['ok'] and 'OSS 副本缺少' in missing['error']
+    assert waits == [5, 5, 15, 30]
+    assert db.backup_runs.find_one({'_id': missing['_id']})['ok'] is False
+    assert worker.backup()['error'].startswith('备份缺少 1 条已挂载文件元数据')

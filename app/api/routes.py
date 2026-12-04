@@ -6,7 +6,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.datastructures import UploadFile
 
 from ..core import ApiError, check_idempotency_key, require
@@ -91,6 +91,8 @@ def _kind(request: Request) -> str:
 def _ingest_multipart(state, content, uploads, captured_at, key):
     service = state.ingest
     key = check_idempotency_key(key)
+    for upload in uploads:
+        state.uploads.check_multipart(upload.filename, upload.content_type)
     if (found := service.existing(key)) is not None:
         return found, False
     file_ids = [service.store_stream(f.file, f.filename, f.content_type) for f in uploads]
@@ -102,13 +104,15 @@ def _ingest_multipart(state, content, uploads, captured_at, key):
 @router.post('/uploads', status_code=201, summary='创建上传会话')
 async def create_upload(request: Request):
     payload = await read_json(request)
-    return await run_in_threadpool(request.app.state.uploads.create, payload)
+    result = await run_in_threadpool(request.app.state.uploads.create, payload)
+    return JSONResponse(result, status_code=201, headers={'Cache-Control': 'no-store'})
 
 
 @router.head('/uploads/{upload_id}', summary='查询已接收字节数')
 def upload_offset(upload_id: str, request: Request):
     info = request.app.state.uploads.offset(upload_id)
     return Response(headers={'Upload-Offset': str(info['received']), 'Upload-Length': str(info['total']),
+                             'Upload-Storage-Tier': info.get('storageTier', 'hot'),
                              'Cache-Control': 'no-store'})
 
 
@@ -133,6 +137,11 @@ async def append_upload(upload_id: str, request: Request):
 @router.post('/uploads/{upload_id}/complete', summary='完成上传，返回文件信息')
 def complete_upload(upload_id: str, request: Request):
     return {'file': request.app.state.uploads.complete(upload_id)}
+
+
+@router.post('/uploads/{upload_id}/renew', summary='续签 OSS 直传地址')
+def renew_upload(upload_id: str, request: Request):
+    return JSONResponse(request.app.state.uploads.renew(upload_id), headers={'Cache-Control': 'no-store'})
 
 
 @router.delete('/uploads/{upload_id}', summary='取消上传')
@@ -294,6 +303,9 @@ def file_content(file_id: str, request: Request, download: bool = False):
     require(row is not None and row.get('docId'), '文件不存在', 404)
     if getattr(request.state, 'assistant', False):
         require(state.documents.has_active_attachment(row['docId'], file_id), '文件不存在', 404)
+    if row.get('storageTier') == 'oss':
+        return RedirectResponse(state.uploads.download_url(row), status_code=302,
+                                headers={'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer'})
     path = state.store.final_path(file_id)
     require(path.is_file(), '文件不存在', 404)
     mime = row['mimeType']

@@ -4,5 +4,6 @@
 !app/core.py
 !app/db.py
 !app/filestore.py
+!app/oss.py
 !scripts/offsite_backup.py
 !backup/bin/

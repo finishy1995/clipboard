@@ -8,6 +8,7 @@ const BASE_URL = process.env.BASE_URL || 'http://127.0.0.1:8099';
 const SHOTS = process.env.SCREENSHOT_DIR || '';
 const OWNER_TOKEN = process.env.MEMORY_SMOKE_OWNER_TOKEN;
 const ASSISTANT_TOKEN = process.env.MEMORY_SMOKE_ASSISTANT_TOKEN;
+const OSS_ORIGIN = process.env.MEMORY_SMOKE_OSS_ORIGIN;
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==',
   'base64');
@@ -162,15 +163,14 @@ async function run() {
   assert.ok(pngSize > 1024 * 1024, 'test image spans several chunks');
 
   // An upload interrupted mid-way survives a reload and resumes from the server's offset.
-  const resumeName = `resume-${Date.now()}.bin`;
+  const resumeName = `resume-${Date.now()}.png`;
   let patches = 0;
   const cutAfterFirstChunk = route => (route.request().method() === 'PATCH' && ++patches > 1
     ? route.abort('internetdisconnected') : route.continue());
   await page.route('**/api/uploads/*', cutAfterFirstChunk);
   await page.fill('#content', '断点续传');
-  await page.setInputFiles('#file-input', [
-    { name: resumeName, mimeType: 'application/octet-stream', buffer: Buffer.alloc(2500 * 1024, 3) },
-  ]);
+  const resumeSize = await addNoiseImage(resumeName);
+  await page.locator('.draft-file .original-toggle input').check();
   await page.click('#save-button');
   await page.waitForSelector('.toast.error.show', { timeout: 60000 });
   await page.unroute('**/api/uploads/*', cutAfterFirstChunk);
@@ -181,8 +181,32 @@ async function run() {
   page.on('request', req => { if (req.method() === 'PATCH' && req.url().includes('/api/uploads/')) resumedPatches += 1; });
   await page.click('#save-button');
   await entriesAre(6);
-  assert.equal(resumedPatches, 2, 'only the remaining chunks are sent after reload');
+  assert.equal(resumedPatches, Math.ceil(resumeSize / (1024 * 1024)) - 1,
+    'only the remaining chunks are sent after reload');
   assert.equal(await page.locator('.draft-file').count(), 0);
+
+  if (OSS_ORIGIN) {
+    // Lose the completion request after the OSS PUT, then resume the same draft.
+    const ossName = `oss-resume-${Date.now()}.pdf`;
+    let puts = 0;
+    const seen = req => { if (req.method() === 'PUT' && new URL(req.url()).origin === OSS_ORIGIN) puts += 1; };
+    page.on('request', seen);
+    const cutCompletion = route => route.request().method() === 'POST'
+      ? route.abort('internetdisconnected') : route.continue();
+    await page.route('**/api/uploads/*/complete', cutCompletion);
+    await page.setInputFiles('#file-input', [{ name: ossName, mimeType: 'application/pdf', buffer: Buffer.from('pdf') }]);
+    await page.click('#save-button');
+    await page.waitForSelector('.toast.error.show');
+    assert.equal(puts, 1, 'file went directly to OSS');
+    await page.unroute('**/api/uploads/*/complete', cutCompletion);
+    await page.reload();
+    await page.waitForSelector('.draft-file');
+    await page.click('#save-button');
+    await page.locator('.entry', { hasText: ossName }).waitFor();
+    assert.equal(puts, 1, 'reload confirms the existing object without sending its bytes again');
+    assert.equal(await page.locator('.draft-file').count(), 0);
+    page.off('request', seen);
+  }
   const expectedNetworkError = /Failed to load resource|ERR_INTERNET_DISCONNECTED/;
   errors.splice(0, errors.length, ...errors.filter(message => !expectedNetworkError.test(message)));
 

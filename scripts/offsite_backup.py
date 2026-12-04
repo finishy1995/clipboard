@@ -1,7 +1,7 @@
 """Off-site backup worker: optional mongodump plus one encrypted restic snapshot in S3-compatible storage.
 
-Runs in the backup container (backup/Dockerfile) without stopping writes. Files are committed to disk
-before their metadata, so dumping MongoDB first and scanning files second can only add orphan files.
+Runs in the backup container (backup/Dockerfile) without stopping writes. Files exist before their
+metadata is attached. Backups verify local paths in the snapshot and OSS objects in the replica.
 Every run, successful or not, is appended to the `backup_runs` collection.
 """
 from __future__ import annotations
@@ -23,9 +23,10 @@ from zoneinfo import ZoneInfo
 import bson
 from pymongo.database import Database
 
-from app.core import iso, new_id, utcnow
+from app.core import ApiError, iso, new_id, utcnow
 from app.db import connect
 from app.filestore import FileStore
+from app.oss import OssConfig, OssStore
 
 # A file row is inserted before any version references it, so dumping documents before files
 # guarantees every referenced row is in the dump. Other collections follow in name order.
@@ -73,6 +74,7 @@ class Config:
     check_weekday: int = 6
     read_data_subset: str = '5%'
     host: str = 'memory'
+    oss_replica: OssConfig | None = None
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -88,6 +90,7 @@ class Config:
             check_weekday=int(os.environ.get('BACKUP_CHECK_WEEKDAY', '6')),
             read_data_subset=os.environ.get('BACKUP_READ_DATA_SUBSET', '5%'),
             host=os.environ.get('BACKUP_HOST', 'memory'),
+            oss_replica=OssConfig.from_env('BACKUP_OSS'),
         )
 
 
@@ -116,9 +119,28 @@ def _json_default(value: object) -> object:
     return str(value)
 
 
+def oss_problem(row: dict, replica: OssStore | None) -> str | None:
+    if replica is None:
+        return '未配置 OSS 校验桶'
+    if not row.get('objectKey') or not row.get('objectETag'):
+        return '缺少 OSS 对象路径或 ETag'
+    try:
+        found = replica.head(row['objectKey'])
+    except ApiError as exc:
+        return exc.message
+    if found is None:
+        return 'missing'
+    if found.size != row['size'] or found.etag != row['objectETag']:
+        return 'OSS 对象大小或 ETag 不符'
+    return None
+
+
 class OffsiteBackup:
-    def __init__(self, config: Config, db: Database | None, runner: Runner = run_command):
+    def __init__(self, config: Config, db: Database | None, runner: Runner = run_command, *,
+                 replica: OssStore | None = None, sleep: Callable[[float], None] = time.sleep):
         self.config, self.db, self.runner = config, db, runner
+        self.replica = replica if replica is not None else OssStore(config.oss_replica) if config.oss_replica else None
+        self.sleep = sleep
 
     @property
     def dump_root(self) -> Path:
@@ -182,8 +204,33 @@ class OffsiteBackup:
                 return message
         raise BackupError('restic backup 没有返回快照 ID')
 
-    def verify(self, snapshot_id: str, cutoff: datetime, dump_counts: dict[str, int] | None) -> dict:
-        """The snapshot must contain every attached file committed before the run, and the dump."""
+    def referenced_files(self, dump_counts: dict[str, int] | None) -> list[dict]:
+        if self.db is None:
+            if self.replica is not None:
+                raise BackupError('校验 OSS 附件需要设置 MONGO_URI')
+            return []
+        if dump_counts is None:
+            documents = self.db.documents.find({}, {'fileIds': 1})
+            files = self.db.files.find({'state': 'committed', 'docId': {'$ne': None}})
+            ids = {fid for doc in documents for fid in doc.get('fileIds', [])}
+            rows = {row['_id']: row for row in files if row['_id'] in ids}
+        else:
+            root = self.dump_root / self.db.name
+            ids = set()
+            if 'documents' in dump_counts:
+                with (root / 'documents.bson').open('rb') as stream:
+                    ids = {fid for doc in bson.decode_file_iter(stream) for fid in doc.get('fileIds', [])}
+            rows = {}
+            if ids and 'files' in dump_counts:
+                with (root / 'files.bson').open('rb') as stream:
+                    rows = {row['_id']: row for row in bson.decode_file_iter(stream)
+                            if row['_id'] in ids and row['state'] == 'committed' and row.get('docId')}
+        if missing := sorted(ids - rows.keys()):
+            raise BackupError(f'备份缺少 {len(missing)} 条已挂载文件元数据，例如 ' + '、'.join(missing[:5]))
+        return list(rows.values())
+
+    def verify(self, snapshot_id: str, dump_counts: dict[str, int] | None) -> dict:
+        """Verify each referenced attachment in the dump against its backup location."""
         listed = set()
         for line in self.restic('ls', '--json', snapshot_id).stdout.splitlines():
             try:
@@ -196,21 +243,39 @@ class OffsiteBackup:
                         if str(self.dump_root / self.db.name / f'{name}.bson') not in listed]
         if missing_dump:
             raise BackupError('快照缺少数据库导出：' + '、'.join(missing_dump))
-        expected = []
-        if self.db is not None:
-            expected = [row['hotPath'] for row in self.db.files.find(
-                {'docId': {'$ne': None}, 'state': 'committed', 'createdAt': {'$lt': cutoff}}, {'hotPath': 1})]
-        missing = [path for path in expected if path not in listed]
+        rows = self.referenced_files(dump_counts)
+        remote = [row for row in rows if row.get('storageTier') == 'oss']
+        missing = [row.get('hotPath') or row['_id'] for row in rows
+                   if row.get('storageTier') != 'oss' and row.get('hotPath') not in listed]
         if missing:
             raise BackupError(f'快照缺少 {len(missing)} 个已挂载文件，例如 ' + '、'.join(missing[:5]))
-        return {'attachedFiles': len(expected), 'listedPaths': len(listed)}
+        self.verify_replica(remote)
+        return {'attachedFiles': len(rows), 'ossFiles': len(remote), 'listedPaths': len(listed)}
+
+    def verify_replica(self, rows: list[dict]) -> None:
+        pending = rows
+        for delay in (0, 5, 15, 30):
+            if not pending:
+                return
+            if delay:
+                self.sleep(delay)
+            missing = []
+            for row in pending:
+                problem = oss_problem(row, self.replica)
+                if problem == 'missing':
+                    missing.append(row)
+                elif problem:
+                    raise BackupError(f'OSS 副本校验失败（{row["_id"]}）：{problem}')
+            pending = missing
+        if pending:
+            raise BackupError(f'OSS 副本缺少 {len(pending)} 个已挂载对象，例如 '
+                              + '、'.join(row['_id'] for row in pending[:5]))
 
     def backup(self) -> dict:
         record = dict(_id=new_id('bkp'), kind='backup', startedAt=utcnow(), finishedAt=None, ok=False,
                       includeDb=self.config.include_db, snapshotId=None, dump=None, summary=None,
                       checks=None, error=None)
         try:
-            cutoff = record['startedAt']
             paths = []
             if self.config.include_db:
                 record['dump'] = self.dump()
@@ -223,7 +288,7 @@ class OffsiteBackup:
             record['summary'] = {key: summary.get(key) for key in (
                 'files_new', 'files_changed', 'files_unmodified', 'data_added', 'data_added_packed',
                 'total_files_processed', 'total_bytes_processed', 'total_duration')}
-            record['checks'] = self.verify(summary['snapshot_id'], cutoff, record['dump'])
+            record['checks'] = self.verify(summary['snapshot_id'], record['dump'])
             record['ok'] = True
         except BackupError as e:
             record['error'] = str(e)
@@ -264,34 +329,46 @@ class OffsiteBackup:
             (self.config.work_dir / 'last-run.json').write_text(line + '\n', encoding='utf-8')
 
 
-def verify_restore(db: Database, store: FileStore) -> dict:
+def verify_restore(db: Database, store: FileStore, oss: OssStore | None = None, *,
+                   expected_documents: int | None = None) -> dict:
     """Read-only check of a restored copy: attached files match their sha256, every record has a current version."""
-    report = dict(files=0, missingFiles=[], sizeMismatches=[], sha256Mismatches=[],
-                  missingFileRows=[], rootsWithoutActive=[], pendingVersions=[])
-    rows = {}
-    for row in db.files.find({'docId': {'$ne': None}, 'state': 'committed'}):
-        rows[row['_id']] = row
-        report['files'] += 1
-        path = store.final_path(row['_id'])
-        if not path.is_file():
-            report['missingFiles'].append(row['_id'])
-        elif path.stat().st_size != row['size']:
-            report['sizeMismatches'].append(row['_id'])
-        elif row.get('sha256') and FileStore.sha256(path) != row['sha256']:
-            report['sha256Mismatches'].append(row['_id'])
-    active_roots, roots = set(), set()
+    report = dict(documents=0, expectedDocuments=expected_documents, files=0,
+                  missingFiles=[], sizeMismatches=[], sha256Mismatches=[],
+                  missingFileRows=[], rootsWithoutActive=[], pendingVersions=[], ossFiles=0, ossErrors={})
+    active_roots, roots, ids = set(), set(), set()
     for doc in db.documents.find({}, {'rootId': 1, 'status': 1, 'fileIds': 1}):
+        report['documents'] += 1
         root = doc.get('rootId', doc['_id'])
         roots.add(root)
+        ids.update(doc.get('fileIds', []))
         if doc.get('status') == 'active':
             active_roots.add(root)
-            report['missingFileRows'] += [f for f in doc.get('fileIds', []) if f not in rows]
         elif doc.get('status') == 'pending':
             report['pendingVersions'].append(doc['_id'])
+    for row in db.files.find({'docId': {'$ne': None}, 'state': 'committed'}):
+        file_id = row['_id']
+        if file_id not in ids:
+            continue
+        ids.remove(file_id)
+        report['files'] += 1
+        if row.get('storageTier') == 'oss':
+            report['ossFiles'] += 1
+            if problem := oss_problem(row, oss):
+                report['ossErrors'][file_id] = '缺少 OSS 对象' if problem == 'missing' else problem
+            continue
+        path = store.final_path(file_id)
+        if not path.is_file():
+            report['missingFiles'].append(file_id)
+        elif path.stat().st_size != row['size']:
+            report['sizeMismatches'].append(file_id)
+        elif row.get('sha256') and FileStore.sha256(path) != row['sha256']:
+            report['sha256Mismatches'].append(file_id)
+    report['missingFileRows'] = sorted(ids)
     report['rootsWithoutActive'] = sorted(roots - active_roots)
     # Pending versions are rolled forward by the app on startup, so they are reported but not fatal.
-    report['ok'] = not any(report[key] for key in (
-        'missingFiles', 'sizeMismatches', 'sha256Mismatches', 'missingFileRows', 'rootsWithoutActive'))
+    counts_match = expected_documents is None or report['documents'] == expected_documents
+    report['ok'] = counts_match and not any(report[key] for key in (
+        'missingFiles', 'sizeMismatches', 'sha256Mismatches', 'missingFileRows', 'rootsWithoutActive', 'ossErrors'))
     return report
 
 
@@ -317,12 +394,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     check = sub.add_parser('check', help='restic check')
     check.add_argument('--read-data', action='store_true', help='同时抽查 BACKUP_READ_DATA_SUBSET 比例的数据')
     restore = sub.add_parser('verify-restore', help='校验恢复后的数据库与文件（只读）')
+    restore.add_argument('--expected-documents', type=int, help='所选备份的 dump.documents 条数')
     restore.add_argument('--hot-root', required=True, type=Path, help='恢复出来的 hot/files 目录')
     restore.add_argument('--mongo-uri', default=os.environ.get('MONGO_URI', ''), help='恢复后的数据库 URI')
     args = parser.parse_args(argv)
 
     if args.command == 'verify-restore':
-        report = verify_restore(connect(args.mongo_uri), FileStore(args.hot_root))
+        config = OssConfig.from_env('BACKUP_OSS')
+        report = verify_restore(connect(args.mongo_uri), FileStore(args.hot_root), OssStore(config) if config else None,
+                                expected_documents=args.expected_documents)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report['ok'] else 1
 

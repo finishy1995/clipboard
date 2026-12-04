@@ -13,8 +13,8 @@
 - 输入区可写文字，添加、粘贴或拖入文件，点“存入 Memory”或 Ctrl／⌘＋回车保存。
 - 图片（JPEG、PNG、WebP、HEIC、AVIF，不含 GIF）默认在浏览器里压缩为最长边 1280 px 的 JPEG（质量 0.72），
   压缩会丢失 EXIF（拍摄时间、位置等）；压缩后反而更大或浏览器无法解码时保留原图。每张图片在“移除”左侧有“原图”勾选框，勾选后该图不做处理。
-- 文件按 1 MB 分片上传，显示已传字节数和百分比；单个分片 30 秒超时，自动重试 5 次。网络断开导致失败时，
-  网络恢复后自动继续。
+- 图片走原有的本地存储，按 1 MiB 分片上传，文件分片超时后可重试。启用 OSS 后，网页、PWA 和脚本的新非图片附件直传私有桶，
+  应用用 HEAD 确认上传后只保存路径和元数据。OSS 上传显示进度，重试前先确认对象，未传完的文件从头上传。
 - 草稿（文字、文件、上传进度、幂等 key）保存在浏览器 IndexedDB，刷新页面或 PWA 被系统关闭后会恢复，
   再点保存从服务器已收到的位置续传；超过 20 小时的上传进度会丢弃并重新上传（服务端 24 小时清理）。
 - “写今日日记”按 `static/index.html` 中的 `<template id="diary-template">` 填入文字块：
@@ -27,7 +27,7 @@
   而是生成新版本，旧版本完整保留；文字没变时不生成版本。编辑后的记录排到最新栏最前，时间线仍按最初的记录时间归日期。
 - 编辑过的记录多一个“历史”按钮，打开全屏页面查看所有版本的时间和文字。每个旧版本底部有不显眼的“恢复为此版本”，
   确认后用旧文字生成新版本，旧版本本身不变。全部版本永久保留。
-- 记录不可删除；可变状态只有置顶和版本切换。未完成的上传和未挂到记录的文件 24 小时后清理。
+- 记录不可删除；可变状态只有置顶和版本切换。24 小时后清理过期上传会话和未挂载文件的元数据及本地文件。OSS 对象保留。
 - 首页右上角的状态按钮只在打开页面、记忆列表加载后异步读取一次 `/api/status`，之后不轮询，要更新就点进子页面按“重新检查”。
   一切正常时显示绿色“服务器在线”；有未处理的告警时，警告显示橙色、严重显示红色，并显示告警标题或条数。点开进入全屏的
   “系统状态”页，可以看到告警（发生时间、是否已恢复）以及数据库、文件存储、异地备份、备份完整性检查和记忆整理的当前状态。
@@ -38,11 +38,6 @@
 
 整理由外部助手调用 API 执行。应用自身不运行模型或定时整理 worker。
 
-## 后续计划
-
-- TODO：浏览器直传国内 S3 协议对象存储。服务端签发预签名 URL，浏览器分片直传对象存储，
-  服务器再从 S3 拉取文件，经 `app/filestore.py` 写入热层，最后仍通过 `ingest` 提交记录，避免大文件经过 Cloudflare。
-
 ## 目录
 
 | 文件 | 作用 |
@@ -50,7 +45,8 @@
 | `app/main.py` | 应用工厂、错误映射（503/507）、静态资源与安全响应头 |
 | `app/api/routes.py` | REST 路由，只做参数解析 |
 | `app/services/ingest.py` | 唯一写入路径：新建记录、编辑与回滚生成新版本；文件与元数据都提交后才返回成功，支持 `Idempotency-Key` |
-| `app/services/uploads.py` | 分片上传会话与过期清理 |
+| `app/services/uploads.py` | 本地分片和 OSS 直传会话、过期清理 |
+| `app/oss.py` | 阿里云 OSS V4 上传与下载签名、对象元数据查询 |
 | `app/services/documents.py` | 列表、搜索、时间线、历史版本、置顶 |
 | `app/services/analysis.py` | 当前版本的整理结果与追加式思考 |
 | `app/services/status.py` | 首页系统状态：数据库、文件存储、异地备份检查与告警（只读） |
@@ -67,7 +63,8 @@
 `status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）、
 `document_analysis`（每个版本的可搜索整理字段）、`document_analysis_notes`（只追加的思考）、
 `assistant_questions`（整理提问、回答状态及助手私有学习证据）、`analysis_runs`（整理执行结果，只追加）；
-文件字节只存在数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
+本地附件字节位于数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
+OSS 附件字节位于私有附件桶，数据库保存对象 key、大小和 ETag 等元数据。
 v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 
 ### 版本
@@ -92,12 +89,13 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 
 | 方法与路径 | 作用 |
 | --- | --- |
-| `POST /api/ingest` | 记录一条。JSON `{content, fileIds, capturedAt?}` 或 multipart `content` + `files` |
-| `POST /api/uploads` | 创建分片上传会话 `{filename, size, mimeType}` |
-| `HEAD /api/uploads/{id}` | 通过 `Upload-Offset` 响应头查询已接收字节数 |
+| `POST /api/ingest` | 记录一条。JSON `{content, fileIds, capturedAt?}` 或 multipart `content` + `files`。OSS 启用后 multipart 只接受图片 |
+| `POST /api/uploads` | 创建上传会话 `{filename, size, mimeType}`，根据配置和文件类型返回本地分片参数或 OSS 签名 |
+| `HEAD /api/uploads/{id}` | 通过 `Upload-Offset` 查询本地分片偏移或 OSS 已确认的字节数 |
 | `PATCH /api/uploads/{id}` | 追加分片，需要 `Upload-Offset` 请求头 |
 | `POST /api/uploads/{id}/complete` | 校验并提交文件，返回 `fileId` |
 | `DELETE /api/uploads/{id}` | 取消未完成的上传 |
+| `POST /api/uploads/{id}/renew` | 为进行中的 OSS 上传会话续签 |
 | `GET /api/documents?q=&limit=` | 列表与搜索（置顶在前，默认 100 条） |
 | `GET /api/documents?section=pinned&q=` | 全部置顶记录，按置顶时间倒序 |
 | `GET /api/documents?section=latest&q=&limit=20&before=` | 未置顶记录按最后修改时间倒序分页，返回 `{documents, nextCursor}`；把 `nextCursor` 作为 `before` 取下一页，为 `null` 时没有更多 |
@@ -124,13 +122,29 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `POST /api/status/acks` | 收到告警：`{ids: [...]}`（1–100 个告警 ID），重复提交无副作用，所有设备同步 |
 | `GET /health`、`GET /api/health/storage` | 健康检查（无需 Token） |
 
-网页先分片上传再调用 `POST /api/ingest`；脚本可直接用 multipart：
+本地图片可继续通过 multipart 上传。
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
-  -F content='会议纪要' -F files=@slides.pdf -F files=@photo.jpg \
+  -F content='会议纪要' -F files=@photo.jpg \
   https://memory.finishy1995.win/api/ingest
 ```
+
+启用 OSS 后，脚本和网页均使用同一套直传协议。
+
+1. POST `/api/uploads`，传文件名、字节数和 MIME。图片返回 `chunkSize`；非图片返回
+   `{uploadId, fileId, storageTier: "oss", received, total, upload: {url, method, headers}}`。
+   MIME 为 `image/*` 则按图片处理。漏传 MIME 或传通用二进制 MIME 时使用常见图片扩展名兜底。
+2. 原样保留签名 URL，使用返回的请求头把原始文件作为 PUT 请求体上传到 OSS。浏览器自动设置 `Content-Length`，
+   脚本可传上返回的长度。Memory Token 只用于调用 Memory。签名有效期 5 分钟。
+3. POST `/api/uploads/{uploadId}/complete`。成功后取 `file.id`，用 `Idempotency-Key` 和
+   `{content, fileIds}` POST `/api/ingest`。如果 PUT 响应丢失或签名过期，先调 complete。
+   返回 `409` 且 `code` 为 `oss_object_missing` 时，通过 renew 取新签名，对同一会话重新上传。会话过期后创建新会话。
+4. 下载走原来的 `/api/files/{id}/content`。对 OSS 附件，客户端跟随 `302` 直接下载文件。脚本跟随重定向时只向
+   Memory 发送认证头。
+
+OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续保留原文件名、MIME 和大小。
+历史文件行仍按本地文件读取，OSS 文件的 `sha256` 为 `null`。
 
 记录对外的 `id` 始终是 `rootId`，编辑后不变；每个版本另有 `versionId`、`version`，编辑过的记录带 `editedAt`。
 
@@ -229,8 +243,12 @@ skill 按主题和适用范围汇总已确认的样本，例如同一场景下 1
 | `HOT_ROOT` | `/data/hot/files` | 热层文件目录 |
 | `MAX_FILE_MB` | `100` | 单个文件上限 |
 | `MAX_FILES_PER_ENTRY` | `20` | 每条记录的文件数上限 |
-| `UPLOAD_SESSION_TTL_HOURS` | `24` | 过期上传会话和未挂载文件在启动和新建上传时清理 |
+| `UPLOAD_SESSION_TTL_HOURS` | `24` | 在启动及新建上传时清理过期会话、未挂载元数据和对应本地文件 |
 | `API_TOKENS` | 空 | 逗号分隔；为空时不鉴权（生产环境前面有 Cloudflare） |
+| `OSS_UPLOAD_MODE` | `legacy` | `legacy` 使用旧上传路径，`enabled` 启用非图片直传，`paused` 暂停签发新地址且仍支持图片上传及 OSS 下载 |
+| `MEMORY_OSS_BUCKET`、`MEMORY_OSS_REGION`、`MEMORY_OSS_ENDPOINT` | 空 | 附件主桶、区域如 `cn-hangzhou`、HTTPS 区域端点或绑定到桶的 HTTPS 域名 |
+| `MEMORY_OSS_CNAME` | `false` | `true` 时将端点作为桶的自定义域名使用 |
+| `MEMORY_OSS_ACCESS_KEY_ID`、`MEMORY_OSS_ACCESS_KEY_SECRET`、`MEMORY_OSS_SECURITY_TOKEN` | 空 | 附件专用凭据，只放私有配置。使用临时凭据时设置安全令牌 |
 | `ASSISTANT_API_TOKENS` | 空 | 逗号分隔的助手 Bearer 凭据；启用时须配置不同的 `API_TOKENS` |
 | `TIMEZONE` | `Asia/Shanghai` | 时间线按此时区划分日期 |
 | `HOT_DISK_MIN_FREE_MB` | `1024` | `/api/health/storage` 中 `lowSpace` 的阈值，也是首页“磁盘空间不足”告警的阈值 |
@@ -265,10 +283,11 @@ v51 的 `entries` 已在上线 v0.1.0 时一次性迁移到 `documents` / `files
    顺序固定为 `documents` → `files` → 其余集合按名称排序。导出后逐个解析 bson，`documents` 条数不能少于导出前的数量。
 2. `restic backup` 把 dump 目录、`/data/hot/files`、`/data/uploads`（不存在就跳过；排除 `.tmp`）做成一个加密
    snapshot，写入阿里云 OSS（S3 协议）。
-3. 校验：用 `restic ls` 确认运行开始前已挂到记录的每个文件（`files.hotPath`）和每个集合的 bson 都在 snapshot 里。
+3. 校验：根据本次导出的 `documents.bson` 检查所有版本引用的附件。用 `restic ls` 核对本地路径和每个集合的 BSON。
+   通过 HEAD 核对 OSS 副本的对象路径、长度和 ETag，副本暂缺时按 5、15、30 秒间隔重查，仍缺失时将本次备份记为失败。
 4. 每周日备份之后执行 `restic check`；每月第一个周日改为 `restic check --read-data-subset=5%`。
 
-为什么不用停写：文件先原子落盘，再写元数据（`app/filestore.py`、`app/services/ingest.py`），挂到记录的文件不会被删除，
+为什么不用停写：本地文件先原子落盘、OSS 文件先确认上传，再写记录，挂到记录的文件不会被删除，
 所以“先导出数据库、后扫描文件”最坏只会多出孤儿文件。mongodump 不是时间点快照：编辑正好发生在导出期间时，
 可能留下 `pending` 版本，应用启动时会自动补完；更罕见的“记录没有当前版本”由 `verify-restore` 报告。
 
@@ -285,7 +304,7 @@ v51 的 `entries` 已在上线 v0.1.0 时一次性迁移到 `documents` / `files
 | `error` | 失败原因（简体中文加上 restic/mongodump 原始信息） |
 | `includeDb`、`dump` | 是否导出数据库，以及各集合导出的文档数 |
 | `snapshotId`、`summary` | restic snapshot ID 与统计（`files_new`、`data_added`、`total_bytes_processed` 等） |
-| `checks` | 备份后校验：`attachedFiles`（核对过的已挂载文件数）、`listedPaths` |
+| `checks` | 备份后校验：`attachedFiles`（核对过的附件总数）、`ossFiles`（其中 OSS 附件数）、`listedPaths` |
 | `readDataSubset` | 仅 `check`：抽查比例，没有抽查时为 `null` |
 
 写不进数据库时，记录写到 `memory-backup-work` 卷里的 `last-run.json`，并且始终打印到容器日志。
@@ -300,6 +319,8 @@ v51 的 `entries` 已在上线 v0.1.0 时一次性迁移到 `documents` / `files
 | `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` | 必填 | OSS 备份 RAM 用户（无删除权限） |
 | `BACKUP_RESTIC_OPTIONS` | 空 | 追加给每个 restic 命令，OSS 需要 `-o s3.bucket-lookup=dns -o s3.region=oss-cn-hangzhou` |
 | `BACKUP_INCLUDE_DB` | `true` | 数据库改用托管服务、由服务商备份时设为 `false`，只备份文件 |
+| `BACKUP_OSS_BUCKET`、`BACKUP_OSS_REGION`、`BACKUP_OSS_ENDPOINT`、`BACKUP_OSS_CNAME` | 空 | OSS 附件副本的桶、区域、HTTPS 端点及自定义域名开关，与应用的配置格式相同 |
+| `BACKUP_OSS_ACCESS_KEY_ID`、`BACKUP_OSS_ACCESS_KEY_SECRET`、`BACKUP_OSS_SECURITY_TOKEN` | 空 | 用于校验附件副本的只读凭据，独立于 restic 凭据 |
 | `BACKUP_TIME` | `03:25` | 每日备份时间（按 `TIMEZONE`） |
 | `TIMEZONE` | `Asia/Shanghai` | |
 | `BACKUP_PATHS` | `/data/hot/files,/data/uploads` | 要备份的文件目录 |
@@ -313,18 +334,20 @@ v51 的 `entries` 已在上线 v0.1.0 时一次性迁移到 `documents` / `files
 python scripts/offsite_backup.py run            # 常驻调度（容器默认命令）
 python scripts/offsite_backup.py run --once     # 立即备份一次，失败时退出码为 1
 python scripts/offsite_backup.py check [--read-data]
-python scripts/offsite_backup.py verify-restore --hot-root <恢复出的 hot/files> --mongo-uri <恢复后的库>
+python scripts/offsite_backup.py verify-restore --hot-root <恢复出的 hot/files> --mongo-uri <恢复后的库> --expected-documents <dump.documents>
 ```
 
 镜像构建前先运行 `scripts/fetch_backup_tools.sh`，把固定版本的 restic、mongodump、mongorestore（amd64 与 arm64）
 下载到 `backup/bin/`（不提交，也不进入应用镜像）。构建时不会再下载这些工具，只用 apt 装 `libgssapi-krb5-2`，用 pip 装 pymongo。
-容器以只读根文件系统运行，`/data` 只读挂载，去掉了全部 capability，只保留 `DAC_READ_SEARCH`（用来读取应用的文件）。
+备份镜像也安装阿里云 OSS SDK，用于对象的 HEAD 校验。容器以只读根文件系统运行，`/data` 只读挂载，
+去掉了全部 capability，只保留 `DAC_READ_SEARCH`（用来读取应用的文件）。
 
 ### 部署前的本地备份
 
 `scripts/backup_memory.py` 在宿主机上运行：短暂停止应用，备份 `memory` 数据库（`memory.archive.gz`）和文件目录
 `hot/`、`uploads/`（`files.tar.gz`），写入 SHA256 清单后恢复应用。默认保留最近 7 天，位于 `backups/memory-daily/`
 （已被 git 和 Docker 忽略），可用 `--backup-dir` 或 `MEMORY_BACKUP_DIR` 修改。现在只在部署前手动运行，每日备份由上面的异地备份负责。
+OSS 对象字节由独立的跨区域副本保管。本地备份恢复时也需要能访问主桶或副本。
 
 ## 测试与验证
 
@@ -345,6 +368,9 @@ node -e 'const fs=require("fs"); const html=fs.readFileSync("static/index.html",
 这台 Mac 是生产主机。集成和浏览器测试必须使用单独的测试实例、端口、临时存储和测试凭据。
 `ISOLATED_TEST_MONGO_URI` 要指向独立的测试 MongoDB。运行前确认测试目标没有连接生产应用、数据库或数据卷，
 可能影响生产资源的测试放到独立机器上运行。
+真实 OSS 测试使用 `TEST_OSS_*`（与 `MEMORY_OSS_*` 同格式）和 `TEST_OSS_ISOLATED=1`，
+执行 `.venv/bin/pytest -m integration tests/test_oss_uploads.py`。它会写入真实的零字节文件和 100 MiB 文件，
+并尝试不同长度和重复 PUT。请使用独立的非生产桶和测试凭据，测试完成后由该测试桶的管理员清理测试对象。
 
 浏览器冒烟测试会写入数据，**只能对隔离的测试实例运行**：
 
@@ -356,6 +382,8 @@ BASE_URL=http://127.0.0.1:8016 PLAYWRIGHT_MODULE=/path/to/playwright node tests/
 快速拍照（Chromium 虚拟摄像头）和
 393 px 宽视口，不代表 iOS Safari 或 Android 真机。涉及界面时，另在 `393 × 852`、`432 × 960` 和 320 px
 宽视口检查：没有横向滚动，Safari 聚焦输入框不自动放大，刘海和底部手势区不遮挡内容。
+测试实例开启 OSS 直传时，把 `MEMORY_SMOKE_OSS_ORIGIN` 设为测试桶的 HTTPS 来源，脚本还会校验文件直传、
+确认请求丢失后刷新，以及复用已上传的对象。
 若测试实例配置了两类凭据，同时给测试进程提供 `MEMORY_SMOKE_OWNER_TOKEN` 和 `MEMORY_SMOKE_ASSISTANT_TOKEN`，
 还会验证助手写入图片文字和简写展开后的搜索，以及提问的提交回答、暂缓、跳过和手机视口。
 

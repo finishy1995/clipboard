@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .oss import OssConfig
+
 MB = 1024 * 1024
 
 
@@ -34,12 +36,19 @@ class Settings:
     backup_max_age_hours: int = 30
     api_token_hashes: frozenset[str] = field(default_factory=frozenset)
     assistant_token_hashes: frozenset[str] = field(default_factory=frozenset)
+    oss_upload_mode: str = 'legacy'
+    oss: OssConfig | None = None
 
     def __post_init__(self) -> None:
         if self.assistant_token_hashes and not self.api_token_hashes:
             raise ValueError('ASSISTANT_API_TOKENS 需要同时配置 API_TOKENS')
         if self.assistant_token_hashes & self.api_token_hashes:
             raise ValueError('ASSISTANT_API_TOKENS 和 API_TOKENS 必须使用不同的凭据')
+        if self.oss_upload_mode not in ('legacy', 'enabled', 'paused'):
+            raise ValueError('OSS_UPLOAD_MODE 必须为 legacy、enabled 或 paused')
+        if ((self.oss_upload_mode != 'legacy' and self.oss is None)
+                or (self.oss is not None and not self.api_token_hashes)):
+            raise ValueError('OSS 直传需要附件桶配置和 API_TOKENS')
 
     @classmethod
     def from_env(cls) -> 'Settings':
@@ -54,4 +63,6 @@ class Settings:
             backup_max_age_hours=_int('BACKUP_MAX_AGE_HOURS', 30),
             api_token_hashes=_token_hashes(os.environ.get('API_TOKENS', '')),
             assistant_token_hashes=_token_hashes(os.environ.get('ASSISTANT_API_TOKENS', '')),
+            oss_upload_mode=os.environ.get('OSS_UPLOAD_MODE', 'legacy'),
+            oss=OssConfig.from_env('MEMORY_OSS'),
         )
