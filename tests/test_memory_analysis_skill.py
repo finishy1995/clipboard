@@ -105,6 +105,47 @@ class MemorySkillTest(unittest.TestCase):
         self.assertEqual(skill.run(api, dry_run=False, codex_bin='unused'), 0)
         self.assertEqual(list(api.runs.values()), [True])
 
+    def test_marks_oss_only_records_and_excludes_remote_files_from_model(self):
+        remote = [
+            {'id': 'remote-pdf', 'name': 'remote.pdf', 'mimeType': 'application/pdf', 'sha256': None},
+            {'id': 'remote-image', 'name': 'remote.jpg', 'mimeType': 'image/jpeg', 'sha256': None},
+        ]
+        mixed = doc(1, image=True)
+        mixed['files'].extend(remote)
+        oss_only = dict(doc(2), content=' ', files=remote)
+        oss_with_text = dict(doc(3), files=remote)
+        api = FakeMemory({None: ([mixed, oss_only, oss_with_text], None)})
+
+        def analyze(codex, directory, records, attachments, profile):
+            self.assertEqual([row['versionId'] for row in records], ['v-1', 'v-3'])
+            self.assertEqual([file['name'] for file in records[0]['files']], ['sample.jpg'])
+            self.assertEqual(records[1]['files'], [])
+            self.assertEqual([Path(path).read_bytes() for path in attachments], [b'picture'])
+            return {row['versionId']: row for row in model_response(records)['results']}
+
+        with patch.object(api, 'request', wraps=api.request) as request, \
+                patch.object(skill, 'analyze', side_effect=analyze), \
+                patch.object(skill.shutil, 'which', return_value='/bin/codex'):
+            self.assertEqual(skill.run(api, dry_run=False, codex_bin='codex'), 0)
+            paths = [call.args[0] for call in request.call_args_list if call.kwargs.get('image')]
+
+        self.assertEqual(paths, ['/api/files/file-1/content'])
+        self.assertEqual(set(api.analyses), {1, 2, 3})
+        self.assertEqual(api.analyses[2], {'versionId': 'v-2', 'tags': [], 'aliases': [],
+                                           'description': '', 'images': []})
+        self.assertEqual(list(api.runs.values()), [True])
+
+    def test_oss_only_run_does_not_require_codex(self):
+        oss_only = dict(doc(1), content='', files=[
+            {'id': 'remote-pdf', 'name': 'remote.pdf', 'mimeType': 'application/pdf', 'sha256': None}])
+        api = FakeMemory({None: ([oss_only], None)})
+        with patch.object(skill.shutil, 'which') as which:
+            self.assertEqual(skill.run(api, dry_run=True, codex_bin='unused'), 0)
+            self.assertEqual(api.analyses, {})
+            self.assertEqual(skill.run(api, dry_run=False, codex_bin='unused'), 0)
+            which.assert_not_called()
+        self.assertEqual(api.analyses[1]['description'], '')
+
     def test_keeps_processing_after_failed_write_and_retries_without_duplicate_note(self):
         docs = [doc(i) for i in range(1, 13)]
         api = FakeMemory({None: (docs, None)})

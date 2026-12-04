@@ -108,6 +108,23 @@ def test_new_oss_uploads_require_owner_and_legacy_requests_cannot_bypass(oss_cli
     assert client.post('/api/ingest', files={'files': ('photo.png', b'png', 'image/png')}).status_code == 201
 
 
+def test_empty_analysis_marks_oss_only_record_as_analyzed(oss_client):
+    client, oss = oss_client
+    created = create_pdf(client)
+    oss.objects[f"attachments/{created['fileId']}"] = ObjectInfo(3, 'etag')
+    assert client.post(f"/api/uploads/{created['uploadId']}/complete").status_code == 200
+    saved = client.post('/api/ingest', json={'fileIds': [created['fileId']]}).json()['document']
+    feed = '/api/documents?section=all'
+    assert client.get(feed, headers=ASSISTANT).json()['documents'][0]['analyzed'] is False
+
+    path = f"/api/documents/{saved['id']}/analysis"
+    fields = {'versionId': saved['versionId'], 'tags': [], 'aliases': [], 'description': '', 'images': []}
+    assert client.put(path, headers=ASSISTANT, json=fields).status_code == 200
+    result = client.get(path, headers=ASSISTANT).json()['analysis']
+    assert {key: result[key] for key in fields} == fields
+    assert client.get(feed, headers=ASSISTANT).json()['documents'][0]['analyzed'] is True
+
+
 def test_renew_cancel_and_expire_leave_oss_objects_intact(oss_client, db):
     client, oss = oss_client
     created = create_pdf(client, 0)

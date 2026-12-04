@@ -54,8 +54,13 @@ def document_path(doc):
     return '/api/documents/' + quote(doc['id'], safe='')
 
 
+def local_files(doc):
+    # Memory exposes SHA-256 for local attachments and null for OSS objects.
+    return [file for file in doc['files'] if file.get('sha256')]
+
+
 def image_ids(doc):
-    return {file['id'] for file in doc['files'] if file['mimeType'] in IMAGE_EXTENSIONS}
+    return {file['id'] for file in local_files(doc) if file['mimeType'] in IMAGE_EXTENSIONS}
 
 
 class Memory:
@@ -238,14 +243,13 @@ def model_input(api, doc, directory, offset):
     metadata = {field: doc[field] for field in ('versionId', 'capturedAt', 'content')}
     metadata['files'] = []
     attachments = []
-    for file in doc['files']:
+    for file in local_files(doc):
         item = {field: file[field] for field in ('name', 'mimeType')}
         extension = IMAGE_EXTENSIONS.get(file['mimeType'])
         if extension:
             number = offset + len(attachments) + 1
             content = api.request('/api/files/' + quote(file['id'], safe='') + '/content', image=True)
-            if len(content) != file['size'] or (file['sha256']
-                    and hashlib.sha256(content).hexdigest() != file['sha256']):
+            if len(content) != file['size'] or hashlib.sha256(content).hexdigest() != file['sha256']:
                 raise RunError('附件校验失败')
             path = directory / f'image-{number}{extension}'
             path.write_bytes(content)
@@ -341,16 +345,24 @@ def error_reason(exc):
 RUN_ERRORS = (RunError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired)
 
 
-def process_batch(api, docs, codex, batch_number, profile):
+def process_batch(api, docs, resolve_codex, batch_number, profile):
     ready, records, attachments = [], [], []
     saved = skipped = failed = 0
     with tempfile.TemporaryDirectory(prefix='memory-analysis-') as temp:
         directory = Path(temp)
         for index, doc in enumerate(docs, 1):
             try:
+                if not doc['content'].strip() and not local_files(doc):
+                    empty = {'versionId': doc['versionId'], 'tags': [], 'aliases': [],
+                             'description': '', 'images': [], 'note': None, 'question': None}
+                    if api.save(doc, empty):
+                        saved += 1
+                    else:
+                        skipped += 1
+                    continue
                 record, images = model_input(api, doc, directory, len(attachments))
             except RUN_ERRORS as exc:
-                print(f'第 {batch_number} 批第 {index} 条读取失败（{error_reason(exc)}）', file=sys.stderr)
+                print(f'第 {batch_number} 批第 {index} 条读取或登记失败（{error_reason(exc)}）', file=sys.stderr)
                 failed += 1
                 continue
             ready.append((index, doc))
@@ -360,7 +372,7 @@ def process_batch(api, docs, codex, batch_number, profile):
         if not ready:
             return saved, skipped, failed
         try:
-            results = analyze(codex, directory, records, attachments, profile)
+            results = analyze(resolve_codex(), directory, records, attachments, profile)
         except RUN_ERRORS as exc:
             print(f'第 {batch_number} 批分析失败（{error_reason(exc)}）', file=sys.stderr)
             return saved, skipped, failed + len(ready)
@@ -411,7 +423,7 @@ def run(api, *, dry_run, codex_bin):
             pending += len(batch)
             print(f'第 {batches} 批，{len(batch)} 条', flush=True)
             if not dry_run:
-                new_saved, new_skipped, new_failed = process_batch(api, batch, resolve_codex(), batches, profile)
+                new_saved, new_skipped, new_failed = process_batch(api, batch, resolve_codex, batches, profile)
                 saved += new_saved
                 skipped += new_skipped
                 failed += new_failed
