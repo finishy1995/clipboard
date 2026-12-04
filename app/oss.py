@@ -96,8 +96,9 @@ class OssStore:
         return ObjectInfo(result.content_length, result.etag.strip('"'))
 
     def sign_download(self, key: str, name: str) -> str:
+        # OSS rejects response-content-type on GET with 0017-00000902.
         request = self.oss.GetObjectRequest(
-            bucket=self.config.bucket, key=key, response_content_type='application/octet-stream',
+            bucket=self.config.bucket, key=key,
             response_content_disposition=f"attachment; filename*=UTF-8''{quote(name, safe='')}",
             response_cache_control='private, no-store')
         try:

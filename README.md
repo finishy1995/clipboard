@@ -140,8 +140,8 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
 3. POST `/api/uploads/{uploadId}/complete`。成功后取 `file.id`，用 `Idempotency-Key` 和
    `{content, fileIds}` POST `/api/ingest`。如果 PUT 响应丢失或签名过期，先调 complete。
    返回 `409` 且 `code` 为 `oss_object_missing` 时，通过 renew 取新签名，对同一会话重新上传。会话过期后创建新会话。
-4. 下载走原来的 `/api/files/{id}/content`。对 OSS 附件，客户端跟随 `302` 直接下载文件。脚本跟随重定向时只向
-   Memory 发送认证头。
+4. 下载走原来的 `/api/files/{id}/content`。对 OSS 附件，客户端跟随 `302` 直接下载文件，按原文件名保存。
+   下载响应的 `Content-Type` 由 OSS 根据对象元数据返回。脚本跟随重定向时只向 Memory 发送认证头。
 
 OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续保留原文件名、MIME 和大小。
 历史文件行仍按本地文件读取，OSS 文件的 `sha256` 为 `null`。

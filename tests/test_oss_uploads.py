@@ -191,8 +191,15 @@ def test_sdk_signs_length_and_no_overwrite(monkeypatch):
         assert signed['headers']['Content-Length'] == str(size)
         assert signed['headers']['x-oss-forbid-overwrite'] == 'true'
     assert captured[0] != captured[1]
+
+
+def test_sdk_signs_download_with_supported_response_headers():
+    store = OssStore(CONFIG)
+    key = 'attachments/file_test'
     download = parse_qs(urlsplit(store.sign_download(key, '中文.pdf')).query)
+    assert 'response-content-type' not in download
     assert download['response-content-disposition'] == ["attachment; filename*=UTF-8''%E4%B8%AD%E6%96%87.pdf"]
+    assert download['response-cache-control'] == ['private, no-store']
 
 
 def test_sdk_head_handles_404_and_sanitizes_errors(monkeypatch):
