@@ -40,6 +40,13 @@ v0.6.0 启动时会为 `assistant_questions` 建索引，原记录无需迁移�
 `GET /api/assistant/answers` 与 `GET /api/assistant/profile`，用网页凭据核对待回答区。
 回滚应用时，暂停依赖新接口的 skill 或定时任务。
 
+生产 Mac 使用用户级 LaunchAgent `com.finishy.memory-analysis`，每天按本机时间 02:30 执行本机
+`memory-analysis` skill。运行摘要见 `~/.codex/memory-analysis.log`。后台任务从 Codex 的私有配置读取
+专用助手凭据，轮换时需同步更新这份配置。2026-12-04 已手动触发并确认成功退出。
+
+部署 v0.6.1 时，先更新服务，再同步本机 `memory-analysis` skill。新版本会创建 `analysis_runs` 的索引，
+每次正式执行由脚本登记结果。同步后可手动触发一次 LaunchAgent，再在“系统状态”页核对“记忆整理”的上次执行时间。
+
 ## 回滚
 
 1. 查看 `docker compose ps` 和 `docker compose logs clipboard`。

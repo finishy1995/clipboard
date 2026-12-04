@@ -6,7 +6,7 @@ import pytest
 from pymongo.errors import ServerSelectionTimeoutError
 
 from app.config import _token_hashes
-from app.core import new_id, utcnow
+from app.core import iso, new_id, utcnow
 
 MB = 1024 * 1024
 
@@ -37,7 +37,65 @@ def test_all_ok_without_backups(client):
     assert found['storage']['level'] == 'ok'
     assert found['backup']['level'] == 'unknown'
     assert found['backup-check']['level'] == 'unknown'
+    assert found['analysis']['level'] == 'unknown'
+    assert found['analysis']['at'] is None
     assert body['version'] and body['checkedAt'].endswith('Z')
+
+
+@pytest.mark.parametrize(('age', 'level'), [
+    (timedelta(days=2, milliseconds=-1), 'ok'),
+    (timedelta(days=2), 'warning'),
+    (timedelta(days=7, milliseconds=-1), 'warning'),
+    (timedelta(days=7), 'error'),
+])
+def test_analysis_status_uses_last_success_but_displays_last_execution(client, db, monkeypatch, age, level):
+    now = utcnow()
+    monkeypatch.setattr('app.services.status.utcnow', lambda: now)
+    db.analysis_runs.insert_many([
+        {'_id': 'success', 'ok': True, 'finishedAt': now - age},
+        {'_id': 'failed', 'ok': False, 'finishedAt': now},
+    ])
+    body = status(client)
+    analysis = checks(body)['analysis']
+    assert analysis['level'] == level
+    assert analysis['atLabel'] == '上次执行'
+    assert analysis['at'] == iso(now)
+    assert '上次执行失败' in analysis['summary']
+    assert body['alerts'] == []
+
+
+def test_analysis_status_ages_from_first_attempt_without_any_success(client, db):
+    now = utcnow()
+    db.analysis_runs.insert_many([
+        {'_id': 'first-failed', 'ok': False, 'finishedAt': now - timedelta(days=8)},
+        {'_id': 'last-failed', 'ok': False, 'finishedAt': now},
+    ])
+    analysis = checks(status(client))['analysis']
+    assert analysis['level'] == 'error'
+    assert analysis['at'] == iso(now)
+
+
+def test_analysis_runs_require_assistant_and_retries_preserve_timestamp(make_client, db, monkeypatch):
+    client = make_client(api_token_hashes=_token_hashes('owner'),
+                         assistant_token_hashes=_token_hashes('assistant'))
+    path = '/api/assistant/analysis-runs'
+    owner = {'Authorization': 'Bearer owner'}
+    assistant = {'Authorization': 'Bearer assistant', 'Idempotency-Key': 'analysis-run-1'}
+    assert client.post(path, json={'ok': True}).status_code == 401
+    assert client.post(path, headers=owner, json={'ok': True}).status_code == 403
+    assert client.post(path, headers=assistant, json={'ok': 'true'}).status_code == 400
+    assert client.post(path, headers={'Authorization': 'Bearer assistant'}, json={'ok': True}).status_code == 400
+    first = client.post(path, headers=assistant, json={'ok': True})
+    assert first.status_code == 200
+    assert first.json()['ok'] is True
+    next_day = utcnow() + timedelta(days=1)
+    monkeypatch.setattr('app.services.status.utcnow', lambda: next_day)
+    assert client.post(path, headers=assistant, json={'ok': True}).json() == first.json()
+    assert client.post(path, headers=assistant, json={'ok': False}).status_code == 409
+    assert db.analysis_runs.count_documents({}) == 1
+    check = checks(client.get('/api/status', headers=owner).json())['analysis']
+    assert check['at'] == first.json()['finishedAt']
+    assert check['level'] == 'ok'
 
 
 def test_recent_successful_backup_is_ok(client, db):

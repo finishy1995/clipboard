@@ -9,13 +9,13 @@ from __future__ import annotations
 import threading
 from datetime import datetime, timedelta
 
-from pymongo import DESCENDING
+from pymongo import ASCENDING, DESCENDING
 from pymongo.database import Database
-from pymongo.errors import PyMongoError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from .. import __version__
 from ..config import Settings
-from ..core import iso, require, utcnow
+from ..core import check_idempotency_key, iso, require, utcnow
 from ..filestore import FileStore
 
 ALERT_WINDOW = timedelta(days=30)
@@ -78,7 +78,8 @@ class StatusService:
         now = utcnow()
         alerts: list[dict] = []
         mongo = self._ping()
-        checks = [self._database(mongo, now), self._storage(now), *self._backups(mongo, now, alerts)]
+        checks = [self._database(mongo, now), self._storage(now), *self._backups(mongo, now, alerts),
+                  self._analysis(mongo, now)]
         try:
             if not mongo:
                 raise PyMongoError('ping failed')
@@ -94,6 +95,47 @@ class StatusService:
                 alerts += [_incident_alert({**i, '_id': i['id']}) for i in self.incidents]
         alerts.sort(key=lambda alert: alert['at'], reverse=True)
         return {'checkedAt': iso(now), 'version': __version__, 'checks': checks, 'alerts': alerts}
+
+    def record_analysis_run(self, ok: object, key: str | None) -> dict:
+        require(isinstance(ok, bool), 'ok 必须是布尔值')
+        run_id = check_idempotency_key(key)
+        require(run_id is not None, '需要 Idempotency-Key')
+        runs = self.db.analysis_runs
+        row = {'_id': run_id, 'ok': ok, 'finishedAt': utcnow()}
+        try:
+            runs.insert_one(row)
+        except DuplicateKeyError:
+            row = runs.find_one({'_id': run_id})
+            require(row is not None and row['ok'] == ok, '同一 Idempotency-Key 已记录不同的整理结果', 409)
+        return {'ok': row['ok'], 'finishedAt': iso(row['finishedAt'])}
+
+    def _analysis(self, mongo: bool, now: datetime) -> dict:
+        unknown = _check('analysis', '记忆整理', 'unknown', '数据库不可用，无法读取整理记录')
+        if not mongo:
+            return unknown
+        runs = self.db.analysis_runs
+        newest = [('finishedAt', DESCENDING)]
+        try:
+            latest = runs.find_one(sort=newest)
+            if latest is None:
+                return _check('analysis', '记忆整理', 'unknown', '还没有整理执行记录')
+            last_ok = latest if latest['ok'] else runs.find_one({'ok': True}, sort=newest)
+            reference = last_ok or runs.find_one(sort=[('finishedAt', ASCENDING)])
+        except PyMongoError:
+            return unknown
+
+        age = now - reference['finishedAt']
+        if age >= timedelta(days=7):
+            level, summary = 'error', '已满 7 天未成功整理'
+        elif age >= timedelta(days=2):
+            level, summary = 'warning', '已满 2 天未成功整理'
+        elif last_ok is None:
+            level, summary = 'unknown', '还没有成功整理'
+        else:
+            level, summary = 'ok', '最近两天内有成功整理'
+        if not latest['ok']:
+            summary += '，上次执行失败'
+        return _check('analysis', '记忆整理', level, summary, latest['finishedAt'], '上次执行')
 
     def acknowledge(self, ids: object) -> int:
         require(isinstance(ids, list) and 0 < len(ids) <= MAX_ACK_IDS, f'ids 必须是 1 到 {MAX_ACK_IDS} 个告警 ID')

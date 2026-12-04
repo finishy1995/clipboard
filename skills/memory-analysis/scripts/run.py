@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from uuid import uuid4
 
 BATCH_SIZE = 10
 IMAGE_EXTENSIONS = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp'}
@@ -417,6 +418,13 @@ def run(api, *, dry_run, codex_bin):
     except RUN_ERRORS as exc:
         print(f'本轮中断（{error_reason(exc)}）', file=sys.stderr)
         failed += 1
+
+    if not dry_run:
+        try:
+            api.request('/api/assistant/analysis-runs', 'POST', {'ok': failed == 0}, key=uuid4().hex)
+        except RUN_ERRORS as exc:
+            print(f'记录整理执行结果失败（{error_reason(exc)}）', file=sys.stderr)
+            failed += 1
 
     print(f'待整理 {pending} 条，共 {batches} 批' if dry_run else
           f'共 {batches} 批，待整理 {pending} 条，完成 {saved} 条，已整理跳过 {skipped} 条，'

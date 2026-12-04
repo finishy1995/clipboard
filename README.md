@@ -30,7 +30,8 @@
 - 记录不可删除；可变状态只有置顶和版本切换。未完成的上传和未挂到记录的文件 24 小时后清理。
 - 首页右上角的状态按钮只在打开页面、记忆列表加载后异步读取一次 `/api/status`，之后不轮询，要更新就点进子页面按“重新检查”。
   一切正常时显示绿色“服务器在线”；有未处理的告警时，警告显示橙色、严重显示红色，并显示告警标题或条数。点开进入全屏的
-  “系统状态”页，可以看到告警（发生时间、是否已恢复）以及数据库、文件存储、异地备份、备份完整性检查的当前状态。
+  “系统状态”页，可以看到告警（发生时间、是否已恢复）以及数据库、文件存储、异地备份、备份完整性检查和记忆整理的当前状态。
+  “记忆整理”显示上次执行时间，满 2 天未成功整理时显示黄色，满 7 天时显示红色。
   只有点了“收到”（或“全部收到”）才会变回绿色，问题已经自行恢复也一样。“收到”保存在服务端，所有设备同步，
   其他设备在下次打开页面或“重新检查”后变绿。页面请求失败时显示红色“服务器未连接”，这是实时状态，不记告警。
 - PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存用户内容。
@@ -65,7 +66,7 @@
 数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）、`backup_runs`（备份运行记录，只追加）、
 `status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）、
 `document_analysis`（每个版本的可搜索整理字段）、`document_analysis_notes`（只追加的思考）、
-`assistant_questions`（整理提问、回答状态及助手私有学习证据）；
+`assistant_questions`（整理提问、回答状态及助手私有学习证据）、`analysis_runs`（整理执行结果，只追加）；
 文件字节只存在数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
 v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 
@@ -112,6 +113,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/assistant/answers?before=` | 助手读取已回答但尚未消化的项目，返回 `{answers, nextCursor}` |
 | `PUT /api/assistant/answers/{id}/result` | 助手写入回答对应的整理更新和私有学习证据 |
 | `GET /api/assistant/profile?before=` | 助手读取分页学习证据，返回 `{evidence, nextCursor}` |
+| `POST /api/assistant/analysis-runs` | 整理助手提交 `{ok: true/false}`，需带 `Idempotency-Key`，返回 `{ok, finishedAt}`。同一 key 重试保留首次时间，结果不同时返回 409 |
 | `POST /api/documents/{id}/versions` | 编辑：`{content, baseVersionId}`，可带 `Idempotency-Key`。生成新版本返回 201；文字没变或重放返回 200；`baseVersionId` 已不是当前版本返回 409 |
 | `GET /api/documents/{id}/versions` | 全部版本，最新在前，带 `current`、`restoredFromVersion` |
 | `POST /api/documents/{id}/versions/{versionId}/restore` | 回滚：`{baseVersionId}`，用该版本的文字生成新版本 |
@@ -137,8 +139,10 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
 
 `GET /api/status` 始终返回 200，返回 `{checkedAt, version, checks, alerts}`：
 
-- `checks`：`database`、`storage`、`backup`、`backup-check` 四项，每项有 `level`（`ok`／`unknown`／`warning`／`error`）、
+- `checks`：`database`、`storage`、`backup`、`backup-check`、`analysis` 五项，每项有 `level`（`ok`／`unknown`／`warning`／`error`）、
   `summary` 和可选的 `at`、`atLabel`。磁盘剩余低于 `HOT_DISK_MIN_FREE_MB` 为警告；还没有任何 `backup_runs` 时备份为 `unknown`，不告警。
+  `analysis` 的时间来自最近一次执行，状态按最近成功执行的时间计算，满 48 小时为 `warning`，满 168 小时为 `error`。
+  有执行记录但没有成功时，从首次执行算起，满 48 小时前显示 `unknown`。尚无执行记录时显示 `unknown`。
 - `alerts`：最近 30 天内还没收到的告警（仍未恢复的不受 30 天限制），每条有稳定的 `id`、`level`、`title`、`detail`、`at`、
   `resolvedAt`（未恢复时为 `null`）。来源有三种：
   1. `backup_runs` 中失败的备份或检查（`id` 就是运行记录的 `_id`），之后有成功的运行时带 `resolvedAt`；
@@ -198,7 +202,8 @@ python3 skills/memory-analysis/scripts/run.py --env-file .secrets/memory.env --d
 
 移除 `--dry-run` 执行整理。脚本默认访问本机 `127.0.0.1:8016`，用已登录的 Codex CLI 分析正文和图片，
 以助手凭据提交整理字段并回读校验。计划任务可用绝对路径调用脚本、私有配置和 `--codex-bin`，
-以退出状态和汇总日志检查结果。编辑生成的新版本会再次进入待整理列表。
+以退出状态和汇总日志检查结果。正式运行结束时会登记执行结果，待整理为 0 条也算成功；预览不会登记。
+编辑生成的新版本会再次进入待整理列表。
 
 ### 整理提问与私有笔记
 

@@ -29,6 +29,7 @@ class FakeMemory(skill.Memory):
         self.pages = pages
         self.analyses = {}
         self.notes = {}
+        self.runs = {}
         self.rejected = set()
         self.changed = set()
 
@@ -38,6 +39,9 @@ class FakeMemory(skill.Memory):
             return {'evidence': [], 'nextCursor': None}
         if url.path == '/api/assistant/answers':
             return {'answers': [], 'nextCursor': None}
+        if url.path == '/api/assistant/analysis-runs':
+            self.runs[key] = payload['ok']
+            return {'ok': payload['ok']}
         if url.path == '/api/documents':
             cursor = parse_qs(url.query).get('before', [None])[0]
             docs, next_cursor = self.pages[cursor]
@@ -87,12 +91,19 @@ class MemorySkillTest(unittest.TestCase):
                 patch.object(skill.subprocess, 'run', side_effect=run_model):
             self.assertEqual(skill.run(api, dry_run=True, codex_bin='unused'), 0)
             self.assertEqual(calls, [])
+            self.assertEqual(api.runs, {})
             self.assertEqual(skill.run(api, dry_run=False, codex_bin='codex'), 0)
 
         self.assertEqual(calls, [10, 10, 10])
         self.assertEqual(set(api.analyses), set(range(33)) - {0, 9, 32})
         self.assertEqual(api.analyses[2]['images'][0]['ocrText'], '样例')
         self.assertEqual(len(api.notes), 1)
+        self.assertEqual(list(api.runs.values()), [True])
+
+    def test_reports_success_when_there_is_nothing_to_analyze(self):
+        api = FakeMemory({None: ([], None)})
+        self.assertEqual(skill.run(api, dry_run=False, codex_bin='unused'), 0)
+        self.assertEqual(list(api.runs.values()), [True])
 
     def test_keeps_processing_after_failed_write_and_retries_without_duplicate_note(self):
         docs = [doc(i) for i in range(1, 13)]
@@ -108,6 +119,7 @@ class MemorySkillTest(unittest.TestCase):
             self.assertEqual(skill.run(api, dry_run=False, codex_bin='codex'), 1)
             self.assertEqual(set(api.analyses), set(range(1, 13)) - {2, 3})
             self.assertEqual(len(api.notes), 1)
+            self.assertEqual(list(api.runs.values()), [False])
             api.rejected.clear()
             api.changed.clear()
             api.pages[None] = ([dict(row, analyzed=i in api.analyses)
@@ -115,6 +127,7 @@ class MemorySkillTest(unittest.TestCase):
             self.assertEqual(skill.run(api, dry_run=False, codex_bin='codex'), 0)
         self.assertEqual(set(api.analyses), set(range(1, 13)))
         self.assertEqual(len(api.notes), 1)
+        self.assertEqual(list(api.runs.values()), [False, True])
 
     def test_refuses_write_if_model_leaves_an_image_out(self):
         with self.assertRaises(skill.RunError):

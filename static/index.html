@@ -1335,6 +1335,7 @@
       .status-pill.warning { background: rgba(255, 149, 0, 0.18); color: #8f5200; font-weight: 650; }
       .status-pill.error { background: rgba(255, 59, 48, 0.14); color: #c4271d; font-weight: 650; }
       .status-dot.warning, .status-pill.warning .status-dot { background: #ff9500; box-shadow: 0 0 0 4px rgba(255, 149, 0, 0.2); }
+      .status-row[data-check="analysis"] .status-dot.warning { background: #ffcc00; box-shadow: 0 0 0 4px rgba(255, 204, 0, 0.2); }
       .status-dot.error, .status-pill.error .status-dot { background: #ff3b30; box-shadow: 0 0 0 4px rgba(255, 59, 48, 0.16); }
       .status-dot.unknown { background: #aeb4bd; box-shadow: 0 0 0 4px rgba(142, 148, 158, 0.16); }
       .status-header-action { margin-left: auto; }
@@ -2037,7 +2038,9 @@
         else if (statusReport) list.append(statusRow("ok", "服务器", "在线"));
         else list.append(statusRow("unknown", "服务器", statusRequest ? "正在检查……" : "还没有检查"));
         for (const check of statusReport?.checks || []) {
-          list.append(statusRow(check.level, check.label, check.summary, check.at, check.atLabel));
+          const row = statusRow(check.level, check.label, check.summary, check.at, check.atLabel);
+          row.dataset.check = check.key;
+          list.append(row);
         }
         nodes.push(checksTitle, list);
 

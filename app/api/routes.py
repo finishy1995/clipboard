@@ -188,6 +188,13 @@ async def append_analysis_note(doc_id: str, request: Request):
     return JSONResponse({'note': note}, status_code=201 if created else 200)
 
 
+@assistant_router.post('/analysis-runs', summary='记录一次整理执行结果')
+async def record_analysis_run(request: Request):
+    payload = await read_json(request)
+    return await run_in_threadpool(request.app.state.status.record_analysis_run, payload.get('ok'),
+                                   request.headers.get('idempotency-key'))
+
+
 # ===== 整理提问与反馈 =====
 
 def feedback_response(body: dict) -> JSONResponse:

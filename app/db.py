@@ -56,3 +56,5 @@ def ensure_indexes(db: Database) -> None:
     _index(db.document_analysis_notes, 'analysis_notes_version', [('versionId', ASCENDING), ('_id', DESCENDING)])
     _index(db.assistant_questions, 'question_version', [('versionId', ASCENDING)], unique=True)
     _index(db.assistant_questions, 'question_status', [('status', ASCENDING), ('_id', DESCENDING)])
+    _index(db.analysis_runs, 'analysis_run_time', [('finishedAt', DESCENDING)])
+    _index(db.analysis_runs, 'successful_analysis_run_time', [('ok', ASCENDING), ('finishedAt', DESCENDING)])
