@@ -1,309 +1,500 @@
-// Browser smoke test for the MVP web UI.
-// Usage: BASE_URL=http://127.0.0.1:8099 PLAYWRIGHT_MODULE=/path/to/playwright node tests/browser_smoke_test.cjs
-// The target server must use an isolated test database.
+// Writes records. Run only against the isolated fixture described in README.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
-
-const BASE_URL = process.env.BASE_URL || 'http://127.0.0.1:8099';
-const SHOTS = process.env.SCREENSHOT_DIR || '';
-const OWNER_TOKEN = process.env.MEMORY_SMOKE_OWNER_TOKEN;
-const ASSISTANT_TOKEN = process.env.MEMORY_SMOKE_ASSISTANT_TOKEN;
-const OSS_ORIGIN = process.env.MEMORY_SMOKE_OSS_ORIGIN;
+const BASE = process.env.BASE_URL;
+const FIXTURE = process.env.MEMORY_SMOKE_FIXTURE_DIR;
+const OWNER = process.env.MEMORY_SMOKE_OWNER_TOKEN;
+const ASSISTANT = process.env.MEMORY_SMOKE_ASSISTANT_TOKEN;
+const SHOTS = process.env.SCREENSHOT_DIR;
+const OSS_ONLY = process.env.MEMORY_SMOKE_OSS_ONLY === '1';
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==',
   'base64');
 
-async function run() {
-  const browser = await chromium.launch({
-    channel: process.env.PLAYWRIGHT_CHANNEL || undefined,
-    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
+assert.ok(BASE && FIXTURE && OWNER && ASSISTANT, 'Set the isolated URL, fixture directory and test credentials');
+assert.ok(['127.0.0.1', 'localhost'].includes(new URL(BASE).hostname), 'Use a loopback-only fixture');
+assert.equal(fs.readFileSync(path.join(FIXTURE, 'shell-version'), 'utf8').trim(), 'current');
+
+const file = (name, mimeType, buffer) => ({ name, mimeType, buffer });
+const shellMode = mode => fs.writeFileSync(path.join(FIXTURE, 'shell-version'), mode);
+
+async function api(context, endpoint, { method = 'GET', assistant = false, data } = {}) {
+  const response = await context.request.fetch(BASE + endpoint, {
+    method, data, headers: { Authorization: `Bearer ${assistant ? ASSISTANT : OWNER}` },
   });
-  const context = await browser.newContext({ viewport: { width: 1200, height: 900 }, permissions: ['camera'] });
-  if (OWNER_TOKEN) {
-    await context.addInitScript(token => localStorage.setItem('memory-api-token', token), OWNER_TOKEN);
-    await context.addCookies([{ name: 'memory_token', value: OWNER_TOKEN, url: BASE_URL }]);
-  }
+  assert.ok(response.ok(), `${method} ${endpoint}: ${response.status()} ${await response.text()}`);
+  return response.json();
+}
+
+async function prepare(browser, viewport = { width: 1200, height: 900 }) {
+  const context = await browser.newContext({ viewport, permissions: ['camera'], timezoneId: 'America/Los_Angeles' });
+  const health = await context.request.get(BASE + '/health');
+  assert.equal(health.headers()['x-memory-browser-fixture'], fs.readFileSync(path.join(FIXTURE, 'fixture-id'), 'utf8'),
+    'Browser writes must target the fixture in MEMORY_SMOKE_FIXTURE_DIR');
+  await context.addInitScript(token => localStorage.setItem('memory-api-token', token), OWNER);
+  await context.addCookies([{ name: 'memory_token', value: OWNER, url: BASE }]);
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
-
-  await page.goto(BASE_URL);
-  await page.waitForSelector('#latest-history .empty, #latest-history .entry');
-  const historyEntries = '.entry:not(.target-entry)';
-  const initial = await page.locator(historyEntries).count();
-  const entriesAre = n => page.waitForFunction(([selector, count]) => document.querySelectorAll(selector).length === count,
-    [historyEntries, initial + n]);
-  const report = `report-${Date.now()}.pdf`;
-
-  // Text + two files (one large enough to need several chunks) become a single entry.
-  await page.fill('#content', '第一条：文字和文件');
-  const big = Buffer.alloc(2500 * 1024, 7);
-  await page.setInputFiles('#file-input', [
-    { name: 'photo.png', mimeType: 'image/png', buffer: PNG },
-    { name: report, mimeType: 'application/pdf', buffer: big },
-  ]);
-  assert.equal(await page.locator('.draft-file').count(), 2);
-  await page.click('#save-button');
-  await entriesAre(1);
-  const first = page.locator('.entry', { hasText: report });
-  await first.locator('.image-tile img').waitFor();
-  assert.match(await first.locator('pre').innerText(), /第一条/);
-  assert.equal(await first.locator('.attachment-card .file-name').innerText(), report);
-  assert.equal(await page.locator('.draft-file').count(), 0);
-  assert.equal(await page.inputValue('#content'), '');
-  const imgOk = await first.locator('.image-tile img').evaluate(img => img.complete && img.naturalWidth === 2);
-  assert.ok(imgOk, 'thumbnail loads from /api/files');
-  if (SHOTS) await page.screenshot({ path: `${SHOTS}/desktop.png`, fullPage: true });
-
-  // Image viewer opens from the file block.
-  await first.locator('.image-tile button').click();
-  await page.waitForSelector('#image-viewer[open]');
-  await page.click('#image-viewer-close');
-
-  // Diary template fills the text block and the save button works with Ctrl+Enter.
-  await page.click('#diary-button');
-  assert.match(await page.inputValue('#content'), /^# 日记｜\d{4}-\d{2}-\d{2} 周./);
-  await page.focus('#content');
-  await page.keyboard.press('Control+Enter');
-  await entriesAre(2);
-  assert.equal(await page.locator('.entry pre', { hasText: /^# 日记/ }).count() > 0, true);
-
-  // Pin the text+files entry; it moves to the top.
-  const target = first;
-  await target.getByRole('button', { name: '置顶这条记忆' }).click();
-  await target.getByRole('button', { name: '取消置顶这条记忆' }).waitFor();
-  assert.match(await page.locator(historyEntries).first().innerText(), new RegExp(report));
-
-  // Search covers file names and highlights matches.
-  await page.fill('#memory-search', report);
-  await page.waitForFunction(selector => document.querySelectorAll(selector).length === 1, historyEntries);
-  assert.equal(await page.locator('.search-highlight').first().innerText(), report);
-  await page.click('#clear-search');
-  await entriesAre(2);
-
-  if (ASSISTANT_TOKEN) {
-    const headers = { Authorization: `Bearer ${ASSISTANT_TOKEN}` };
-    const match = await context.request.get(`${BASE_URL}/api/documents`, { headers, params: { q: report } });
-    assert.equal(match.status(), 200);
-    const [record] = (await match.json()).documents;
-    const image = record.files.find(file => file.name === 'photo.png');
-    const suffix = Date.now();
-    const terms = [`房间号${suffix}`, `截图店名${suffix}`, `蓝色招牌${suffix}`];
-    const saved = await context.request.put(`${BASE_URL}/api/documents/${record.id}/analysis`, {
-      headers,
-      data: { versionId: record.versionId, aliases: [terms[0]],
-        images: [{ fileId: image.id, ocrText: terms[1], description: terms[2] }] },
-    });
-    assert.equal(saved.status(), 200, await saved.text());
-    for (const term of terms) {
-      const result = page.waitForResponse(response => {
-        const url = new URL(response.url());
-        return url.pathname === '/api/documents' && url.searchParams.get('q') === term
-          && url.searchParams.get('section') === 'pinned';
-      });
-      await page.fill('#memory-search', term);
-      assert.equal((await result).status(), 200);
-      await page.waitForFunction(([selector, id]) => {
-        const entries = document.querySelectorAll(selector);
-        return entries.length === 1 && entries[0].dataset.entryId === id;
-      }, [historyEntries, record.id]);
-      await page.click('#clear-search');
-      await entriesAre(2);
-    }
-  }
-
-  // Quick camera captures a frame and saves it immediately.
-  await page.click('#quick-camera');
-  await page.waitForFunction(() => document.querySelector('#camera-preview').videoWidth > 0);
-  await page.click('#capture-camera');
-  await entriesAre(3);
-  const photo = page.locator('.entry', { hasText: 'quick-photo-' }).first();
-  assert.match(await photo.locator('.image-tile .file-name').innerText(), /^quick-photo-\d+\.jpg$/);
-
-  // Large images are compressed to a 1280 px JPEG unless the image's “原图” box is checked.
-  const addNoiseImage = name => page.evaluate(async fileName => {
-    const canvas = Object.assign(document.createElement('canvas'), { width: 1600, height: 1200 });
-    const context = canvas.getContext('2d');
-    const pixels = context.createImageData(canvas.width, canvas.height);
-    let seed = 2463534242;
-    for (let i = 0; i < pixels.data.length; i += 1) {
-      seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
-      pixels.data[i] = seed & 255;
-    }
-    for (let i = 3; i < pixels.data.length; i += 4) pixels.data[i] = 255;
-    context.putImageData(pixels, 0, 0);
-    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-    const transfer = new DataTransfer();
-    transfer.items.add(new File([blob], fileName, { type: 'image/png' }));
-    const input = document.querySelector('#file-input');
-    input.files = transfer.files;
-    input.dispatchEvent(new Event('change'));
-    return blob.size;
-  }, name);
-  const tileWidth = entry => entry.locator('.image-tile img').evaluate(img =>
-    img.complete && img.naturalWidth ? img.naturalWidth
-      : new Promise(resolve => img.addEventListener('load', () => resolve(img.naturalWidth), { once: true })));
-
-  const compressedName = `compress-${Date.now()}`;
-  const pngSize = await addNoiseImage(`${compressedName}.png`);
-  await page.waitForFunction(() => document.querySelector('.draft-file .file-size').textContent.includes('→'));
-  await page.click('#save-button');
-  await entriesAre(4);
-  const compressed = page.locator('.entry', { hasText: compressedName }).first();
-  assert.equal(await compressed.locator('.image-tile .file-name').innerText(), `${compressedName}.jpg`);
-  assert.equal(await tileWidth(compressed), 1280);
-
-  const originalName = `original-${Date.now()}`;
-  await addNoiseImage(`${originalName}.png`);
-  await page.locator('.draft-file .original-toggle input').check();
-  await page.click('#save-button');
-  await entriesAre(5);
-  const original = page.locator('.entry', { hasText: originalName }).first();
-  assert.equal(await original.locator('.image-tile .file-name').innerText(), `${originalName}.png`);
-  assert.equal(await tileWidth(original), 1600);
-  assert.ok(pngSize > 1024 * 1024, 'test image spans several chunks');
-
-  // An upload interrupted mid-way survives a reload and resumes from the server's offset.
-  const resumeName = `resume-${Date.now()}.png`;
-  let patches = 0;
-  const cutAfterFirstChunk = route => (route.request().method() === 'PATCH' && ++patches > 1
-    ? route.abort('internetdisconnected') : route.continue());
-  await page.route('**/api/uploads/*', cutAfterFirstChunk);
-  await page.fill('#content', '断点续传');
-  const resumeSize = await addNoiseImage(resumeName);
-  await page.locator('.draft-file .original-toggle input').check();
-  await page.click('#save-button');
-  await page.waitForSelector('.toast.error.show', { timeout: 60000 });
-  await page.unroute('**/api/uploads/*', cutAfterFirstChunk);
-  await page.reload();
-  await page.waitForSelector('.draft-file');
-  assert.equal(await page.inputValue('#content'), '断点续传');
-  let resumedPatches = 0;
-  page.on('request', req => { if (req.method() === 'PATCH' && req.url().includes('/api/uploads/')) resumedPatches += 1; });
-  await page.click('#save-button');
-  await entriesAre(6);
-  assert.equal(resumedPatches, Math.ceil(resumeSize / (1024 * 1024)) - 1,
-    'only the remaining chunks are sent after reload');
-  assert.equal(await page.locator('.draft-file').count(), 0);
-
-  if (OSS_ORIGIN) {
-    // Lose the completion request after the OSS PUT, then resume the same draft.
-    const ossName = `oss-resume-${Date.now()}.pdf`;
-    let puts = 0;
-    const seen = req => { if (req.method() === 'PUT' && new URL(req.url()).origin === OSS_ORIGIN) puts += 1; };
-    page.on('request', seen);
-    const cutCompletion = route => route.request().method() === 'POST'
-      ? route.abort('internetdisconnected') : route.continue();
-    await page.route('**/api/uploads/*/complete', cutCompletion);
-    await page.setInputFiles('#file-input', [{ name: ossName, mimeType: 'application/pdf', buffer: Buffer.from('pdf') }]);
-    await page.click('#save-button');
-    await page.waitForSelector('.toast.error.show');
-    assert.equal(puts, 1, 'file went directly to OSS');
-    await page.unroute('**/api/uploads/*/complete', cutCompletion);
-    await page.reload();
-    await page.waitForSelector('.draft-file');
-    await page.click('#save-button');
-    await page.locator('.entry', { hasText: ossName }).waitFor();
-    assert.equal(puts, 1, 'reload confirms the existing object without sending its bytes again');
-    assert.equal(await page.locator('.draft-file').count(), 0);
-    page.off('request', seen);
-  }
-  const expectedNetworkError = /Failed to load resource|ERR_INTERNET_DISCONNECTED/;
-  errors.splice(0, errors.length, ...errors.filter(message => !expectedNetworkError.test(message)));
-
-  // Unpin so reruns start from the same order.
-  await target.getByRole('button', { name: '取消置顶这条记忆' }).click();
-  await target.getByRole('button', { name: '置顶这条记忆' }).waitFor();
-
-  // Mobile layout has no horizontal scroll.
-  await page.setViewportSize({ width: 393, height: 852 });
-  if (OWNER_TOKEN && ASSISTANT_TOKEN) {
-    const owner = { Authorization: `Bearer ${OWNER_TOKEN}` };
-    const assistant = { Authorization: `Bearer ${ASSISTANT_TOKEN}` };
-    const firstQuestion = '这串数字记录的是什么？';
-    const secondQuestion = '这条速记需要解释吗？';
-    for (const [question, options] of [[firstQuestion, ['房间号', '订单号', '日期', '其他']], [secondQuestion, []]]) {
-      const record = await context.request.post(`${BASE_URL}/api/ingest`, {
-        headers: owner, data: { content: question },
-      });
-      assert.equal(record.status(), 201, await record.text());
-      const doc = (await record.json()).document;
-      const created = await context.request.post(`${BASE_URL}/api/assistant/questions`, {
-        headers: assistant, data: { documentId: doc.id, versionId: doc.versionId, question, options },
-      });
-      assert.equal(created.status(), 200, await created.text());
-    }
-
-    await page.reload();
-    const firstCard = page.locator('.question-card', { hasText: firstQuestion });
-    const secondCard = page.locator('.question-card', { hasText: secondQuestion });
-    await firstCard.locator('summary').click();
-    await firstCard.getByRole('button', { name: '稍后再答' }).click();
-    await firstCard.waitFor({ state: 'detached' });
-    await secondCard.locator('summary').click();
-    await secondCard.getByRole('button', { name: '跳过', exact: true }).click();
-    await secondCard.waitFor({ state: 'detached' });
-
-    await page.reload();
-    await firstCard.locator('summary').click();
-    await page.setViewportSize({ width: 320, height: 852 });
-    assert.equal(await firstCard.locator('select option').count(), 5);
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
-    await firstCard.getByLabel('可选回答').selectOption('房间号');
-    await firstCard.getByLabel('自由输入回答').fill('是酒店房间号');
-    await firstCard.getByRole('button', { name: '提交回答' }).click();
-    await firstCard.waitFor({ state: 'detached' });
-    await page.reload();
-    await page.waitForSelector('#latest-history .empty, #latest-history .entry');
-    assert.equal(await page.locator('.question-card').count(), 0);
-    const pending = await context.request.get(`${BASE_URL}/api/assistant/answers`, { headers: assistant });
-    const answer = (await pending.json()).answers.find(item => item.question === firstQuestion);
-    assert.deepEqual(answer.answer, { text: '是酒店房间号', option: '房间号' });
-    assert.ok(!(await context.request.get(`${BASE_URL}/api/questions`, { headers: owner }).then(r => r.json()))
-      .questions.some(item => item.question === firstQuestion || item.question === secondQuestion));
-    await page.setViewportSize({ width: 393, height: 852 });
-
-    const calendar = await context.request.get(`${BASE_URL}/api/target-timeline`, { headers: owner });
-    assert.equal(calendar.status(), 200);
-    const { today } = await calendar.json();
-    const planned = `夜间整理的酒店记录 ${Date.now()}`;
-    const saved = await context.request.post(`${BASE_URL}/api/ingest`, { headers: owner, data: { content: planned } });
-    assert.equal(saved.status(), 201, await saved.text());
-    const doc = (await saved.json()).document;
-    const scheduled = await context.request.put(`${BASE_URL}/api/documents/${doc.id}/target-time`, {
-      headers: assistant, data: { versionId: doc.versionId, targetTime: { precision: 'hour', value: `${today}T20` } },
-    });
-    assert.equal(scheduled.status(), 200, await scheduled.text());
-
-    await page.reload();
-    const goal = page.locator('.target-entry', { hasText: planned });
-    await goal.waitFor();
-    assert.equal(await goal.locator('.target-badge').textContent(), `${today} 20:00`);
-    assert.equal(await page.inputValue('#target-date'), today);
-    await page.click('#target-next');
-    await goal.waitFor({ state: 'detached' });
-    await page.waitForSelector('#target-history .empty');
-    await page.click('#target-prev');
-    await goal.waitFor();
-    await page.fill('#target-date', '2030-01-01');
-    await goal.waitFor({ state: 'detached' });
-    await page.waitForSelector('#target-history .empty');
-    await page.click('#target-today');
-    await goal.waitFor();
-    for (const width of [320, 393, 432]) {
-      await page.setViewportSize({ width, height: 852 });
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
-    }
-    await page.setViewportSize({ width: 393, height: 852 });
-  }
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
-  assert.equal(overflow, false);
-  if (SHOTS) await page.screenshot({ path: `${SHOTS}/mobile.png`, fullPage: true });
-
-  assert.deepEqual(errors, []);
-  await browser.close();
-  console.log('browser smoke test OK');
+  return { context, page, errors };
 }
 
-run().catch(error => { console.error(error); process.exit(1); });
+const nav = (page, label) => page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: label, exact: true });
+const button = (page, name) => page.getByRole('button', { name, exact: true });
+const heading = (page, name) => page.getByRole('heading', { name, exact: true });
+const editor = page => page.locator('#content');
+const entry = (page, text) => page.locator('.memory-list .entry', { hasText: text });
+const current = async (page, label) => assert.equal(await nav(page, label).getAttribute('aria-current'), 'page');
+const waitDraft = (page, text) => page.waitForFunction(value => document.querySelector('#content')?.value === value, text);
+const clickMemory = async (page, text) => { await nav(page, '记忆').click(); await entry(page, text).waitFor(); };
+const shot = (page, name) => SHOTS && page.screenshot({ path: path.join(SHOTS, name), animations: 'disabled' });
+
+async function checkWidth(page, width, height) {
+  await page.setViewportSize({ width, height });
+  const metrics = await page.evaluate(() => {
+    const nav = document.querySelector('.site-nav');
+    const content = document.querySelector('#content');
+    return {
+      width: document.documentElement.scrollWidth,
+      position: getComputedStyle(nav).position,
+      bottom: nav.getBoundingClientRect().bottom,
+      contentBottom: content.getBoundingClientRect().bottom,
+      inputFont: getComputedStyle(content).fontSize,
+    };
+  });
+  assert.equal(metrics.width, width);
+  assert.equal(metrics.position, width <= 650 ? 'fixed' : 'static');
+  if (width <= 650) assert.equal(metrics.bottom, height);
+  assert.ok(metrics.contentBottom < height);
+  assert.equal(metrics.inputFont, '16px');
+}
+
+async function addNoiseImage(page, name) {
+  return page.evaluate(async name => {
+    const canvas = Object.assign(document.createElement('canvas'), { width: 1600, height: 1200 });
+    const ctx = canvas.getContext('2d');
+    const pixels = ctx.createImageData(canvas.width, canvas.height);
+    let seed = 2463534242;
+    for (let i = 0; i < pixels.data.length; i += 4) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      pixels.data[i] = seed & 255;
+      pixels.data[i + 1] = (seed >>> 8) & 255;
+      pixels.data[i + 2] = (seed >>> 16) & 255;
+      pixels.data[i + 3] = 255;
+    }
+    ctx.putImageData(pixels, 0, 0);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([blob], name, { type: 'image/png' }));
+    const input = document.querySelector('#file-input');
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return blob.size;
+  }, name);
+}
+
+async function attachmentsAndMemory(page, context) {
+  await page.goto(BASE);
+  await heading(page, '记录此刻').waitFor();
+  await current(page, '记录');
+  assert.equal(await heading(page, '记忆').isVisible(), false);
+  await checkWidth(page, 320, 700);
+  await checkWidth(page, 393, 852);
+  await shot(page, 'mobile-record.png');
+  await checkWidth(page, 432, 960);
+  await checkWidth(page, 1200, 900);
+  await shot(page, 'desktop-record.png');
+
+  const report = `report-${Date.now()}.pdf`;
+  const originalText = '第一条：文字、附件和版本';
+  await editor(page).fill(originalText);
+  await page.locator('#file-input').setInputFiles([
+    file('photo.png', 'image/png', PNG),
+    file(report, 'application/pdf', Buffer.alloc(2500 * 1024, 7)),
+  ]);
+  await nav(page, '记忆').focus();
+  await page.keyboard.press('Enter');
+  await current(page, '记忆');
+  await page.goBack();
+  await current(page, '记录');
+  assert.equal(await editor(page).inputValue(), originalText);
+  assert.equal(await page.locator('.draft-file').count(), 2);
+  await page.goForward();
+  await current(page, '记忆');
+  await nav(page, '记录').click();
+  await button(page, '存入 Memory').click();
+  await waitDraft(page, '');
+  await current(page, '记录');
+
+  await clickMemory(page, report);
+  const first = entry(page, report);
+  await first.locator('img').waitFor();
+  await page.waitForFunction(() => document.querySelector('.image-tile img').naturalWidth === 2);
+  await first.getByRole('button', { name: '查看大图：photo.png' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '放大图片' }).click();
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  const download = page.waitForEvent('download');
+  await first.locator('.attachment-card').getByRole('link', { name: '下载' }).click();
+  assert.equal((await download).suggestedFilename(), report);
+
+  await nav(page, '记录').click();
+  await button(page, '日记模板').click();
+  assert.match(await editor(page).inputValue(), /^# 日记｜\d{4}-\d{2}-\d{2} 周./);
+  await page.keyboard.press('Control+Enter');
+  await waitDraft(page, '');
+  await clickMemory(page, '# 日记｜');
+  await first.getByRole('button', { name: '置顶这条记忆' }).click();
+  await first.getByRole('button', { name: '取消置顶这条记忆' }).waitFor();
+  assert.match(await page.locator('.memory-list .entry').first().innerText(), /日记/, 'all sorts by revision, including pinned');
+  await button(page, '置顶').click();
+  await first.waitFor();
+  assert.equal(await page.locator('.memory-list .entry').count(), 1);
+  const docId = await first.getAttribute('data-entry-id');
+  const { document: doc } = await api(context, `/api/documents/${docId}`);
+  const image = doc.files.find(item => item.name === 'photo.png');
+  await api(context, `/api/documents/${docId}/analysis`, { method: 'PUT', assistant: true, data: {
+    versionId: doc.versionId, aliases: ['房间号别名'], images: [{ fileId: image.id, ocrText: 'Blue Harbor Café' }],
+  } });
+  const search = page.getByRole('searchbox', { name: '搜索记忆' });
+  for (const term of [report, originalText, '房间号别名', 'Harbor']) {
+    await search.fill(term);
+    await first.locator('mark').filter({ hasText: term }).waitFor();
+  }
+  await nav(page, '目标').click();
+  await current(page, '目标');
+  await page.goBack();
+  assert.equal(await search.inputValue(), 'Harbor');
+  assert.equal(await button(page, '置顶').getAttribute('aria-pressed'), 'true');
+  await button(page, '清除').click();
+  await first.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.getByRole('textbox', { name: '记忆文字' }).fill('第一条的新版本');
+  await button(page, '保存修改').click();
+  await first.getByText('第一条的新版本', { exact: true }).waitFor();
+  await first.getByRole('button', { name: '历史版本' }).click();
+  await page.getByRole('dialog').getByText(originalText, { exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+  await button(page, '全部').click();
+  await first.waitFor();
+  await shot(page, 'desktop-memory.png');
+
+  await nav(page, '记录').click();
+  await button(page, '快速拍照上传').click();
+  await button(page, '拍照并上传').click();
+  await page.getByText('快速照片已上传', { exact: true }).waitFor();
+  await clickMemory(page, 'quick-photo-');
+
+  await nav(page, '记录').click();
+  await addNoiseImage(page, 'compress.png');
+  await page.locator('.draft-file .file-size').getByText(/→/).waitFor();
+  await button(page, '存入 Memory').click();
+  await page.locator('.draft-file').waitFor({ state: 'hidden' });
+  await clickMemory(page, 'compress.jpg');
+  await page.waitForFunction(() => [...document.images].some(img => img.alt === 'compress.jpg' && img.naturalWidth === 1280));
+
+  await nav(page, '记录').click();
+  const size = await addNoiseImage(page, 'resume.png');
+  await page.locator('.draft-file').getByRole('checkbox', { name: '原图' }).check();
+  await editor(page).fill('断点续传');
+  let chunks = 0;
+  const interrupted = route => route.request().method() === 'PATCH' && ++chunks > 1
+    ? route.abort('internetdisconnected') : route.continue();
+  await page.route('**/api/uploads/*', interrupted);
+  await button(page, '存入 Memory').click();
+  await page.getByText(/网络不稳定，上传已暂停/).waitFor({ timeout: 45000 });
+  await page.unroute('**/api/uploads/*', interrupted);
+  await page.reload();
+  await waitDraft(page, '断点续传');
+  await page.locator('.draft-file').waitFor();
+  let resumed = 0;
+  page.on('request', request => { if (request.method() === 'PATCH' && request.url().includes('/api/uploads/')) resumed++; });
+  await button(page, '存入 Memory').click();
+  await page.locator('.draft-file').waitFor({ state: 'hidden' });
+  assert.equal(resumed, Math.ceil(size / (1024 * 1024)) - 1);
+  await clickMemory(page, 'resume.png');
+  await page.waitForFunction(() => [...document.images].some(img => img.alt === 'resume.png' && img.naturalWidth === 1600));
+  return docId;
+}
+
+async function questionsAndGoals(page, context, entryId) {
+  const report = (await api(context, `/api/documents/${entryId}`)).document;
+  const old = await api(context, '/api/assistant/questions', { method: 'POST', assistant: true, data: {
+    documentId: report.id, versionId: report.versionId, question: '旧版本中的附件对应什么？', options: ['发票', '收据'],
+  } });
+  await api(context, `/api/documents/${report.id}/versions`, { method: 'POST', data: {
+    baseVersionId: report.versionId, content: '当前版正文，和问题无关',
+  } });
+  const questions = [old.question];
+  for (let i = 1; i <= 20; i++) {
+    const { document } = await api(context, '/api/ingest', { method: 'POST', data: { content: `待整理正文 ${i}` } });
+    const { question } = await api(context, '/api/assistant/questions', { method: 'POST', assistant: true, data: {
+      documentId: document.id, versionId: document.versionId, question: `测试问题 ${i}`, options: ['甲', '乙'],
+    } });
+    questions.push(question);
+  }
+  const order = [...questions].sort((a, b) => b.id.localeCompare(a.id));
+  await page.goto(BASE);
+  await heading(page, order[0].question).waitFor();
+  const answer = page.getByRole('textbox', { name: /补充文字/ });
+  await answer.fill('来回翻题时保留这段文字');
+  const radio = page.getByRole('radio', { name: '甲' });
+  await radio.focus();
+  await page.keyboard.press('Space');
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.getByRole('radio', { name: '乙' }).isChecked(), true);
+  await button(page, '下一题').click();
+  await heading(page, order[1].question).waitFor();
+  assert.equal(await answer.inputValue(), '');
+  await button(page, '上一题').click();
+  assert.equal(await answer.inputValue(), '来回翻题时保留这段文字');
+  assert.equal(await page.getByRole('radio', { name: '乙' }).isChecked(), true);
+  await nav(page, '目标').click();
+  await nav(page, '记录').click();
+  assert.equal(await answer.inputValue(), '来回翻题时保留这段文字');
+  await shot(page, 'desktop-answer.png');
+  await button(page, '提交回答').focus();
+  await page.keyboard.press('Enter');
+  await heading(page, order[1].question).waitFor();
+  const answers = (await api(context, '/api/assistant/answers', { assistant: true })).answers;
+  assert.deepEqual(answers.find(item => item.id === order[0].id).answer, { text: '来回翻题时保留这段文字', option: '乙' });
+  await button(page, '稍后再答').click();
+  await heading(page, order[2].question).waitFor();
+  await button(page, '跳过').click();
+  await heading(page, order[3].question).waitFor();
+  const pending = await api(context, '/api/questions');
+  assert.ok(pending.questions.some(item => item.id === order[1].id));
+  assert.ok(!pending.questions.some(item => item.id === order[2].id));
+
+  let pageReads = 0;
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/questions' && new URL(request.url()).searchParams.has('before')) pageReads++;
+  });
+  for (let i = 4; i < order.length - 1; i++) {
+    await button(page, '下一题').click();
+    await heading(page, order[i].question).waitFor();
+  }
+  assert.equal(pageReads, 0);
+  await button(page, '下一题').click();
+  await heading(page, old.question.question).waitFor();
+  assert.equal(pageReads, 1);
+  await page.getByText('原记录 · 第 2 版', { exact: true }).waitFor();
+  assert.match(await page.locator('.question-excerpt').innerText(), /第一条的新版本/);
+  await page.locator('.question-context summary').click();
+  await page.locator('.question-context img').waitFor();
+  await answer.fill('只填文字也可以提交');
+  await button(page, '提交回答').click();
+  await heading(page, order[19].question).waitFor();
+
+  const wk = await api(context, '/api/target-timeline/week');
+  const otherDay = wk.weekStart === wk.today ? wk.weekEnd : wk.weekStart;
+  const weekDate = new Date(wk.weekStart + 'T12:00:00Z');
+  weekDate.setUTCDate(weekDate.getUTCDate() + 3);
+  const year = weekDate.getUTCFullYear();
+  const number = Math.ceil(((weekDate - new Date(Date.UTC(year, 0, 1, 12))) / 86400000 + 1) / 7);
+  const weekKey = `${year}-W${String(number).padStart(2, '0')}`;
+  const goals = [
+    ['整月项目', 'month', wk.today.slice(0, 7)], ['整周项目', 'week', weekKey],
+    ['每日项目', 'day', otherDay], ['晚间目标', 'hour', otherDay + 'T18'], ['早间目标', 'hour', otherDay + 'T08'],
+  ];
+  for (const [content, precision, value] of goals) {
+    const { document } = await api(context, '/api/ingest', { method: 'POST', data: { content } });
+    await api(context, `/api/documents/${document.id}/target-time`, { method: 'PUT', assistant: true, data: {
+      versionId: document.versionId, targetTime: { precision, value },
+    } });
+  }
+  const memory = nav(page, '记忆');
+  await memory.click();
+  await button(page, '下一页').click();
+  await page.getByText('第 2 页', { exact: true }).waitFor();
+  await button(page, '上一页').click();
+  await page.getByText('第 1 页', { exact: true }).waitFor();
+
+  await nav(page, '目标').click();
+  await page.getByRole('button', { name: `${otherDay}，有目标`, exact: true }).click();
+  const day = page.locator(`#agenda-${otherDay}`);
+  assert.equal(await day.evaluate(node => document.activeElement === node), true);
+  assert.deepEqual(await day.locator('..').locator('article pre').allTextContents(), ['每日项目', '早间目标', '晚间目标']);
+  assert.equal(await page.locator('.agenda-group').getByText('整周项目', { exact: true }).count(), 1);
+  assert.equal(await page.locator('.agenda-group').getByText('整月项目', { exact: true }).count(), 1);
+  assert.match(await page.locator('.calendar-day[aria-current="date"]').getAttribute('aria-label'), new RegExp(wk.today));
+  await page.setViewportSize({ width: 393, height: 852 });
+  await page.evaluate(() => scrollTo(0, 0));
+  await shot(page, 'mobile-goals.png');
+  await button(page, '下一周').click();
+  const dates = page.getByRole('navigation', { name: '本周日期' });
+  await dates.getByRole('button', { name: new RegExp(wk.weekStart) }).waitFor({ state: 'detached' });
+  const nextWeek = await dates.getByRole('button').first().getAttribute('aria-label');
+  await nav(page, '记忆').click();
+  await page.goBack();
+  assert.equal(await dates.getByRole('button').first().getAttribute('aria-label'), nextWeek);
+  await button(page, '上一周').click();
+  await page.locator('.calendar-day[aria-current="date"]').waitFor();
+  await button(page, '上一周').click();
+  await page.locator('.calendar-day[aria-current="date"]').waitFor({ state: 'detached' });
+  await button(page, '回到今天').click();
+  await page.locator('.calendar-day[aria-current="date"]').waitFor();
+  await page.waitForFunction(today => document.activeElement.id === `agenda-${today}`, wk.today);
+}
+
+async function workerReady(page) {
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+}
+
+async function offline(page, context) {
+  await nav(page, '记录').click();
+  await workerReady(page);
+  await context.setOffline(true);
+  await page.goto(BASE + '/?app=offline-smoke');
+  await heading(page, '记录此刻').waitFor();
+  await editor(page).fill('离线也能记录');
+  await page.waitForFunction(async () => {
+    const keys = await caches.keys();
+    const entries = await Promise.all(keys.map(async key => (await caches.open(key)).keys()));
+    return entries.flat().every(item => !new URL(item.url).pathname.startsWith('/api/'));
+  });
+  await context.setOffline(false);
+}
+
+async function upgrade(browser) {
+  shellMode('legacy');
+  const { page, context, errors } = await prepare(browser, { width: 393, height: 852 });
+  await page.goto(BASE);
+  await workerReady(page);
+  await page.locator('#latest-history').waitFor();
+  const text = '旧版更新后恢复草稿';
+  // Isolate the second chunk until the legacy page has persisted its first chunk.
+  const bytes = Buffer.alloc(1300 * 1024, 4);
+  let chunks = 0;
+  await page.route('**/api/uploads/*', route =>
+    route.request().method() === 'PATCH' && ++chunks > 1 ? route.abort('internetdisconnected') : route.continue());
+  await page.locator('#content').fill(text);
+  await page.locator('#file-input').setInputFiles(file('legacy-draft.bin', 'application/octet-stream', bytes));
+  await page.locator('#save-button').click();
+  await page.locator('.toast.error.show').waitFor({ timeout: 45000 });
+  await page.unroute('**/api/uploads/*');
+  await page.evaluate(() => { window.legacyController = navigator.serviceWorker.controller; });
+  shellMode('current');
+  await page.evaluate(async () => { await (await navigator.serviceWorker.getRegistration()).update(); });
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== window.legacyController);
+  assert.equal(await editor(page).inputValue(), text);
+  assert.equal(await page.locator('#latest-history').count(), 1, 'legacy app defers reload with a draft');
+  let resumed = 0;
+  page.on('request', request => { if (request.method() === 'PATCH' && request.url().includes('/api/uploads/')) resumed++; });
+  await page.reload();
+  await heading(page, '记录此刻').waitFor();
+  await waitDraft(page, text);
+  await page.locator('.draft-file').getByText('legacy-draft.bin', { exact: true }).waitFor();
+  await button(page, '存入 Memory').click();
+  await page.locator('.draft-file').waitFor({ state: 'hidden' });
+  assert.equal(resumed, 1);
+  await clickMemory(page, 'legacy-draft.bin');
+
+  await nav(page, '记录').click();
+  const answer = page.getByRole('textbox', { name: /补充文字/ });
+  await answer.fill('页面更新前已输入的回答');
+  shellMode('next');
+  await page.evaluate(async () => { await (await navigator.serviceWorker.getRegistration()).update(); });
+  await page.getByText('应用已更新，提交或清空当前输入后将自动刷新', { exact: true }).waitFor();
+  assert.equal(await answer.inputValue(), '页面更新前已输入的回答');
+  await button(page, '提交回答').click();
+  await page.waitForFunction(() => document.querySelector('meta[name="memory-version"]')?.content === '0.9.0-smoke');
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
+async function ossUpload(browser) {
+  const { page, context, errors } = await prepare(browser);
+  const bytes = Buffer.from('模拟 OSS 附件');
+  const name = 'object.txt';
+  let puts = 0;
+  await context.route('https://memory-oss.invalid/**', async route => {
+    const request = route.request();
+    const key = path.basename(new URL(request.url()).pathname);
+    assert.match(key, /^file_[a-z0-9]+$/i);
+    const target = path.join(FIXTURE, 'mock-objects', key);
+    if (request.method() === 'PUT') {
+      assert.deepEqual(request.postDataBuffer(), bytes);
+      assert.equal(request.headers()['x-oss-forbid-overwrite'], 'true');
+      fs.writeFileSync(target, bytes, { flag: 'wx' });
+      puts++;
+      await route.fulfill({ status: 200, headers: { 'Access-Control-Allow-Origin': BASE } });
+    } else if (request.method() === 'GET') {
+      await route.fulfill({ status: 200, body: fs.readFileSync(target), headers: {
+        'Content-Type': 'text/plain', 'Content-Disposition': `attachment; filename="${name}"`,
+      } });
+    } else {
+      assert.equal(request.method(), 'OPTIONS');
+      await route.fulfill({ status: 204, headers: {
+        'Access-Control-Allow-Origin': BASE, 'Access-Control-Allow-Methods': 'PUT',
+        'Access-Control-Allow-Headers': 'content-type,x-oss-forbid-overwrite',
+      } });
+    }
+  });
+  await page.goto(BASE);
+  await workerReady(page);
+  const cutCompletion = route => route.request().method() === 'POST'
+    ? route.abort('internetdisconnected') : route.continue();
+  await page.route('**/api/uploads/*/complete', cutCompletion);
+  await page.locator('#file-input').setInputFiles(file(name, 'text/plain', bytes));
+  await button(page, '存入 Memory').click();
+  await page.getByText(/网络不稳定，上传已暂停/).waitFor();
+  assert.equal(puts, 1);
+  await page.unroute('**/api/uploads/*/complete', cutCompletion);
+  await page.reload();
+  await page.locator('.draft-file').getByText(name, { exact: true }).waitFor();
+  await button(page, '存入 Memory').click();
+  await page.locator('.draft-file').waitFor({ state: 'hidden' });
+  await clickMemory(page, name);
+  assert.equal(puts, 1, 'confirm an existing OSS object without uploading it again');
+  const href = await entry(page, name).getByRole('link', { name: '下载' }).getAttribute('href');
+  const redirect = await context.request.get(BASE + href, { maxRedirects: 0 });
+  assert.equal(redirect.status(), 302);
+  assert.equal(redirect.headers()['cache-control'], 'private, no-store');
+  const signedUrl = new URL(redirect.headers().location);
+  assert.equal(signedUrl.origin, 'https://memory-oss.invalid');
+  assert.equal(signedUrl.searchParams.get('fixture'), 'download');
+  // Chromium interception applies to the first navigation URL. Open the signed hop directly here.
+  const download = page.waitForEvent('download');
+  await page.evaluate(url => {
+    const link = document.createElement('a');
+    link.href = url;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }, signedUrl.href);
+  assert.equal((await download).suggestedFilename(), name);
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
+async function run() {
+  if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true });
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || 'chrome',
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
+  try {
+    if (OSS_ONLY) {
+      await ossUpload(browser);
+      process.stdout.write('模拟 OSS 直传、断点确认和签名下载通过\n');
+      return;
+    }
+    const { page, context, errors } = await prepare(browser);
+    const id = await attachmentsAndMemory(page, context);
+    process.stdout.write('页面导航、记忆和附件通过\n');
+    await questionsAndGoals(page, context, id);
+    process.stdout.write('答题、分页和目标周历通过\n');
+    await offline(page, context);
+    assert.deepEqual(errors, []);
+    await context.close();
+    await upgrade(browser);
+    process.stdout.write('PWA 离线启动、旧版草稿续传与延后刷新通过\n');
+  } finally {
+    await browser.close();
+    shellMode('current');
+  }
+}
+
+run().catch(error => { console.error(error); process.exitCode = 1; });

@@ -153,9 +153,11 @@ def cancel_upload(upload_id: str, request: Request):
 
 @reader_router.get('/documents', summary='记录列表与搜索')
 def list_documents(request: Request, q: str = '', limit: int | None = None,
-                   section: str = '', before: str | None = None):
+                   section: str = '', before: str | None = None, order: str = ''):
     documents = request.app.state.documents
     if section == 'pinned':
+        if order == 'revised':
+            return documents.latest_page(q, limit, before, pinned_only=True)
         return {'documents': documents.pinned_list(q)}
     if section == 'latest':
         return documents.latest_page(q, limit, before)
@@ -173,6 +175,11 @@ def get_document(doc_id: str, request: Request):
 @reader_router.get('/target-timeline', summary='按目标时间查看某一天的记录')
 def target_timeline(request: Request, date: str | None = None):
     return request.app.state.documents.target_timeline(date)
+
+
+@reader_router.get('/target-timeline/week', summary='按目标时间查看一周的记录')
+def target_week(request: Request, date: str | None = None):
+    return request.app.state.documents.target_week(date)
 
 
 # ===== 整理 =====

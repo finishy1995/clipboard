@@ -170,3 +170,17 @@ def test_health(client, state):
     storage = client.get('/api/health/storage').json()
     assert storage['status'] == 'ok' and storage['mongo'] and storage['hotWritable']
     assert storage['hotFreeBytes'] > 0
+
+
+def test_revised_pinned_section_paginates_in_revision_order(client):
+    older = add(client, 'first', captured_at='2026-11-01T00:00:00Z')
+    newer = add(client, 'second', captured_at='2026-11-02T00:00:00Z')
+    add(client, 'unpinned', captured_at='2026-11-03T00:00:00Z')
+    for doc in (newer, older):
+        assert client.patch(f"/api/documents/{doc['id']}/pin", json={'pinned': True}).status_code == 200
+    params = {'section': 'pinned', 'order': 'revised', 'limit': 1}
+    first = client.get('/api/documents', params=params).json()
+    assert [doc['id'] for doc in first['documents']] == [newer['id']]
+    second = client.get('/api/documents', params=params | {'before': first['nextCursor']}).json()
+    assert [doc['id'] for doc in second['documents']] == [older['id']]
+    assert second['nextCursor'] is None

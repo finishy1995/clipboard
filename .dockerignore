@@ -21,3 +21,5 @@ backups
 backup
 tests
 skills
+frontend/node_modules
+static/dist

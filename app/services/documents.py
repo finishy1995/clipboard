@@ -25,6 +25,22 @@ SEARCH_FIELDS = ('content', 'fileNames', '_analysis.tags', '_analysis.aliases', 
 TARGET_ORDER = {'month': 0, 'week': 1, 'day': 2, 'hour': 3}
 
 
+def analysis_matches(analysis: dict, query: str) -> list[str]:
+    fields = [*analysis.get('tags', []), *analysis.get('aliases', []), analysis.get('description', '')]
+    for image in analysis.get('images', []):
+        fields.extend((image.get('ocrText', ''), image.get('description', '')))
+    excerpts = {}
+    for term in query.split():
+        pattern = re.compile(re.escape(term), re.IGNORECASE)
+        for field in fields:
+            if field and (match := pattern.search(field)):
+                start, end = max(0, match.start() - 24), min(len(field), match.end() + 24)
+                excerpt = ('…' if start else '') + field[start:end] + ('…' if end < len(field) else '')
+                excerpts[excerpt] = None
+                break
+    return list(excerpts)
+
+
 def parse_cursor(cursor: str) -> tuple[datetime, str]:
     revised, sep, doc_id = cursor.partition('|')
     require(sep and doc_id, '翻页参数无效')
@@ -63,6 +79,8 @@ class DocumentService:
                 'pinnedAt': iso(d.get('pinnedAt')),
                 'source': {k: d.get('source', {}).get(k) for k in ('kind', 'channel')},
             })
+            if d.get('searchMatches'):
+                result[-1]['searchMatches'] = d['searchMatches']
         return result
 
     def _active(self, doc_id: str) -> dict:
@@ -103,9 +121,12 @@ class DocumentService:
                          'foreignField': '_id', 'as': '_analysis'}},
             {'$match': {'$and': terms}},
             {'$limit': limit},
-            {'$project': {'_analysis': 0}},
         ]
-        return list(self.documents.aggregate(pipeline))
+        docs = list(self.documents.aggregate(pipeline))
+        for doc in docs:
+            if analysis := doc.pop('_analysis'):
+                doc['searchMatches'] = analysis_matches(analysis[0], query)
+        return docs
 
     def list(self, query: str = '', limit: int | None = None) -> list[dict]:
         limit = abs(min(limit or self.settings.list_limit, 500))
@@ -116,11 +137,11 @@ class DocumentService:
                                       [('pinnedAt', DESCENDING), ('_id', DESCENDING)], PINNED_LIMIT))
 
     def latest_page(self, query: str = '', limit: int | None = None, before: str | None = None,
-                    *, include_pinned: bool = False) -> dict:
-        """Keyset pagination by revision time. The web list keeps pinned records in a separate section."""
+                    *, include_pinned: bool = False, pinned_only: bool = False) -> dict:
+        """Keyset pagination by revision time."""
         limit = min(limit or PAGE_SIZE, 100)
         require(limit > 0, '每页条数必须大于 0')
-        filters = [] if include_pinned else [{'pinnedAt': None}]
+        filters = [] if include_pinned else [{'pinnedAt': {'$type': 'date'} if pinned_only else None}]
         if before:
             revised, doc_id = parse_cursor(before)
             filters.append({'$or': [{'revisedAt': {'$lt': revised}},
@@ -155,18 +176,25 @@ class DocumentService:
         docs = self.documents.find({'status': 'active', 'capturedAt': {'$gte': start, '$lt': end}})
         return self.public(list(docs.sort([('capturedAt', DESCENDING), ('_id', DESCENDING)])))
 
-    def target_timeline(self, day: str | None) -> dict:
-        today = utcnow().astimezone(ZoneInfo(self.settings.timezone)).date().isoformat()
-        day = today if day is None else day
+    def _target_date(self, day: str | None) -> tuple[date, date]:
+        today = utcnow().astimezone(ZoneInfo(self.settings.timezone)).date()
+        if day is None:
+            return today, today
         try:
             parsed = date.fromisoformat(day)
         except ValueError:
             raise ApiError(400, '日期格式应为 YYYY-MM-DD')
         require(parsed.isoformat() == day, '日期格式应为 YYYY-MM-DD')
-        week = parsed.isocalendar()
-        targets = [day[:7], f'{week.year:04d}-W{week.week:02d}', day, *(f'{day}T{hour:02d}' for hour in range(24))]
+        return parsed, today
+
+    def _target_documents(self, days: list[date]) -> list[dict]:
+        week = days[0].isocalendar()
+        targets = {f'{week.year:04d}-W{week.week:02d}'}
+        for day in days:
+            value = day.isoformat()
+            targets.update((value[:7], value, *(f'{value}T{hour:02d}' for hour in range(24))))
         rows = self.target_times.aggregate([
-            {'$match': {'targetTime.value': {'$in': targets}}},
+            {'$match': {'targetTime.value': {'$in': sorted(targets)}}},
             {'$lookup': {'from': self.documents.name, 'localField': '_id', 'foreignField': '_id', 'as': 'document'}},
             {'$unwind': '$document'},
             {'$match': {'document.status': 'active'}},
@@ -176,7 +204,22 @@ class DocumentService:
         docs = self.public([row['document'] for row in ordered])
         for doc, row in zip(docs, ordered):
             doc['targetTime'] = row['targetTime']
-        return {'date': day, 'today': today, 'documents': docs}
+        return docs
+
+    def target_timeline(self, day: str | None) -> dict:
+        selected, today = self._target_date(day)
+        return {'date': selected.isoformat(), 'today': today.isoformat(),
+                'documents': self._target_documents([selected])}
+
+    def target_week(self, day: str | None) -> dict:
+        selected, today = self._target_date(day)
+        start = selected - timedelta(days=selected.weekday())
+        try:
+            days = [start + timedelta(days=offset) for offset in range(7)]
+        except OverflowError:
+            raise ApiError(400, '日期所在周超出支持范围')
+        return {'weekStart': start.isoformat(), 'weekEnd': days[-1].isoformat(),
+                'today': today.isoformat(), 'documents': self._target_documents(days)}
 
     def pin(self, doc_id: str, pinned: object) -> dict:
         require(type(pinned) is bool, '置顶状态必须为布尔值')

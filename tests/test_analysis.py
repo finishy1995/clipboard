@@ -125,6 +125,7 @@ def test_search_matches_metadata_and_original_fields_before_paginating(secured, 
     assert secured.patch(f"/api/documents/{older['id']}/pin", json={'pinned': True}).status_code == 200
     pinned = secured.get('/api/documents', params={'section': 'pinned', 'q': 'Harbor 招牌'}).json()
     assert [doc['id'] for doc in pinned['documents']] == [older['id']]
+    assert pinned['documents'][0]['searchMatches'] == ['Blue Harbor Café', '蓝色招牌']
     assert secured.get('/api/documents', params={'q': 'Harbor 无关词'}).json()['documents'] == []
     assert secured.get('/api/documents', params={'q': '.*'}).json()['documents'] == []
 
@@ -239,3 +240,67 @@ def test_invalid_calendar_targets_are_rejected(secured, target):
     result = secured.put(f"/api/documents/{doc['id']}/target-time", headers=ASSISTANT,
                          json={'versionId': doc['versionId'], 'targetTime': target})
     assert result.status_code == 400
+
+
+def test_target_week_crosses_year_and_reads_only_active_targets(secured, monkeypatch):
+    monkeypatch.setattr('app.services.documents.utcnow', lambda: datetime(2025, 12, 31, 17, tzinfo=timezone.utc))
+    fixtures = [
+        ('month', '2025-12'), ('month', '2026-01'), ('week', '2026-W01'),
+        ('day', '2025-12-29'), ('day', '2026-01-04'),
+        ('hour', '2025-12-29T00'), ('hour', '2026-01-04T08'), ('hour', '2026-01-04T23'),
+    ]
+
+    def record(precision, value):
+        doc = create(secured, value)
+        response = secured.put(f"/api/documents/{doc['id']}/target-time", headers=ASSISTANT, json={
+            'versionId': doc['versionId'], 'targetTime': {'precision': precision, 'value': value}})
+        assert response.status_code == 200, response.text
+        return doc
+
+    for precision, value in reversed(fixtures):
+        record(precision, value)
+    for precision, value in [('day', '2025-12-28'), ('hour', '2026-01-05T00'),
+                              ('week', '2026-W02'), ('month', '2026-02')]:
+        record(precision, value)
+    old = record('day', '2026-01-02')
+    edit = secured.post(f"/api/documents/{old['id']}/versions",
+                        json={'content': '新版本没有目标', 'baseVersionId': old['versionId']})
+    assert edit.status_code == 201, edit.text
+
+    url = '/api/target-timeline/week'
+    response = secured.get(url)
+    assert response.status_code == 200, response.text
+    week = response.json()
+    assert {key: value for key, value in week.items() if key != 'documents'} == {
+        'weekStart': '2025-12-29', 'weekEnd': '2026-01-04', 'today': '2026-01-01'}
+    assert [(doc['targetTime']['precision'], doc['targetTime']['value']) for doc in week['documents']] == fixtures
+    assert secured.get(url, params={'date': '2026-01-04'}, headers=ASSISTANT).json() == week
+    day = secured.get('/api/target-timeline', params={'date': '2026-01-04'}).json()
+    assert day == {'date': '2026-01-04', 'today': '2026-01-01',
+                   'documents': [doc for doc in week['documents']
+                                 if doc['targetTime']['value'] in
+                                 ('2026-01', '2026-W01', '2026-01-04', '2026-01-04T08', '2026-01-04T23')]}
+    assert secured.get(url, headers={'Authorization': ''}).status_code == 401
+    for value in ('', '20260101', '2026-W01-4', '2026-02-30', '9999-12-31'):
+        assert secured.get(url, params={'date': value}).status_code == 400
+
+
+def test_target_week_uses_configured_timezone_and_starts_on_monday(make_client, monkeypatch):
+    monkeypatch.setattr('app.services.documents.utcnow', lambda: datetime(2026, 1, 5, 2, tzinfo=timezone.utc))
+    western = make_client(timezone='America/Los_Angeles')
+    assert western.get('/api/target-timeline/week').json() == {
+        'weekStart': '2025-12-29', 'weekEnd': '2026-01-04', 'today': '2026-01-04', 'documents': []}
+    tokyo = make_client(timezone='Asia/Tokyo')
+    assert tokyo.get('/api/target-timeline/week').json() == {
+        'weekStart': '2026-01-05', 'weekEnd': '2026-01-11', 'today': '2026-01-05', 'documents': []}
+
+
+def test_target_week_includes_both_months_in_the_same_year(secured):
+    for month in ('2026-03', '2026-04'):
+        doc = create(secured, month)
+        assert secured.put(f"/api/documents/{doc['id']}/target-time", headers=ASSISTANT, json={
+            'versionId': doc['versionId'], 'targetTime': {'precision': 'month', 'value': month},
+        }).status_code == 200
+    result = secured.get('/api/target-timeline/week?date=2026-04-01').json()
+    assert (result['weekStart'], result['weekEnd']) == ('2026-03-30', '2026-04-05')
+    assert [doc['targetTime']['value'] for doc in result['documents']] == ['2026-03', '2026-04']

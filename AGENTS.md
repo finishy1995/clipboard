@@ -6,12 +6,13 @@ Memory：私人服务器上的个人记忆库 MVP，每条记录 = 文字块 + �
 ## 命令
 
 ```sh
+npm --prefix frontend ci && npm --prefix frontend run build
 .venv/bin/pytest                    # 单元测试，mongomock，默认跳过 integration
 TEST_MONGO_URI="$ISOLATED_TEST_MONGO_URI" .venv/bin/pytest -m integration
 git diff --check
 ```
 
-修改 `static/index.html` 后运行 README“测试与验证”中的内联脚本语法检查。
+修改前端后运行构建，并按 README“测试与验证”验证生成的页面。
 `tests/browser_smoke_test.cjs` 会写入数据，只能指向隔离的测试实例。
 
 ## 生产主机上的测试与验证
@@ -43,7 +44,8 @@ git diff --check
 - ID 用 `new_id(prefix)`，时间用 `utcnow()`，输出用 `iso()`。
 - 风格与现有代码一致：`from __future__ import annotations`、单引号、类型注解。仓库未配置 ruff 规则，不做无关的格式化。
 - 新功能和修复要补 pytest，复用 `tests/conftest.py` 的 `client`、`make_client`、`upload()`。
-- 前端全部在 `static/index.html`（单个 `<script>`），不引入构建工具或框架；以手机和 PWA 为主要场景。
+- React 前端源文件位于 `frontend/`，按页面和共用模块组织。使用 Node.js 22、npm 锁文件与 esbuild 生成一个包含内联脚本和样式的
+  `static/dist/index.html`。构建产物不提交，Docker 构建阶段生成，FastAPI 从 `/` 提供。以手机和 PWA 为主要场景。
 - 版本号只在 `app/__init__.py` 的 `__version__` 定义。修改页面外壳、manifest 或缓存策略时递增它；
   静态文件中用占位符 `__APP_VERSION__`，不要写死版本号。
 

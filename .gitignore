@@ -16,7 +16,15 @@
 !app/**/
 !app/**/*.py
 !static/
-!static/index.html
+!frontend/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/build.mjs
+!frontend/index.html
+!frontend/src/
+!frontend/src/*.js
+!frontend/src/*.jsx
+!frontend/src/*.css
 !static/manifest.webmanifest
 !static/service-worker.js
 !static/icons/

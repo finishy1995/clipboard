@@ -1,3 +1,10 @@
+FROM node:22-alpine AS frontend
+WORKDIR /build/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
 FROM python:3.13-alpine
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -16,6 +23,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY --chown=app:app app/ /app/app/
 COPY --chown=app:app scripts/ /app/scripts/
 COPY --chown=app:app static/ /app/static/
+COPY --from=frontend --chown=app:app /build/static/dist/index.html /app/static/dist/index.html
 
 USER app
 EXPOSE 8016

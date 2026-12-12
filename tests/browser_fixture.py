@@ -1,0 +1,96 @@
+"""Loopback-only browser smoke fixture backed by mongomock and a new temp directory."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import secrets
+import subprocess
+from pathlib import Path
+
+import mongomock
+import uvicorn
+from fastapi import Request, Response
+
+from app import __version__
+from app.config import Settings
+from app.main import HTML_HEADERS, create_app
+from app.oss import ObjectInfo, OssConfig
+
+OWNER = 'memory-smoke-owner'
+ASSISTANT = 'memory-smoke-assistant'
+LEGACY_REVISION = '6509403688b7b6c1bd793fab8112578ede062e82'
+OSS_CONFIG = OssConfig('browser-fixture', 'cn-hangzhou', 'https://memory-oss.invalid',
+                       'fixture-key', 'fixture-secret', cname=True)
+
+
+class BrowserOss:
+    def __init__(self, root: Path):
+        self.root = root
+        self.root.mkdir()
+
+    def sign_upload(self, key, size, expires):
+        return {'url': f'{OSS_CONFIG.origin}/{key}?fixture=upload', 'method': 'PUT',
+                'headers': {'Content-Length': str(size), 'x-oss-forbid-overwrite': 'true'}}
+
+    def head(self, key):
+        object_path = self.root / Path(key).name
+        return ObjectInfo(object_path.stat().st_size, 'fixture-etag') if object_path.exists() else None
+
+    def sign_download(self, key, name):
+        return f'{OSS_CONFIG.origin}/{key}?fixture=download'
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--fixture-dir', type=Path, required=True)
+    parser.add_argument('--oss', action='store_true', help='Simulate a private attachment bucket')
+    args = parser.parse_args()
+    root = args.fixture_dir.resolve()
+    hot = root / 'hot'
+    hot.mkdir()
+    mode = root / 'shell-version'
+    mode.write_text('current')
+    identity = secrets.token_hex(16)
+    (root / 'fixture-id').write_text(identity)
+
+    def hash_token(token: str) -> frozenset[str]:
+        return frozenset({hashlib.sha256(token.encode()).hexdigest()})
+
+    settings = Settings(mongo_uri='mongodb://unused.invalid/browser_smoke', hot_root=hot,
+                        oss=OSS_CONFIG if args.oss else None, oss_upload_mode='enabled' if args.oss else 'legacy',
+                        api_token_hashes=hash_token(OWNER), assistant_token_hashes=hash_token(ASSISTANT))
+    db = mongomock.MongoClient(tz_aware=True).get_database('browser_smoke')
+    app = create_app(settings, db, BrowserOss(root / 'mock-objects') if args.oss else None)
+    shell_files = {
+        '/': ('static/index.html', 'dist/index.html', 'text/html; charset=utf-8'),
+        '/service-worker.js': ('static/service-worker.js', 'service-worker.js', 'application/javascript'),
+        '/manifest.webmanifest': ('static/manifest.webmanifest', 'manifest.webmanifest', 'application/manifest+json'),
+    }
+    old_shell = {route: subprocess.check_output(['git', 'show', f'{LEGACY_REVISION}:{old_path}'])
+                 for route, (old_path, _, _) in shell_files.items()}
+
+    @app.middleware('http')
+    async def browser_fixture(request: Request, call_next):
+        if request.url.path == '/health':
+            response = await call_next(request)
+            response.headers['X-Memory-Browser-Fixture'] = identity
+            return response
+        if request.url.path in shell_files:
+            version = mode.read_text().strip()
+            _, current, mime = shell_files[request.url.path]
+            headers = HTML_HEADERS if request.url.path == '/' else {'Cache-Control': 'no-cache'}
+            if version == 'legacy':
+                body = old_shell[request.url.path].replace(b'__APP_VERSION__', b'0.8.0')
+                return Response(body, media_type=mime, headers=headers)
+            if version == 'next':
+                body = (settings.static_dir / current).read_bytes().replace(
+                    b'__APP_VERSION__', (__version__ + '-smoke').encode())
+                return Response(body, media_type=mime, headers=headers)
+        return await call_next(request)
+
+    uvicorn.run(app, host='127.0.0.1', port=args.port, workers=1, access_log=False)
+
+
+if __name__ == '__main__':
+    main()

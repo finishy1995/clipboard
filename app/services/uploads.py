@@ -46,8 +46,11 @@ def attachment_mime_type(filename: str, raw: object) -> str:
 
 
 def public_file(row: dict) -> dict:
-    return {'id': row['_id'], 'name': row['originalName'], 'mimeType': row['mimeType'],
-            'size': row['size'], 'sha256': row.get('sha256')}
+    result = {'id': row['_id'], 'name': row['originalName'], 'mimeType': row['mimeType'],
+              'size': row['size'], 'sha256': row.get('sha256')}
+    if row.get('storageTier') == 'oss':
+        result['storageTier'] = 'oss'
+    return result
 
 
 class UploadService:

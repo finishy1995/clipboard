@@ -4,7 +4,7 @@
 当前版本是《Storage-First 笔记存储与异步理解系统 项目计划书》中“记住核心”的 MVP（版本号见下文“版本号”）。
 生产部署与回滚见 `PROJECT_HANDOFF.md`。
 
-技术栈：Python 3.13、FastAPI + uvicorn（单 worker）、MongoDB（pymongo）、原生 HTML/CSS/JS（无构建步骤）、Docker Compose。
+技术栈：Python 3.13、FastAPI + uvicorn（单 worker）、MongoDB（pymongo）、React 与 esbuild、Docker Compose。
 
 ## 功能
 
@@ -17,25 +17,25 @@
   应用用 HEAD 确认上传后只保存路径和元数据。OSS 上传显示进度，重试前先确认对象，未传完的文件从头上传。
 - 草稿（文字、文件、上传进度、幂等 key）保存在浏览器 IndexedDB，刷新页面或 PWA 被系统关闭后会恢复，
   再点保存从服务器已收到的位置续传；超过 20 小时的上传进度会丢弃并重新上传（服务端 24 小时清理）。
-- “写今日日记”按 `static/index.html` 中的 `<template id="diary-template">` 填入文字块：
-  `{{date}}`、`{{weekday}}` 自动替换，`{{cursor}}` 为光标位置。
-- “快速拍照上传”用后置摄像头拍一张 JPEG（最长边 1280 px），与当前文字一起立即保存。
-- 首页“今天的目标记忆”显示夜间整理识别出的目标时间，可前后翻日、跳到指定日期或回到今天。记录时照常写正文，
-  例如“下周三住酒店”。整理以原记录当天为基准换算相对日期，支持月、周、天、小时。月和周粒度的记忆会在覆盖的每一天出现。
-- 列表先显示置顶记录，再按最后修改时间倒序（未编辑过的就是记录时间）。搜索覆盖正文、文件名和当前版本的整理结果；
-  多个关键词须全部命中，页面高亮正文和文件名中的命中词。
-- PNG、JPEG、WebP、GIF、AVIF 显示缩略图，可全屏缩放拖动；其他文件显示名称、大小和下载链接。
-- 每条记录有“编辑”按钮，可在卡片里直接修改文字（文件块不变），⌘／Ctrl＋回车保存。保存时不覆盖原内容，
-  而是生成新版本，旧版本完整保留；文字没变时不生成版本。编辑后的记录排到最新栏最前，时间线仍按最初的记录时间归日期。
-- 编辑过的记录多一个“历史”按钮，打开全屏页面查看所有版本的时间和文字。每个旧版本底部有不显眼的“恢复为此版本”，
-  确认后用旧文字生成新版本，旧版本本身不变。全部版本永久保留。
+- 应用默认打开「记录」。桌面从页头切换「记忆｜记录｜目标」，手机和独立运行的 PWA 使用底部导航。
+  浏览器前进和后退可切换页面，搜索、目标周、草稿和答题进度在本次打开期间保留。
+- 「记录」的「日记模板」使用 `frontend/src/dates.js` 中的模板，自动填入日期、星期并定位光标。
+  「拍照」用后置摄像头拍 JPEG（最长边 1280 px），与当前文字及已选附件一同保存。保存成功仍留在「记录」。
+- 输入区下方一次显示一道待答题，翻到当前批末尾时再取下一页。题干旁显示提问所对应版本的摘录，可展开原文和附件。
+  可选一个答案、补充文字或只填文字；翻题保留本次输入，提交后自动前进。
+- 「目标」默认显示服务器时区的本周（周一至周日）。点日期跳到当天，支持切换前后周和回到今天。
+  当天及小时目标标在对应日期，小时目标按时间排序；整周和整月目标各列一次，跨月周分别列出有目标的月份。
+  目标时间沿用夜间整理，整理以原记录当天为基准换算相对日期。
+- 「记忆」默认显示全部记录，也可单独看置顶，两种视图都按最后修改时间倒序分页（未编辑过的就是记录时间）。
+  搜索覆盖正文、文件名和当前版本的整理结果。多个关键词须全部命中，页面会高亮命中词。
+- 记忆卡片支持复制文字、置顶、编辑和历史版本。图片有缩略图和大图，其他附件显示名称、大小和下载，
+  本地存储中浏览器支持的文件类型也可打开预览。
+- 编辑只修改文字，文件块沿用；保存会追加新版本，文字没变时不生成版本。可从历史查看所有版本，
+  或选择「恢复为此版本」用旧版文字生成新版本。
 - 记录不可删除；可变状态只有置顶和版本切换。24 小时后清理过期上传会话和未挂载文件的元数据及本地文件。OSS 对象保留。
-- 首页右上角的状态按钮只在打开页面、记忆列表加载后异步读取一次 `/api/status`，之后不轮询，要更新就点进子页面按“重新检查”。
-  一切正常时显示绿色“服务器在线”；有未处理的告警时，警告显示橙色、严重显示红色，并显示告警标题或条数。点开进入全屏的
-  “系统状态”页，可以看到告警（发生时间、是否已恢复）以及数据库、文件存储、异地备份、备份完整性检查和记忆整理的当前状态。
-  “记忆整理”显示上次执行时间，满 2 天未成功整理时显示黄色，满 7 天时显示红色。
-  只有点了“收到”（或“全部收到”）才会变回绿色，问题已经自行恢复也一样。“收到”保存在服务端，所有设备同步，
-  其他设备在下次打开页面或“重新检查”后变绿。页面请求失败时显示红色“服务器未连接”，这是实时状态，不记告警。
+- 页头的「状态」显示连接和告警，打开后可查看数据库、文件存储、异地备份、备份完整性和记忆整理状态。
+  满 2 天未成功整理时显示黄色告警，满 7 天显示红色告警。点「收到」或「全部收到」后，确认状态由服务端同步到其他设备。
+  应用启动或设备恢复联网时读取状态，也可在弹窗中点「重新检查」。
 - PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存用户内容。
 
 整理由外部助手调用 API 执行。应用自身不运行模型或定时整理 worker。
@@ -54,7 +54,8 @@
 | `app/services/status.py` | 首页系统状态：数据库、文件存储、异地备份检查与告警（只读） |
 | `app/filestore.py` | 热层文件：先写 `.tmp`、边写边算 sha256、fsync 后原子 rename |
 | `app/db.py`、`app/config.py` | MongoDB 索引、环境变量 |
-| `static/index.html` | 单页界面，包含全部 CSS 与 JavaScript |
+| `frontend/` | React 页面、共用组件、浏览器模块与 esbuild 构建输入 |
+| `static/dist/index.html` | 构建生成的自包含 HTML，FastAPI 从 `/` 提供 |
 | `static/manifest.webmanifest`、`static/service-worker.js` | PWA 配置与应用外壳缓存 |
 | `scripts/backup_memory.py` | 部署前在宿主机上做的本地成套备份（数据库 + 文件，会短暂停应用） |
 | `scripts/offsite_backup.py`、`backup/Dockerfile` | 每日异地备份 worker（mongodump + restic → 阿里云 OSS），以及恢复校验 |
@@ -99,7 +100,8 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `DELETE /api/uploads/{id}` | 取消未完成的上传 |
 | `POST /api/uploads/{id}/renew` | 为进行中的 OSS 上传会话续签 |
 | `GET /api/documents?q=&limit=` | 列表与搜索（置顶在前，默认 100 条） |
-| `GET /api/documents?section=pinned&q=` | 全部置顶记录，按置顶时间倒序 |
+| `GET /api/documents?section=pinned&q=` | 置顶记录，按置顶时间倒序 |
+| `GET /api/documents?section=pinned&order=revised&q=&before=` | 置顶记录，按修改时间倒序分页，返回 `{documents, nextCursor}` |
 | `GET /api/documents?section=latest&q=&limit=20&before=` | 未置顶记录按最后修改时间倒序分页，返回 `{documents, nextCursor}`；把 `nextCursor` 作为 `before` 取下一页，为 `null` 时没有更多 |
 | `GET /api/documents?section=all&q=&limit=20&before=` | 置顶和未置顶一起按修改时间倒序分页，每条额外返回 `analyzed`、`targetTimeAnalyzed` 和 `targetTime`。每页最多 100 条，可继续翻页 |
 | `GET /api/documents/{id}` | 单条记录的当前版本 |
@@ -122,6 +124,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `PATCH /api/documents/{id}/pin` | `{pinned: true/false}`，置顶状态跟随记录，编辑后保留 |
 | `GET /api/timeline?date=YYYY-MM-DD` | 按记录时间查询某一天（按 `TIMEZONE`）的记录 |
 | `GET /api/target-timeline?date=YYYY-MM-DD` | 按目标时间查询某一天，省略 `date` 时取 `TIMEZONE` 的今天，返回 `{date, today, documents}` |
+| `GET /api/target-timeline/week?date=YYYY-MM-DD` | 查询指定日期所在的周，省略 `date` 时取 `TIMEZONE` 的今天，返回 `{weekStart, weekEnd, today, documents}`，首尾日期均包含在内 |
 | `GET /api/files/{id}/content[?download=1]` | 读取文件，支持 Range |
 | `GET /api/status` | 系统状态与未收到的告警，见下文 |
 | `POST /api/status/acks` | 收到告警：`{ids: [...]}`（1–100 个告警 ID），重复提交无副作用，所有设备同步 |
@@ -146,15 +149,16 @@ curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: cli-$(date +%s)" \
    `{content, fileIds}` POST `/api/ingest`。如果 PUT 响应丢失或签名过期，先调 complete。
    返回 `409` 且 `code` 为 `oss_object_missing` 时，通过 renew 取新签名，对同一会话重新上传。会话过期后创建新会话。
 4. 下载走原来的 `/api/files/{id}/content`。对 OSS 附件，客户端跟随 `302` 直接下载文件，按原文件名保存。
-   下载响应的 `Content-Type` 由 OSS 根据对象元数据返回。脚本跟随重定向时只向 Memory 发送认证头。
+   下载响应的 `Content-Type` 由 OSS 根据对象元数据返回。脚本跟随重定向时只向 Memory 发送认证头，
+   OSS 附件的公开元数据带有 `storageTier: 'oss'`。
 
 OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续保留原文件名、MIME 和大小。
 历史文件行仍按本地文件读取，OSS 文件的 `sha256` 为 `null`。
 
 记录对外的 `id` 始终是 `rootId`，编辑后不变；每个版本另有 `versionId`、`version`，编辑过的记录带 `editedAt`。
 
-网页的“我的记忆”分为置顶栏和最新栏，两栏独立加载，且在输入区显示之后才开始加载，不影响记录。最新栏每页 20 条，
-按 `(revisedAt, _id)` 做 `$lt` 键集分页，由 MongoDB 选用当前版本的索引。分页不使用 `skip` 或总数查询。
+网页的「全部」和「置顶」各用 20 条的 `(revisedAt, _id)` 键集分页。搜索结果有命中的整理字段时，附带 `searchMatches` 摘录。
+按周接口与按日接口共用目标时间索引，每周一次查询，覆盖当周的目标月、ISO 周、日和小时，只返回当前版本。
 
 `GET /api/status` 始终返回 200，返回 `{checkedAt, version, checks, alerts}`：
 
@@ -236,7 +240,7 @@ python3 skills/memory-analysis/scripts/run.py --env-file .secrets/memory.env --d
 
 ### 整理提问与私有笔记
 
-首页打开时加载待回答问题。每题都能自由输入，也可以选择助手提供的一个选项并补充文字。
+打开「记录」时读取待回答题目。页面核对题目和记录的 `versionId`，需要查看旧版时从历史版本读取。
 「稍后再答」仅在这次打开时收起问题，重开网页会再次出现。「跳过」会永久关闭该问题，并同步到其他设备。
 每个记录版本保留第一条成功提交的问题，同一版本重复请求返回原问题。编辑生成的新版本可以再次提问。
 
@@ -366,7 +370,11 @@ OSS 对象字节由独立的跨区域副本保管。本地备份恢复时也需�
 
 ## 测试与验证
 
+本地使用 Node.js 22 和锁文件构建，再运行 Python 测试。Docker 构建在 Node 阶段生成同一产物，运行镜像只包含静态文件和 Python 应用。
+
 ```sh
+npm --prefix frontend ci
+npm --prefix frontend run build
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/pytest                    # 单元测试，mongomock，无需数据库
 .venv/bin/pytest --cov              # 覆盖率
@@ -374,10 +382,10 @@ TEST_MONGO_URI="$ISOLATED_TEST_MONGO_URI" .venv/bin/pytest -m integration   # �
 git diff --check
 ```
 
-修改 `static/index.html` 后检查内联脚本语法：
+修改前端后重新构建，必要时检查自包含产物的内联脚本：
 
 ```sh
-node -e 'const fs=require("fs"); const html=fs.readFileSync("static/index.html","utf8"); const m=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]; if(m.length!==1) throw new Error(m.length); new Function(m[0][1]); console.log("inline JavaScript syntax OK")'
+node -e 'const fs=require("fs"); const html=fs.readFileSync("static/dist/index.html","utf8"); const m=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]; if(m.length!==1) throw new Error(m.length); new Function(m[0][1]); console.log("inline JavaScript syntax OK")'
 ```
 
 这台 Mac 是生产主机。集成和浏览器测试必须使用单独的测试实例、端口、临时存储和测试凭据。
@@ -387,26 +395,35 @@ node -e 'const fs=require("fs"); const html=fs.readFileSync("static/index.html",
 执行 `.venv/bin/pytest -m integration tests/test_oss_uploads.py`。它会写入真实的零字节文件和 100 MiB 文件，
 并尝试不同长度和重复 PUT。请使用独立的非生产桶和测试凭据，测试完成后由该测试桶的管理员清理测试对象。
 
-浏览器冒烟测试会写入数据，**只能对隔离的测试实例运行**：
+浏览器冒烟测试会写入数据，只对独立测试实例运行。下面的 fixture 使用 mongomock、临时文件目录、回环端口和专用测试凭据。
+每次运行使用一个新目录。安装 Playwright 后，先在一个终端启动 fixture：
 
 ```sh
-BASE_URL=http://127.0.0.1:8016 PLAYWRIGHT_MODULE=/path/to/playwright node tests/browser_smoke_test.cjs
+fixture_dir=$(mktemp -d)
+echo "$fixture_dir"
+PYTHONPATH=. TMPDIR="$fixture_dir" .venv/bin/python tests/browser_fixture.py --port 18349 --fixture-dir "$fixture_dir"
 ```
 
-它覆盖文字＋多文件保存、分片上传、图片压缩与原图、刷新后断点续传、大图预览、日记模板、置顶、搜索、
-快速拍照（Chromium 虚拟摄像头）和
-393 px 宽视口，不代表 iOS Safari 或 Android 真机。涉及界面时，另在 `393 × 852`、`432 × 960` 和 320 px
-宽视口检查：没有横向滚动，Safari 聚焦输入框不自动放大，刘海和底部手势区不遮挡内容。
-测试实例开启 OSS 直传时，把 `MEMORY_SMOKE_OSS_ORIGIN` 设为测试桶的 HTTPS 来源，脚本还会校验文件直传、
-确认请求丢失后刷新，以及复用已上传的对象。
-若测试实例配置了两类凭据，同时给测试进程提供 `MEMORY_SMOKE_OWNER_TOKEN` 和 `MEMORY_SMOKE_ASSISTANT_TOKEN`，
-还会验证助手写入图片文字和简写展开后的搜索、提问的提交回答、暂缓和跳过，以及目标时间写回、按日切换和手机视口。
+在另一个终端使用上一步输出的目录（`PLAYWRIGHT_MODULE` 指向已安装的 `playwright` 或 `playwright-core`）：
+
+```sh
+BASE_URL=http://127.0.0.1:18349 MEMORY_SMOKE_FIXTURE_DIR=/path/to/fixture \
+  MEMORY_SMOKE_OWNER_TOKEN=memory-smoke-owner MEMORY_SMOKE_ASSISTANT_TOKEN=memory-smoke-assistant \
+  PLAYWRIGHT_MODULE=/path/to/playwright node tests/browser_smoke_test.cjs
+```
+
+脚本使用 Chrome（可用 `PLAYWRIGHT_CHANNEL` 指定）和全新的浏览器上下文，覆盖三页导航与前进后退、搜索、置顶、编辑、历史、
+本地多附件与压缩、虚拟摄像头、断点续传、题目上下文和分页、键盘、周历跳转、离线启动和旧版草稿升级。
+可设置 `SCREENSHOT_DIR` 保存截图。视口覆盖 320、393、432 px 及桌面。真机 Safari 和 Android 的安装、触控和安全区需要另行验收。
+还可新建一个临时目录，用 `--oss` 启动 fixture，并给浏览器命令加 `MEMORY_SMOKE_OSS_ONLY=1`。它通过模拟附件桶
+验证浏览器直传、确认请求中断后的恢复和下载。
+真实 MongoDB 与 OSS 的集成测试使用独立服务，运行说明见上文。完成后停止测试 fixture。
 
 ## PWA 维护
 
-Safari 通过“分享 → 添加到主屏幕”安装，Chrome 通过菜单中的“安装应用”安装。Service Worker 只缓存 HTML、
-manifest 和图标，不缓存 `/api/`、`/health` 或文件内容。打开页面时先返回缓存的页面外壳并在后台更新，网络慢时也能立即记录；
-新版本通过新的 Service Worker 生效，首次安装不刷新页面，之后的更新只在输入区为空时刷新。
+Safari 通过「分享 → 添加到主屏幕」安装，Chrome 通过菜单中的「安装应用」安装。Service Worker 缓存对应版本的 HTML、
+manifest 和图标，离线从 `/` 启动。用户内容、API 和附件继续通过网络读取。
+新版本的 Service Worker 安装后，页面在存在未提交输入或操作时延后自动刷新。记录草稿仍可在重开应用后从相同 IndexedDB 读取。
 
 ## 版本号
 

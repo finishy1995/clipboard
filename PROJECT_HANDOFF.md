@@ -15,8 +15,8 @@
 
 1. 在隔离环境运行测试（见 README“测试与验证”）。生产应用、数据库、凭据和数据卷都不能作为测试目标。
 2. 从生产宿主机只读检查容器、健康状态和记录数量。
-3. 运行一次 `scripts/backup_memory.py`，并把 `Dockerfile`、`README.md`、`app`、`scripts`、`static`、`tests`
-   备份到 `.deploy-backups/<时间戳>/`。
+3. 运行一次 `scripts/backup_memory.py`，并把 `Dockerfile`、`.dockerignore`、`AGENTS.md`、`README.md`、
+   `app`、`scripts`、`static`、`frontend`（如存在）和 `tests` 的版本化文件备份到 `.deploy-backups/<时间戳>/`。
 4. 只更新程序文件，不覆盖 `compose.yaml`、`.env`、部署备份或数据卷。首次上线 v0.1.0 时，把生产 `compose.yaml`
    的镜像标签改为 `memory:latest`，之后发版不再修改。
 5. `docker compose up -d --build clipboard`，只重建应用服务。
@@ -52,6 +52,19 @@ v0.6.0 启动时会为 `assistant_questions` 建索引，原记录无需迁移�
 部署 v0.8.0 后，将仓库的 `skills/memory-analysis` 同步到 02:30 LaunchAgent 调用的本机 skill 路径。首次夜间运行会补查
 已整理条目的目标时间，现有记录版本无需迁移。可用 `--dry-run` 查看待处理数量。备份自动纳入 `document_target_times` 集合。
 若回滚到早于 v0.8.0 的应用镜像，同时恢复与应用匹配的 skill 版本。目标时间集合可保留供重新升级后使用。
+
+### v0.9.0 前端构建
+
+v0.9.0 增加 `frontend/index.html`、`frontend/src/`、`frontend/build.mjs`、`frontend/package.json` 和
+`frontend/package-lock.json`。部署前确认上一版本镜像已有独立标签（v0.8.0 可用 `memory:v0.8.0`），
+并按部署流程备份程序和数据。保留旧版备份中的 `static/index.html`。新版 Docker 构建用 Node.js 22 与 `npm ci`
+生成 `static/dist/index.html`，再复制到 Python 运行镜像。备份只需构建输入，不包含 `node_modules` 或生成的 `static/dist/`。
+周历新接口为只读，沿用现有目标时间数据和索引，数据库无需迁移。
+
+回滚 v0.9.0 时，优先使用已保留的 v0.8.0 镜像并按下文执行 `--no-build`。若从备份重建，成套恢复上一版本的
+`Dockerfile`、`.dockerignore`、`app/` 和 `static/`，并按对应版本恢复前端源文件；v0.8.0 的 FastAPI 直接读取
+`static/index.html`。回滚后在宿主机只读核对 `/health` 和 `/service-worker.js` 的版本。浏览器等新版或回滚版的
+Service Worker 接管页面后刷新，记录草稿沿用同一个 IndexedDB。
 
 ## 回滚
 

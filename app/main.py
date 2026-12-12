@@ -42,7 +42,7 @@ STATIC_FILES = {
        for name in ('icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png')},
 }
 # The app shell carries the version as a placeholder; it must change on every release so PWA caches roll over.
-VERSIONED_FILES = {'index.html', 'manifest.webmanifest', 'service-worker.js'}
+VERSIONED_FILES = {'dist/index.html', 'manifest.webmanifest', 'service-worker.js'}
 VERSION_PLACEHOLDER = b'__APP_VERSION__'
 
 
@@ -141,7 +141,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         if settings.oss:
             headers['Content-Security-Policy'] = headers['Content-Security-Policy'].replace(
                 "connect-src 'self';", f"connect-src 'self' {settings.oss.origin};")
-        return static_file('index.html', 'text/html; charset=utf-8', headers)
+        return static_file('dist/index.html', 'text/html; charset=utf-8', headers)
 
     def static_route(relative: str, media_type: str, cache: str):
         def handler():
