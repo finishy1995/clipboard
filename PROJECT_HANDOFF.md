@@ -10,6 +10,9 @@
 - 公网入口由 Cloudflare 保护。本机健康检查用 `http://127.0.0.1:8016`。
   **不能用仓库中的 `compose.yaml` 覆盖它，也不能覆盖生产 `.env`。**
 - Cloudflare、GitHub 和服务器凭据只保存在服务器私有配置中，不写入仓库、日志、Issue、提交信息或文档。
+- 2026-12-06：生产 Mac 的 `com.cloudflare.cloudflared` LaunchDaemon 已固定使用 HTTP/2（TCP 7844）。
+  原配置由管理员备份在 `/var/root/cloudflared-config-backups/`。重载时先等旧服务完全卸载，再加载配置。
+  本机 `http://127.0.0.1:20241/ready` 返回 HTTP 200 且 `readyConnections` 大于 0 时，表示隧道已连接。
 
 ## 部署
 
@@ -194,6 +197,11 @@ MongoDB 8.0 容器和本地文件系统 restic 仓库验证备份、增量、`ch
 通过生产宿主机核对存储、首页和 PWA 缓存版本，并手动触发 LaunchAgent，确认“记忆整理”显示 09:01 的成功执行时间。
 公网入口仍受 Cloudflare Access 保护。程序备份位于 `.deploy-backups/v0.6.1-20261204-085904/`，数据备份位于
 `backups/memory-daily/20261204-085919/`，可用 `memory:v0.6.0` 回滚应用镜像。
+
+2026-12-04：v0.7.1（`1ad0ad0`）已在生产上线，修复 OSS 附件下载。隔离单元测试 163 项通过。
+宿主机确认容器、存储和 PWA 缓存正常，部署后有 76 条有效记录、79 个版本。部署只替换应用容器，
+`memory-backup` 容器未重建或重启。部署前快照位于 `.deploy-backups/v0.7.1-20261204.0CFt7bTX/`，
+可用 `memory:v0.7.0` 回滚应用镜像。
 
 2026-12-12：v0.8.0（`6509403`）已在生产上线，并已同步 02:30 LaunchAgent 使用的全局 `memory-analysis` skill。
 171 项隔离单元测试和隔离 Chromium 冒烟测试通过。宿主机确认应用、存储、PWA 和目标日历接口正常，部署前后均为
