@@ -118,7 +118,7 @@ export function Goals({ active, goalWeeks, actions }) {
   return <section aria-labelledby="goals-heading">
     <header className="page-heading">
       <h1 id="goals-heading">目标</h1>
-      <button type="button" onClick={backToToday} disabled={!selectedWeek && pending}>回到今天</button>
+      <button type="button" className="today-button" onClick={backToToday} disabled={!selectedWeek && pending}>回到今天</button>
     </header>
     <div className="card calendar">
       <div className="section-header">
@@ -143,7 +143,7 @@ export function Goals({ active, goalWeeks, actions }) {
     {agenda.map(day => {
       const index = week.indexOf(day);
       const daily = documents.filter(({ targetTime }) => ['hour', 'day'].includes(targetTime.precision) && targetTime.value.startsWith(day));
-      return <section className="agenda-group" key={day}>
+      return <section className={`agenda-group${daily.length ? '' : ' empty-day'}`} key={day}>
         <h2 id={`agenda-${day}`} className="agenda-date" tabIndex={-1} ref={node => {
           if (node) days.current.set(day, node);
           else days.current.delete(day);

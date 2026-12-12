@@ -112,8 +112,9 @@ function App() {
           {!install.installed && <button type="button" onClick={async () => {
             try { if (!await install.promptInstall()) setInstallHelp(true); }
             catch { setInstallHelp(true); }
-          }}>安装</button>}
-          <button type="button" aria-label="刷新内容与检查更新" disabled={checking} onClick={refresh}>刷新</button>
+          }}><Icon name="download" /><span>安装</span></button>}
+          <button type="button" className={`icon-button${checking ? ' spinning' : ''}`} aria-label="刷新内容与检查更新"
+            title="刷新" disabled={checking} onClick={refresh}><Icon name="refresh" /></button>
         </div>
       </div>
     </header>

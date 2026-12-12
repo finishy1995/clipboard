@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from './api.js';
 import { DocumentCard } from './document-card.jsx';
-import { Arrow, ReadState } from './shared.jsx';
+import { Arrow, Icon, ReadState } from './shared.jsx';
 
 export function Memory({ active, revision, actions }) {
   const [section, setSection] = useState('pinned');
@@ -71,9 +71,12 @@ export function Memory({ active, revision, actions }) {
         setPagination(null);
       }
     }}>
-      <input type="search" ref={search} aria-label="搜索记忆" placeholder="搜索正文、附件和整理结果" maxLength={200}
-        value={input} onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
-        onChange={event => setInput(event.target.value)} />
+      <div className="search-field">
+        <Icon name="search" />
+        <input type="search" ref={search} aria-label="搜索记忆" placeholder="搜索正文、附件和整理结果" maxLength={200}
+          value={input} onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
+          onChange={event => setInput(event.target.value)} />
+      </div>
       {input && <button type="button" onClick={() => {
         setInput(''); setQuery(''); setPagination(null); search.current.focus();
       }}>清除</button>}

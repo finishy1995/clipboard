@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, documentPath } from './api.js';
-import { Arrow, DocumentContent, ReadState, useWorkspace } from './shared.jsx';
+import { Arrow, DocumentContent, Icon, ReadState, useWorkspace } from './shared.jsx';
 
 const EMPTY_ANSWER = { option: '', text: '' };
 
@@ -155,7 +155,7 @@ export function Questions({ active, onDirty }) {
 
   return <section className="card questions" aria-labelledby="questions-title">
     <div className="section-header">
-      <h2 id="questions-title" ref={!question ? heading : null} tabIndex={-1}>待回答的问题</h2>
+      <h2 id="questions-title" ref={!question ? heading : null} tabIndex={-1}><Icon name="sparkle" />待回答的问题</h2>
       {(questions.length > 0 || cursor) && <div className="actions">
         <Arrow direction="left" label="上一题" disabled={!index || loading || sending}
           onClick={() => setIndex(index - 1)} />

@@ -66,20 +66,20 @@ export function SystemStatus({ onOpen }) {
   return <>
     <button type="button" className={`status-button ${level}`} title={text} aria-label={`${text}，查看系统状态`}
       onClick={() => toggle(true)}><i />状态{alerts.length ? ` · ${alerts.length}` : ''}</button>
-    {open && <Modal title="系统状态" onClose={() => toggle(false)}>
+    {open && <Modal title="系统状态" onClose={() => toggle(false)} className="status-dialog">
       <h3>告警</h3>
-      {!alerts.length && <p>没有未处理的告警</p>}
+      {!alerts.length && <p className="muted">没有未处理的告警</p>}
       {alerts.map(alert => <article key={alert.id} className="card status-alert">
-        <strong>{alert.title}</strong> <span className={alert.level}>{LEVELS[alert.level]}</span>
+        <header><strong>{alert.title}</strong> <span className={`level ${alert.level}`}>{LEVELS[alert.level]}</span></header>
         <p>{alert.detail}</p>
         <p className="muted">发生于 {formatTime(alert.at)} · {alert.resolvedAt ? `已恢复于 ${formatTime(alert.resolvedAt)}` : '仍未恢复'}</p>
         <button type="button" disabled={busy} onClick={() => acknowledge([alert.id])}>收到</button>
       </article>)}
       {alerts.length > 1 && <button type="button" disabled={busy} onClick={() => acknowledge(alerts.map(alert => alert.id))}>全部收到</button>}
       <h3>当前状态</h3>
-      <p>{error || (report ? '服务器在线' : busy ? '正在检查…' : '还没有检查')}</p>
+      <p className={error ? 'error' : 'muted'}>{error || (report ? '服务器在线' : busy ? '正在检查…' : '还没有检查')}</p>
       <dl>{report?.checks.map(check => <div key={check.key} className="status-check">
-        <dt>{check.label} <span className={check.level}>{LEVELS[check.level]}</span></dt>
+        <dt>{check.label} <span className={`level ${check.level}`}>{LEVELS[check.level]}</span></dt>
         <dd>{check.summary}{check.at && <small>{check.atLabel} {formatTime(check.at)}</small>}</dd>
       </div>)}</dl>
       <div className="actions end">

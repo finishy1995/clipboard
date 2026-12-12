@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, documentPath } from './api.js';
-import { byteLength, formatTime, randomKey } from './format.js';
+import { byteLength, formatShortTime, formatTime, randomKey } from './format.js';
 import { MAX_TEXT_BYTES } from './composer-draft.js';
-import { DocumentContent, Highlight, Modal, ReadState, useWorkspace } from './shared.jsx';
+import { DocumentContent, Highlight, Icon, Modal, ReadState, useWorkspace } from './shared.jsx';
 
 async function copyText(text) {
   try {
@@ -132,26 +132,26 @@ function Edit({ edit, setEdit, close, changed }) {
 export function DocumentCard({ doc, query, actions, target = false }) {
   const { notify } = useWorkspace();
   const { edit, history, pinning, togglePin } = actions;
-  return <article className={`card entry${target ? ' goal-entry' : ''}`} data-entry-id={doc.id}>
+  return <article className={`card entry${target ? ' goal-entry' : ''}${doc.pinned ? ' pinned' : ''}`} data-entry-id={doc.id}>
     <header className="entry-meta">
-      <time dateTime={doc.capturedAt}>{formatTime(doc.capturedAt)}</time>
-      {doc.editedAt && <span>编辑于 {formatTime(doc.editedAt)}</span>}
-      {doc.pinned && <span className="today-badge">已置顶</span>}
+      {target && doc.targetTime.precision === 'hour' && <time className="hour">{doc.targetTime.value.slice(-2)}:00</time>}
+      <time dateTime={doc.capturedAt} title={formatTime(doc.capturedAt)}>{formatShortTime(doc.capturedAt)}</time>
+      {doc.editedAt && <span title={formatTime(doc.editedAt)}>编辑于 {formatShortTime(doc.editedAt)}</span>}
+      {doc.pinned && <span className="pin-badge"><Icon name="pin" />已置顶</span>}
     </header>
-    {target && doc.targetTime.precision === 'hour' && <time className="hour">{doc.targetTime.value.slice(-2)}:00</time>}
     <DocumentContent doc={doc} query={query} />
     {!!doc.searchMatches?.length && <p className="search-matches">
-      整理结果 <Highlight text={doc.searchMatches.join(' · ')} query={query} />
+      <strong>整理结果</strong> <Highlight text={doc.searchMatches.join(' · ')} query={query} />
     </p>}
     <footer className="actions entry-actions">
       {doc.content && <button type="button" onClick={async () => {
         try { await copyText(doc.content); notify('已复制文字'); }
         catch (error) { notify(error.message, true); }
-      }}>复制</button>}
-      <button type="button" onClick={() => edit(doc)}>编辑</button>
-      {doc.version >= 3 && <button type="button" onClick={() => history(doc)}>历史版本</button>}
-      <button type="button" aria-label={doc.pinned ? '取消置顶这条记忆' : '置顶这条记忆'}
-        disabled={Boolean(pinning)} onClick={() => togglePin(doc)}>{doc.pinned ? '取消置顶' : '置顶'}</button>
+      }}><Icon name="copy" />复制</button>}
+      <button type="button" onClick={() => edit(doc)}><Icon name="edit" />编辑</button>
+      {doc.version >= 3 && <button type="button" onClick={() => history(doc)}><Icon name="history" />历史版本</button>}
+      <button type="button" className={doc.pinned ? 'active' : ''} aria-label={doc.pinned ? '取消置顶这条记忆' : '置顶这条记忆'}
+        disabled={Boolean(pinning)} onClick={() => togglePin(doc)}><Icon name="pin" />{doc.pinned ? '取消置顶' : '置顶'}</button>
     </footer>
   </article>;
 }

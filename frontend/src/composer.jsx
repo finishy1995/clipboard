@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { diaryTemplate } from './dates.js';
+import { diaryTemplate, todayLabel } from './dates.js';
 import { byteLength, formatBytes } from './format.js';
 import { MAX_TEXT_BYTES } from './composer-draft.js';
 import { createQuickPhoto } from './images.js';
@@ -98,7 +98,10 @@ export function Composer({ draft, active, onCamera }) {
       setDragging(false);
       if (!busy) draft.addFiles(event.dataTransfer.files);
     }}>
-    <h1 id="composer-title">记录此刻</h1>
+    <header className="composer-head">
+      <h1 id="composer-title">记录此刻</h1>
+      <span className="muted">{todayLabel()}</span>
+    </header>
     <textarea id="content" ref={editor} aria-label="记录想法" placeholder="写下此刻的想法……"
       value={state.text} readOnly={busy} onChange={event => draft.setText(event.target.value)}
       onPaste={event => {
@@ -118,7 +121,7 @@ export function Composer({ draft, active, onCamera }) {
         return <li className="draft-file attachment-card" key={item.key}>
           {item.previewUrl ? <button type="button" className="draft-image" aria-label={`查看大图：${item.source.name}`}
             onClick={() => setImage({ src: item.previewUrl, name: item.source.name })}>
-            <img src={item.previewUrl} alt="" /></button> : <Icon name="clip" />}
+            <img src={item.previewUrl} alt="" /></button> : <span className="file-icon"><Icon name="file" /></span>}
           <div className="file-info">
             <span className="file-name">{item.source.name}</span>
             <small className="file-size">{file === item.source ? formatBytes(file.size) :
@@ -138,10 +141,10 @@ export function Composer({ draft, active, onCamera }) {
       <div className="actions composer-tools">
         <button type="button" disabled={busy} onClick={() => input.current.click()}><Icon name="clip" />添加文件</button>
         <button type="button" disabled={busy} aria-label="快速拍照上传" onClick={() => toggleCamera(true)}><Icon name="camera" />拍照</button>
-        <button type="button" id="diary-button" disabled={busy} onClick={diary}>日记模板</button>
+        <button type="button" id="diary-button" disabled={busy} onClick={diary}><Icon name="note" />日记模板</button>
       </div>
       <div className="actions save-tools">
-        <small className={size > MAX_TEXT_BYTES ? 'error' : ''}>{formatBytes(size)} / 200 KB</small>
+        <small className={`text-size${size > MAX_TEXT_BYTES ? ' error' : ''}`}>{formatBytes(size)} / 200 KB</small>
         <button type="button" id="save-button" className="primary" disabled={busy} onClick={draft.save}>{state.label}</button>
       </div>
     </div>

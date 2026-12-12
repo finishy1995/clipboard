@@ -7,14 +7,24 @@ export const useWorkspace = () => useContext(Workspace);
 
 export function Icon({ name }) {
   const paths = {
-    memory: 'M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h5',
-    record: 'M12 5H5v14h14v-7 M10 14l1-4 7-7 3 3-7 7z',
-    target: 'M4 6h16v14H4z M4 10h16 M8 3v5 M16 3v5 M8 14h2 M14 14h2',
+    memory: 'M12 3 3 7.5l9 4.5 9-4.5z M3 12l9 4.5 9-4.5 M3 16.5 12 21l9-4.5',
+    record: 'M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5 M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z',
+    target: 'M7 3v3 M17 3v3 M4 9.5h16 M6 5h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z M8 13.5h2 M14 13.5h2 M8 17h2',
     left: 'm14 6-6 6 6 6',
     right: 'm10 6 6 6-6 6',
-    clip: 'M8 13l6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8 M7 15a1.5 1.5 0 0 0 2 2l7-7',
-    camera: 'M3 7h5l2-3h4l2 3h5v13H3z M15 13a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
+    clip: 'M21 11 12.3 19.7a5.7 5.7 0 0 1-8-8L13 3a3.8 3.8 0 0 1 5.4 5.4l-8.7 8.7a1.9 1.9 0 0 1-2.7-2.7L15 6.4',
+    camera: 'M22 18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h3l2-3h6l2 3h3a2 2 0 0 1 2 2z M15.5 13a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Z',
     close: 'm6 6 12 12 M18 6 6 18',
+    note: 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z M14 3v5h5 M9 13h6 M9 17h4',
+    file: 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z M14 3v5h5',
+    copy: 'M10 9h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1Z M6 15H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1',
+    edit: 'M12 20h8 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
+    pin: 'M12 16v5 M8 3h8 M9.5 3v6.5L6 14v2h12v-2l-3.5-4.5V3',
+    history: 'M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8.5 M3.5 3.5v5h5 M12 7.5V12l3 2',
+    search: 'M11 18.5a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 15Z M20.5 20.5l-4.2-4.2',
+    refresh: 'M20.5 12a8.5 8.5 0 0 1-14.7 5.8L3.5 15.5 M3.5 20.5v-5h5 M3.5 12a8.5 8.5 0 0 1 14.7-5.8l2.3 2.3 M20.5 3.5v5h-5',
+    download: 'M12 3.5v11 M7 10l5 5 5-5 M5 20.5h14',
+    sparkle: 'M12 3.5l1.7 4.8 4.8 1.7-4.8 1.7L12 16.5l-1.7-4.8L5.5 10l4.8-1.7z M18.5 15l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z',
   };
   return <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none"
     stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>;
@@ -84,12 +94,14 @@ export function Attachments({ files, query }) {
           <a href={fileUrl(file, true)}>下载</a></figcaption>
       </figure>)}</div>}
     {others.map(file => <div className="attachment-card" key={file.id}>
-      <Icon name="clip" />
+      <span className="file-icon"><Icon name="file" /></span>
       <div className="file-info"><span className="file-name"><Highlight text={file.name} query={query} /></span>
         <small>{formatBytes(file.size)}</small></div>
-      {INLINE_TYPES.has(file.mimeType) && file.storageTier !== 'oss' &&
-        <a href={fileUrl(file)} target="_blank" rel="noreferrer">预览</a>}
-      <a href={fileUrl(file, true)}>下载</a>
+      <span className="file-links">
+        {INLINE_TYPES.has(file.mimeType) && file.storageTier !== 'oss' &&
+          <a href={fileUrl(file)} target="_blank" rel="noreferrer">预览</a>}
+        <a href={fileUrl(file, true)}>下载</a>
+      </span>
     </div>)}
   </div>;
 }

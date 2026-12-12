@@ -11,6 +11,10 @@ export function shortDay(day) {
   return `${Number(day.slice(5, 7))}月${Number(day.slice(8, 10))}日`;
 }
 
+export function todayLabel(date = new Date()) {
+  return `${date.getMonth() + 1}月${date.getDate()}日 周${'日一二三四五六'[date.getDay()]}`;
+}
+
 const DIARY_TEMPLATE = `# 日记｜{{date}} {{weekday}}
 心情/能量：😊 /5｜⚡ /5
 
