@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import { createRoot } from 'react-dom/client';
 import { createComposerDraft } from './composer-draft.js';
 import { Composer } from './composer.jsx';
-import { Goals } from './goals.jsx';
+import { useDocumentActions } from './document-card.jsx';
+import { Goals, useGoalWeeks } from './goals.jsx';
 import { Memory } from './memory.jsx';
 import { Questions } from './questions.jsx';
 import { useInstall, useShellUpdates } from './pwa.js';
@@ -10,7 +11,7 @@ import { Icon, ImageViewer, Modal, Workspace } from './shared.jsx';
 import { SystemStatus } from './status.jsx';
 import './style.css';
 
-const PAGES = [['memory', '记忆'], ['record', '记录'], ['target', '目标']];
+const PAGES = [['memory', '回忆'], ['record', '记录'], ['target', '目标']];
 
 function currentPage() {
   const page = new URL(location.href).searchParams.get('page');
@@ -43,6 +44,11 @@ function App() {
     setNotice({ message, error });
     timer.current = setTimeout(() => setNotice(null), error ? 6500 : 3600);
   }, []);
+  const goalWeeks = useGoalWeeks();
+  const actions = useDocumentActions({ notify, onEditing: setEditing, onEditDirty: setEditDirty, changed: doc => {
+    goalWeeks.updateDocument(doc);
+    changed();
+  } });
   const [draft] = useState(() => createComposerDraft(notify, changed));
   const state = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
   const install = useInstall();
@@ -51,7 +57,7 @@ function App() {
 
   useEffect(() => {
     draft.restore();
-    const online = () => { changed(); draft.retry(); };
+    const online = () => draft.retry();
     const pop = () => { setPage(currentPage()); setImage(null); };
     window.addEventListener('online', online);
     window.addEventListener('popstate', pop);
@@ -59,7 +65,7 @@ function App() {
       window.removeEventListener('online', online);
       window.removeEventListener('popstate', pop);
     };
-  }, [draft, changed]);
+  }, [draft]);
 
   useEffect(() => {
     if (!questionDirty && !editDirty && !state.saving) return;
@@ -67,14 +73,6 @@ function App() {
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [editDirty, questionDirty, state.saving]);
-
-  useEffect(() => {
-    if (page === 'record' || state.saving || editing) return;
-    const interval = setInterval(() => {
-      if (document.visibilityState === 'visible' && navigator.onLine) changed();
-    }, 30000);
-    return () => clearInterval(interval);
-  }, [changed, editing, page, state.saving]);
 
   function navigate(event, next) {
     if (event.button !== 0 || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -87,9 +85,10 @@ function App() {
 
   async function refresh() {
     setChecking(true);
+    changed();
+    goalWeeks.refresh();
     try {
       await updates.check();
-      changed();
     } catch {
       notify('暂时无法检查应用更新', true);
     } finally {
@@ -119,18 +118,18 @@ function App() {
       </div>
     </header>
     <main>
-      <div hidden={page !== 'memory'}><Memory active={page === 'memory'} revision={revision} changed={changed}
-        onEditing={setEditing} onEditDirty={setEditDirty} /></div>
+      <div hidden={page !== 'memory'}><Memory active={page === 'memory'} revision={revision} actions={actions} /></div>
       <div hidden={page !== 'record'}>
         <Composer active={page === 'record'} draft={draft} onCamera={setCamera} />
         <Questions active={page === 'record'} onDirty={setQuestionDirty} />
       </div>
-      <div hidden={page !== 'target'}><Goals active={page === 'target'} revision={revision} /></div>
+      <div hidden={page !== 'target'}><Goals active={page === 'target'} goalWeeks={goalWeeks} actions={actions} /></div>
     </main>
     <div aria-live="polite" role="status" className="announcer">
       {notice && <div className={`toast${notice.error ? ' toast-error' : ''}`}>{notice.message}</div>}
       {updates.available && <div className="toast">应用已更新，提交或清空当前输入后将自动刷新</div>}
     </div>
+    {actions.dialogs}
     {image && <ImageViewer image={image} close={() => setImage(null)} />}
     {installHelp && <Modal title="安装 Memory" onClose={() => setInstallHelp(false)}>
       <p>在 iPhone 或 iPad 上打开 Safari 的分享菜单，选择「添加到主屏幕」。在 Chrome 中，打开浏览器菜单并选择「安装应用」。</p>

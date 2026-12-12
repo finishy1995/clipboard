@@ -86,9 +86,9 @@ main { max-width: 810px; margin: auto; padding: 28px 22px 45px; }
 }
 .page-heading { margin-bottom: 16px; }
 .composer h1 { margin-bottom: 13px; }
-.composer textarea { min-height: 155px; }
+.composer textarea { min-height: 233px; }
 .composer.dragging { outline: 2px dashed var(--focus); outline-offset: -5px; }
-.composer-footer { margin-top: 13px; flex-wrap: wrap; }
+.composer-footer { margin-top: 13px; flex-wrap: wrap; gap: 15px; }
 .save-tools { margin-left: auto; }
 .draft-files { margin: 12px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
 .draft-image { width: 42px; height: 42px; padding: 0; flex: 0 0 auto; overflow: hidden; }
@@ -184,7 +184,7 @@ dialog .card { padding: 12px; }
   .site-nav a { flex: 1 1 0; max-width: 175px; flex-direction: column; gap: 2px; padding: 3px 0; min-height: 48px; font-size: .81rem; }
   main { padding: 12px max(12px, env(safe-area-inset-right)) calc(74px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
   .card { padding: 13px; }
-  .composer textarea { min-height: 142px; }
+  .composer textarea { min-height: 213px; }
   .composer-tools button { min-height: 42px; padding-inline: 8px; }
   .questions { margin-top: 12px; }
   .agenda-date { scroll-margin-top: calc(64px + env(safe-area-inset-top)); }

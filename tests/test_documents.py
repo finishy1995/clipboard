@@ -184,3 +184,25 @@ def test_revised_pinned_section_paginates_in_revision_order(client):
     second = client.get('/api/documents', params=params | {'before': first['nextCursor']}).json()
     assert [doc['id'] for doc in second['documents']] == [older['id']]
     assert second['nextCursor'] is None
+
+
+def test_all_first_page_can_include_older_pinned_search_results(client):
+    older = add(client, 'match first', captured_at='2026-11-01T00:00:00Z')
+    newer = add(client, 'match second', captured_at='2026-11-02T00:00:00Z')
+    latest = add(client, 'match unpinned', captured_at='2026-11-03T00:00:00Z')
+    excluded = add(client, 'unrelated', captured_at='2026-11-04T00:00:00Z')
+    for doc in (older, newer, excluded):
+        assert client.patch(f"/api/documents/{doc['id']}/pin", json={'pinned': True}).status_code == 200
+
+    params = {'section': 'all', 'q': 'match', 'limit': 1, 'pinned_page': True}
+    first = client.get('/api/documents', params=params).json()
+    assert [doc['id'] for doc in first['documents']] == [latest['id']]
+    assert [doc['id'] for doc in first['pinnedPage']['documents']] == [newer['id']]
+
+    next_pinned = client.get('/api/documents', params={
+        'section': 'pinned', 'order': 'revised', 'q': 'match',
+        'before': first['pinnedPage']['nextCursor'],
+    }).json()
+    assert [doc['id'] for doc in next_pinned['documents']] == [older['id']]
+    assert next_pinned['nextCursor'] is None
+    assert 'pinnedPage' not in client.get('/api/documents', params=params | {'before': first['nextCursor']}).json()

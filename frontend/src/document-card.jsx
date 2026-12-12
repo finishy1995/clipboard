@@ -1,0 +1,192 @@
+import { useEffect, useRef, useState } from 'react';
+import { api, documentPath } from './api.js';
+import { byteLength, formatTime, randomKey } from './format.js';
+import { MAX_TEXT_BYTES } from './composer-draft.js';
+import { DocumentContent, Highlight, Modal, ReadState, useWorkspace } from './shared.jsx';
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const input = document.createElement('textarea');
+    input.value = text;
+    input.style.cssText = 'position:fixed;left:-10000px';
+    document.body.append(input);
+    input.select();
+    try {
+      if (!document.execCommand('copy')) throw new Error('无法复制，请手动选中文字');
+    } finally {
+      input.remove();
+    }
+  }
+}
+
+function History({ doc, close, changed }) {
+  const { notify } = useWorkspace();
+  const [versions, setVersions] = useState(null);
+  const [error, setError] = useState(null);
+  const [restoring, setRestoring] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const attempt = useRef(null);
+  const path = `${documentPath(doc.id)}/versions`;
+  useEffect(() => {
+    const controller = new AbortController();
+    api(path, { signal: controller.signal }).then(result => {
+      if (!controller.signal.aborted) setVersions(result.versions);
+    }).catch(error => {
+      if (!controller.signal.aborted) setError(error);
+    });
+    return () => controller.abort();
+  }, [path, revision]);
+
+  async function restore(version) {
+    const current = versions.find(item => item.current);
+    if (!current || !window.confirm(`用第 ${version.version} 版的文字生成一个新版本吗？现有版本都会保留。`)) return;
+    const signature = `${current.versionId}:${version.versionId}`;
+    if (attempt.current?.signature !== signature) attempt.current = { signature, key: randomKey() };
+    setRestoring(true);
+    try {
+      const result = await api(`${path}/${encodeURIComponent(version.versionId)}/restore`, {
+        method: 'POST', headers: { 'Idempotency-Key': attempt.current.key }, json: { baseVersionId: current.versionId },
+      });
+      changed(result.document);
+      close();
+      notify(result.document.versionId === current.versionId ? '与当前内容相同' : `已恢复第 ${version.version} 版的文字`);
+    } catch (error) {
+      notify(error.message, true);
+      if (error.status === 409) setRevision(revision + 1);
+    } finally {
+      setRestoring(false);
+    }
+  }
+
+  return <Modal title="历史版本" onClose={() => { if (!restoring) close(); }}>
+    {error || !versions ? <ReadState error={error} retry={() => { setError(null); setRevision(revision + 1); }} /> :
+      versions.map(version => <article className="card version" key={version.versionId}>
+        <header className="entry-meta">
+          <strong>第 {version.version} 版{version.current ? ' · 当前' : ''}</strong>
+          <time dateTime={version.createdAt}>{formatTime(version.createdAt)}</time>
+          {version.restoredFromVersion && <span>恢复自第 {version.restoredFromVersion} 版</span>}
+        </header>
+        <DocumentContent doc={version} />
+        {!version.current && <button type="button" disabled={restoring} onClick={() => restore(version)}>恢复为此版本</button>}
+      </article>)}
+  </Modal>;
+}
+
+function Edit({ edit, setEdit, close, changed }) {
+  const { notify } = useWorkspace();
+  const [saving, setSaving] = useState(false);
+  const attempt = useRef(null);
+  const path = documentPath(edit.doc.id);
+  const dirty = edit.text !== edit.doc.content;
+  async function save() {
+    if (saving) return;
+    if (!dirty) { close(); return; }
+    if (byteLength(edit.text) > MAX_TEXT_BYTES) { notify('文字不能超过 200 KB', true); return; }
+    const baseVersionId = edit.doc.versionId;
+    const signature = JSON.stringify([baseVersionId, edit.text]);
+    if (attempt.current?.signature !== signature) attempt.current = { signature, key: randomKey() };
+    setSaving(true);
+    try {
+      const { document } = await api(`${path}/versions`, {
+        method: 'POST', headers: { 'Idempotency-Key': attempt.current.key }, json: { baseVersionId, content: edit.text },
+      });
+      changed(document);
+      close();
+      notify('修改已保存');
+    } catch (error) {
+      if (error.status === 409) {
+        try {
+          const { document } = await api(path);
+          setEdit({ ...edit, doc: document });
+          changed(document);
+          notify('已载入最新版本，保留了你输入的文字。请确认后再保存', true);
+        } catch (refreshError) { notify(refreshError.message, true); }
+      } else notify(error.message, true);
+    } finally {
+      setSaving(false);
+    }
+  }
+  function dismiss() {
+    if (!saving && (!dirty || window.confirm('放弃未保存的修改吗？'))) close();
+  }
+  return <Modal title="编辑记忆" onClose={dismiss}>
+    <form onSubmit={event => { event.preventDefault(); save(); }}>
+      <textarea aria-label="记忆文字" value={edit.text} readOnly={saving} rows={9} autoFocus
+        onChange={event => setEdit({ ...edit, text: event.target.value })}
+        onKeyDown={event => {
+          if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            save();
+          }
+        }} />
+      <div className="actions end">
+        <button type="button" disabled={saving} onClick={dismiss}>取消</button>
+        <button type="submit" className="primary" disabled={saving}>{saving ? '保存中…' : '保存修改'}</button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+export function DocumentCard({ doc, query, actions, target = false }) {
+  const { notify } = useWorkspace();
+  const { edit, history, pinning, togglePin } = actions;
+  return <article className={`card entry${target ? ' goal-entry' : ''}`} data-entry-id={doc.id}>
+    <header className="entry-meta">
+      <time dateTime={doc.capturedAt}>{formatTime(doc.capturedAt)}</time>
+      {doc.editedAt && <span>编辑于 {formatTime(doc.editedAt)}</span>}
+      {doc.pinned && <span className="today-badge">已置顶</span>}
+    </header>
+    {target && doc.targetTime.precision === 'hour' && <time className="hour">{doc.targetTime.value.slice(-2)}:00</time>}
+    <DocumentContent doc={doc} query={query} />
+    {!!doc.searchMatches?.length && <p className="search-matches">
+      整理结果 <Highlight text={doc.searchMatches.join(' · ')} query={query} />
+    </p>}
+    <footer className="actions entry-actions">
+      {doc.content && <button type="button" onClick={async () => {
+        try { await copyText(doc.content); notify('已复制文字'); }
+        catch (error) { notify(error.message, true); }
+      }}>复制</button>}
+      <button type="button" onClick={() => edit(doc)}>编辑</button>
+      {doc.version >= 3 && <button type="button" onClick={() => history(doc)}>历史版本</button>}
+      <button type="button" aria-label={doc.pinned ? '取消置顶这条记忆' : '置顶这条记忆'}
+        disabled={Boolean(pinning)} onClick={() => togglePin(doc)}>{doc.pinned ? '取消置顶' : '置顶'}</button>
+    </footer>
+  </article>;
+}
+
+export function useDocumentActions({ changed, notify, onEditing, onEditDirty }) {
+  const [editing, setEditing] = useState(null);
+  const [history, setHistory] = useState(null);
+  const [pinning, setPinning] = useState(null);
+  useEffect(() => { onEditing(Boolean(editing || history || pinning)); }, [editing, history, pinning, onEditing]);
+  useEffect(() => {
+    onEditDirty(Boolean(editing && editing.text !== editing.doc.content));
+  }, [editing, onEditDirty]);
+
+  async function togglePin(doc) {
+    if (pinning) return;
+    setPinning(doc.id);
+    try {
+      const { document } = await api(`${documentPath(doc.id)}/pin`, { method: 'PATCH', json: { pinned: !doc.pinned } });
+      changed(document);
+      notify(doc.pinned ? '已取消置顶' : '记忆已置顶');
+    } catch (error) {
+      notify(error.message, true);
+    } finally {
+      setPinning(null);
+    }
+  }
+
+  return {
+    edit: doc => setEditing({ doc, text: doc.content }),
+    history: setHistory,
+    pinning,
+    togglePin,
+    dialogs: <>
+      {editing && <Edit edit={editing} setEdit={setEditing} close={() => setEditing(null)} changed={changed} />}
+      {history && <History doc={history} close={() => setHistory(null)} changed={changed} />}
+    </>,
+  };
+}

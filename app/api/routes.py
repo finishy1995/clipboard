@@ -153,7 +153,7 @@ def cancel_upload(upload_id: str, request: Request):
 
 @reader_router.get('/documents', summary='记录列表与搜索')
 def list_documents(request: Request, q: str = '', limit: int | None = None,
-                   section: str = '', before: str | None = None, order: str = ''):
+                   section: str = '', before: str | None = None, order: str = '', pinned_page: bool = False):
     documents = request.app.state.documents
     if section == 'pinned':
         if order == 'revised':
@@ -162,7 +162,10 @@ def list_documents(request: Request, q: str = '', limit: int | None = None,
     if section == 'latest':
         return documents.latest_page(q, limit, before)
     if section == 'all':
-        return documents.latest_page(q, limit, before, include_pinned=True)
+        page = documents.latest_page(q, limit, before, include_pinned=True)
+        if pinned_page and not before:
+            page['pinnedPage'] = documents.latest_page(q, limit, pinned_only=True)
+        return page
     require(section == '', 'section 只能是 pinned、latest 或 all')
     return {'documents': documents.list(q, limit)}
 

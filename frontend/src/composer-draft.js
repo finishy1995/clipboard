@@ -24,7 +24,7 @@ function asFile(blob, name, type) {
 }
 
 export function createComposerDraft(notify, onSave) {
-  let state = { ready: false, text: '', files: [], saving: false, label: '存入 Memory' };
+  let state = { ready: false, text: '', files: [], saving: false, label: '记录' };
   let pendingSave = null;
   let retryWhenOnline = false;
   let writes = Promise.resolve();
@@ -211,10 +211,10 @@ export function createComposerDraft(notify, onSave) {
         }
       }
       retryWhenOnline = !error.status;
-      notify(error.status ? error.message : '网络不稳定，上传已暂停。联网后会自动继续，也可以再点“存入 Memory”', true);
+      notify(error.status ? error.message : '网络不稳定，上传已暂停。联网后会自动继续，也可以再点“记录”', true);
       return false;
     } finally {
-      update({ saving: false, label: '存入 Memory' });
+      update({ saving: false, label: '记录' });
     }
   }
 

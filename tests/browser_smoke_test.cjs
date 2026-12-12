@@ -48,7 +48,11 @@ const editor = page => page.locator('#content');
 const entry = (page, text) => page.locator('.memory-list .entry', { hasText: text });
 const current = async (page, label) => assert.equal(await nav(page, label).getAttribute('aria-current'), 'page');
 const waitDraft = (page, text) => page.waitForFunction(value => document.querySelector('#content')?.value === value, text);
-const clickMemory = async (page, text) => { await nav(page, '记忆').click(); await entry(page, text).waitFor(); };
+const clickMemory = async (page, text) => {
+  await nav(page, '回忆').click();
+  await button(page, '全部').click();
+  await entry(page, text).waitFor();
+};
 const shot = (page, name) => SHOTS && page.screenshot({ path: path.join(SHOTS, name), animations: 'disabled' });
 
 async function checkWidth(page, width, height) {
@@ -101,7 +105,7 @@ async function attachmentsAndMemory(page, context) {
   await page.goto(BASE);
   await heading(page, '记录此刻').waitFor();
   await current(page, '记录');
-  assert.equal(await heading(page, '记忆').isVisible(), false);
+  assert.equal(await heading(page, '回忆').isVisible(), false);
   await checkWidth(page, 320, 700);
   await checkWidth(page, 393, 852);
   await shot(page, 'mobile-record.png');
@@ -116,17 +120,18 @@ async function attachmentsAndMemory(page, context) {
     file('photo.png', 'image/png', PNG),
     file(report, 'application/pdf', Buffer.alloc(2500 * 1024, 7)),
   ]);
-  await nav(page, '记忆').focus();
+  await nav(page, '回忆').focus();
   await page.keyboard.press('Enter');
-  await current(page, '记忆');
+  await current(page, '回忆');
+  assert.equal(await button(page, '置顶').getAttribute('aria-pressed'), 'true');
   await page.goBack();
   await current(page, '记录');
   assert.equal(await editor(page).inputValue(), originalText);
   assert.equal(await page.locator('.draft-file').count(), 2);
   await page.goForward();
-  await current(page, '记忆');
+  await current(page, '回忆');
   await nav(page, '记录').click();
-  await button(page, '存入 Memory').click();
+  await button(page, '记录').click();
   await waitDraft(page, '');
   await current(page, '记录');
 
@@ -150,6 +155,17 @@ async function attachmentsAndMemory(page, context) {
   await clickMemory(page, '# 日记｜');
   await first.getByRole('button', { name: '置顶这条记忆' }).click();
   await first.getByRole('button', { name: '取消置顶这条记忆' }).waitFor();
+  let listReads = 0;
+  const countLists = request => { if (new URL(request.url()).pathname === '/api/documents') listReads++; };
+  page.on('request', countLists);
+  for (const view of ['置顶', '全部', '置顶']) {
+    await button(page, view).click();
+    assert.equal(await first.isVisible(), true);
+    assert.equal(await page.locator('.memory-list').getAttribute('aria-busy'), 'false');
+  }
+  assert.equal(listReads, 0);
+  page.off('request', countLists);
+  await button(page, '全部').click();
   assert.match(await page.locator('.memory-list .entry').first().innerText(), /日记/, 'all sorts by revision, including pinned');
   await button(page, '置顶').click();
   await first.waitFor();
@@ -171,10 +187,15 @@ async function attachmentsAndMemory(page, context) {
   assert.equal(await search.inputValue(), 'Harbor');
   assert.equal(await button(page, '置顶').getAttribute('aria-pressed'), 'true');
   await button(page, '清除').click();
+  assert.equal(await first.getByRole('button', { name: '历史版本' }).count(), 0);
+  await first.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.getByRole('textbox', { name: '记忆文字' }).fill('第一条的第二版');
+  await button(page, '保存修改').click();
+  await first.getByText('第一条的第二版', { exact: true }).waitFor();
+  assert.equal(await first.getByRole('button', { name: '历史版本' }).count(), 0);
   await first.getByRole('button', { name: '编辑', exact: true }).click();
   await page.getByRole('textbox', { name: '记忆文字' }).fill('第一条的新版本');
   await button(page, '保存修改').click();
-  await first.getByText('第一条的新版本', { exact: true }).waitFor();
   await first.getByRole('button', { name: '历史版本' }).click();
   await page.getByRole('dialog').getByText(originalText, { exact: true }).waitFor();
   await page.keyboard.press('Escape');
@@ -191,7 +212,7 @@ async function attachmentsAndMemory(page, context) {
   await nav(page, '记录').click();
   await addNoiseImage(page, 'compress.png');
   await page.locator('.draft-file .file-size').getByText(/→/).waitFor();
-  await button(page, '存入 Memory').click();
+  await button(page, '记录').click();
   await page.locator('.draft-file').waitFor({ state: 'hidden' });
   await clickMemory(page, 'compress.jpg');
   await page.waitForFunction(() => [...document.images].some(img => img.alt === 'compress.jpg' && img.naturalWidth === 1280));
@@ -204,7 +225,7 @@ async function attachmentsAndMemory(page, context) {
   const interrupted = route => route.request().method() === 'PATCH' && ++chunks > 1
     ? route.abort('internetdisconnected') : route.continue();
   await page.route('**/api/uploads/*', interrupted);
-  await button(page, '存入 Memory').click();
+  await button(page, '记录').click();
   await page.getByText(/网络不稳定，上传已暂停/).waitFor({ timeout: 45000 });
   await page.unroute('**/api/uploads/*', interrupted);
   await page.reload();
@@ -212,7 +233,7 @@ async function attachmentsAndMemory(page, context) {
   await page.locator('.draft-file').waitFor();
   let resumed = 0;
   page.on('request', request => { if (request.method() === 'PATCH' && request.url().includes('/api/uploads/')) resumed++; });
-  await button(page, '存入 Memory').click();
+  await button(page, '记录').click();
   await page.locator('.draft-file').waitFor({ state: 'hidden' });
   assert.equal(resumed, Math.ceil(size / (1024 * 1024)) - 1);
   await clickMemory(page, 'resume.png');
@@ -281,7 +302,7 @@ async function questionsAndGoals(page, context, entryId) {
   await button(page, '下一题').click();
   await heading(page, old.question.question).waitFor();
   assert.equal(pageReads, 1);
-  await page.getByText('原记录 · 第 2 版', { exact: true }).waitFor();
+  await page.getByText('原记录 · 第 3 版', { exact: true }).waitFor();
   assert.match(await page.locator('.question-excerpt').innerText(), /第一条的新版本/);
   await page.locator('.question-context summary').click();
   await page.locator('.question-context img').waitFor();
@@ -301,26 +322,56 @@ async function questionsAndGoals(page, context, entryId) {
     ['每日项目', 'day', otherDay], ['晚间目标', 'hour', otherDay + 'T18'], ['早间目标', 'hour', otherDay + 'T08'],
   ];
   for (const [content, precision, value] of goals) {
-    const { document } = await api(context, '/api/ingest', { method: 'POST', data: { content } });
+    let { document } = await api(context, '/api/ingest', { method: 'POST', data: { content } });
+    if (precision === 'week') {
+      for (const text of ['整周项目第二版', content]) {
+        ({ document } = await api(context, `/api/documents/${document.id}/versions`, {
+          method: 'POST', data: { baseVersionId: document.versionId, content: text },
+        }));
+      }
+    }
     await api(context, `/api/documents/${document.id}/target-time`, { method: 'PUT', assistant: true, data: {
       versionId: document.versionId, targetTime: { precision, value },
     } });
   }
-  const memory = nav(page, '记忆');
+  const memory = nav(page, '回忆');
   await memory.click();
+  await button(page, '全部').click();
+  await page.locator('.memory-list .entry').first().waitFor();
   await button(page, '下一页').click();
   await page.getByText('第 2 页', { exact: true }).waitFor();
   await button(page, '上一页').click();
   await page.getByText('第 1 页', { exact: true }).waitFor();
 
+  const reads = [];
+  const countWeeks = request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/target-timeline/week') reads.push(url.searchParams.get('date'));
+  };
+  page.on('request', countWeeks);
   await nav(page, '目标').click();
+  const prefetched = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/target-timeline/week' && url.searchParams.has('date') && response.ok();
+  });
+  await button(page, '刷新内容与检查更新').click();
+  await prefetched;
   await page.getByRole('button', { name: `${otherDay}，有目标`, exact: true }).click();
+  assert.equal(await page.locator('.agenda-date').first().getAttribute('id'), `agenda-${wk.today}`);
   const day = page.locator(`#agenda-${otherDay}`);
   assert.equal(await day.evaluate(node => document.activeElement === node), true);
   assert.deepEqual(await day.locator('..').locator('article pre').allTextContents(), ['每日项目', '早间目标', '晚间目标']);
   assert.equal(await page.locator('.agenda-group').getByText('整周项目', { exact: true }).count(), 1);
   assert.equal(await page.locator('.agenda-group').getByText('整月项目', { exact: true }).count(), 1);
   assert.match(await page.locator('.calendar-day[aria-current="date"]').getAttribute('aria-label'), new RegExp(wk.today));
+  const weekGoal = page.locator('.goal-entry', { hasText: '整周项目' });
+  await weekGoal.getByRole('button', { name: '复制', exact: true }).click();
+  await page.getByText('已复制文字', { exact: true }).waitFor();
+  await weekGoal.getByRole('button', { name: '置顶这条记忆' }).click();
+  await weekGoal.getByRole('button', { name: '取消置顶这条记忆' }).waitFor();
+  await weekGoal.getByRole('button', { name: '历史版本' }).click();
+  await page.getByRole('dialog').getByText('整周项目第二版', { exact: true }).waitFor();
+  await page.keyboard.press('Escape');
   await page.setViewportSize({ width: 393, height: 852 });
   await page.evaluate(() => scrollTo(0, 0));
   await shot(page, 'mobile-goals.png');
@@ -328,7 +379,8 @@ async function questionsAndGoals(page, context, entryId) {
   const dates = page.getByRole('navigation', { name: '本周日期' });
   await dates.getByRole('button', { name: new RegExp(wk.weekStart) }).waitFor({ state: 'detached' });
   const nextWeek = await dates.getByRole('button').first().getAttribute('aria-label');
-  await nav(page, '记忆').click();
+  assert.deepEqual(reads, [null, nextWeek.split('，')[0]]);
+  await nav(page, '回忆').click();
   await page.goBack();
   assert.equal(await dates.getByRole('button').first().getAttribute('aria-label'), nextWeek);
   await button(page, '上一周').click();
@@ -338,6 +390,23 @@ async function questionsAndGoals(page, context, entryId) {
   await button(page, '回到今天').click();
   await page.locator('.calendar-day[aria-current="date"]').waitFor();
   await page.waitForFunction(today => document.activeElement.id === `agenda-${today}`, wk.today);
+  assert.equal(reads.length, 3, 'refresh reads current and next, and first visit to the previous week reads once');
+  await button(page, '上一周').click();
+  await dates.getByRole('button', { name: new RegExp(reads[2]) }).waitFor();
+  await button(page, '下一周').click();
+  await page.locator('.calendar-day[aria-current="date"]').waitFor();
+  await button(page, '下一周').click();
+  await dates.getByRole('button', { name: new RegExp(nextWeek) }).waitFor();
+  assert.equal(reads.length, 3, 'returning to cached weeks, including empty weeks, does not read again');
+  await button(page, '回到今天').click();
+  await weekGoal.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.getByRole('textbox', { name: '记忆文字' }).fill('目标页修改的版本');
+  await button(page, '保存修改').click();
+  await weekGoal.waitFor({ state: 'detached' });
+  assert.equal(reads.length, 3, 'document actions update the goal cache locally');
+  page.off('request', countWeeks);
+  await clickMemory(page, '目标页修改的版本');
+  assert.equal(await entry(page, '目标页修改的版本').getByRole('button', { name: '取消置顶这条记忆' }).count(), 1);
 }
 
 async function workerReady(page) {
@@ -388,7 +457,7 @@ async function upgrade(browser) {
   await heading(page, '记录此刻').waitFor();
   await waitDraft(page, text);
   await page.locator('.draft-file').getByText('legacy-draft.bin', { exact: true }).waitFor();
-  await button(page, '存入 Memory').click();
+  await button(page, '记录').click();
   await page.locator('.draft-file').waitFor({ state: 'hidden' });
   assert.equal(resumed, 1);
   await clickMemory(page, 'legacy-draft.bin');
@@ -401,7 +470,7 @@ async function upgrade(browser) {
   await page.getByText('应用已更新，提交或清空当前输入后将自动刷新', { exact: true }).waitFor();
   assert.equal(await answer.inputValue(), '页面更新前已输入的回答');
   await button(page, '提交回答').click();
-  await page.waitForFunction(() => document.querySelector('meta[name="memory-version"]')?.content === '0.9.0-smoke');
+  await page.waitForFunction(() => document.querySelector('meta[name="memory-version"]')?.content?.endsWith('-smoke'));
   assert.deepEqual(errors, []);
   await context.close();
 }
@@ -440,13 +509,13 @@ async function ossUpload(browser) {
     ? route.abort('internetdisconnected') : route.continue();
   await page.route('**/api/uploads/*/complete', cutCompletion);
   await page.locator('#file-input').setInputFiles(file(name, 'text/plain', bytes));
-  await button(page, '存入 Memory').click();
+  await button(page, '记录').click();
   await page.getByText(/网络不稳定，上传已暂停/).waitFor();
   assert.equal(puts, 1);
   await page.unroute('**/api/uploads/*/complete', cutCompletion);
   await page.reload();
   await page.locator('.draft-file').getByText(name, { exact: true }).waitFor();
-  await button(page, '存入 Memory').click();
+  await button(page, '记录').click();
   await page.locator('.draft-file').waitFor({ state: 'hidden' });
   await clickMemory(page, name);
   assert.equal(puts, 1, 'confirm an existing OSS object without uploading it again');

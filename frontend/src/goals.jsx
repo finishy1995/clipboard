@@ -1,45 +1,91 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api.js';
+import { DocumentCard } from './document-card.jsx';
 import { moveDay, shortDay, WEEKDAYS } from './dates.js';
-import { Arrow, DocumentContent, ReadState } from './shared.jsx';
+import { Arrow, ReadState } from './shared.jsx';
 
-function GoalEntries({ documents }) {
-  return documents.map(doc => <article className="card goal-entry" key={doc.id}>
-    {doc.targetTime.precision === 'hour' && <time className="hour">{doc.targetTime.value.slice(-2)}:00</time>}
-    <DocumentContent doc={doc} />
-  </article>);
+function updateWeek(week, changes) {
+  return {
+    ...week,
+    documents: week.documents.flatMap(doc => {
+      const changed = changes.get(doc.id);
+      if (!changed || changed.version < doc.version) return [doc];
+      // Target-time analysis belongs to the version it was written for.
+      if (changed.version > doc.version) return [];
+      return [{ ...doc, pinned: changed.pinned, pinnedAt: changed.pinnedAt }];
+    }),
+  };
 }
 
-export function Goals({ active, revision }) {
+export function useGoalWeeks() {
+  const [weeks, setWeeks] = useState({});
+  const pending = useRef(new Map());
+
+  const load = useCallback(key => {
+    if (pending.current.has(key)) return;
+    const changes = new Map();
+    pending.current.set(key, changes);
+    setWeeks(previous => previous[key]?.error ? { ...previous, [key]: {} } : previous);
+    const suffix = key === 'current' ? '' : `?date=${encodeURIComponent(key)}`;
+    api('/api/target-timeline/week' + suffix).then(data => {
+      if (pending.current.get(key) !== changes) return;
+      const entry = { data: updateWeek(data, changes) };
+      setWeeks(previous => ({ ...previous, [key]: entry, [data.weekStart]: entry }));
+    }).catch(error => {
+      if (pending.current.get(key) === changes) setWeeks(previous => ({ ...previous, [key]: { error } }));
+    }).finally(() => {
+      if (pending.current.get(key) === changes) pending.current.delete(key);
+    });
+  }, []);
+
+  const refresh = useCallback(() => {
+    pending.current.clear();
+    setWeeks({});
+  }, []);
+
+  const updateDocument = useCallback(doc => {
+    for (const changes of pending.current.values()) changes.set(doc.id, doc);
+    const changes = new Map([[doc.id, doc]]);
+    setWeeks(previous => Object.fromEntries(Object.entries(previous).map(([key, entry]) => [
+      key, entry.data ? { data: updateWeek(entry.data, changes) } : entry,
+    ])));
+  }, []);
+
+  return { weeks, load, refresh, updateDocument };
+}
+
+export function Goals({ active, goalWeeks, actions }) {
+  const { weeks, load } = goalWeeks;
   const [selectedWeek, setSelectedWeek] = useState(null);
-  const [data, setData] = useState(null);
-  const [error, setError] = useState(null);
-  const [pending, setPending] = useState(true);
-  const [retry, setRetry] = useState(0);
   const jump = useRef(null);
   const days = useRef(new Map());
-  const today = data?.today;
+  const home = weeks.current?.data;
+  const next = home ? moveDay(home.weekStart, 7) : null;
+  const key = selectedWeek || 'current';
+  const { data, error } = weeks[key] || {};
+  const pending = !data && !error;
+  const today = home?.today || data?.today;
   const start = data?.weekStart;
+  const navigationStart = start || selectedWeek;
+  const previousWeek = navigationStart && moveDay(navigationStart, -7);
+  const followingWeek = navigationStart && moveDay(navigationStart, 13) && moveDay(navigationStart, 7);
   const week = start ? WEEKDAYS.map((_, index) => moveDay(start, index)) : [];
+  const todayIndex = week.indexOf(today);
+  const agenda = todayIndex > 0 ? [...week.slice(todayIndex), ...week.slice(0, todayIndex)] : week;
   const documents = data?.documents || [];
   const months = [...new Set(week.map(day => day.slice(0, 7)))];
   const weekly = documents.filter(doc => doc.targetTime.precision === 'week');
 
   useEffect(() => {
     if (!active) return;
-    const controller = new AbortController();
-    setError(null);
-    setPending(true);
-    const suffix = selectedWeek ? `?date=${encodeURIComponent(selectedWeek)}` : '';
-    api('/api/target-timeline/week' + suffix, { signal: controller.signal }).then(data => {
-      if (!controller.signal.aborted) setData(data);
-    }).catch(error => {
-      if (!controller.signal.aborted) setError(error);
-    }).finally(() => {
-      if (!controller.signal.aborted) setPending(false);
-    });
-    return () => controller.abort();
-  }, [active, revision, retry, selectedWeek]);
+    if (!weeks.current) load('current');
+    if (next && !weeks[next]) load(next);
+    if (selectedWeek && !weeks[selectedWeek]) load(selectedWeek);
+  }, [active, load, next, selectedWeek, weeks]);
+
+  function entries(documents) {
+    return documents.map(doc => <DocumentCard key={doc.id} doc={doc} actions={actions} target />);
+  }
 
   function goTo(day) {
     const target = days.current.get(day);
@@ -56,8 +102,7 @@ export function Goals({ active, revision }) {
 
   function changeWeek(day) {
     jump.current = null;
-    setSelectedWeek(day);
-    if (day === selectedWeek) setRetry(retry + 1);
+    setSelectedWeek(day === home?.weekStart ? null : day);
     window.scrollTo(0, 0);
   }
 
@@ -73,15 +118,13 @@ export function Goals({ active, revision }) {
   return <section aria-labelledby="goals-heading">
     <header className="page-heading">
       <h1 id="goals-heading">目标</h1>
-      <button type="button" onClick={backToToday} disabled={pending}>回到今天</button>
+      <button type="button" onClick={backToToday} disabled={!selectedWeek && pending}>回到今天</button>
     </header>
     <div className="card calendar">
       <div className="section-header">
-        <Arrow direction="left" label="上一周" disabled={!start || pending || !moveDay(start, -7)}
-          onClick={() => changeWeek(moveDay(start, -7))} />
+        <Arrow direction="left" label="上一周" disabled={pending || !previousWeek} onClick={() => changeWeek(previousWeek)} />
         <h2 aria-live="polite">{data ? `${start.slice(0, 4)}年 ${shortDay(start)} – ${data.weekEnd.slice(0, 4) !== start.slice(0, 4) ? data.weekEnd.slice(0, 4) + '年 ' : ''}${shortDay(data.weekEnd)}` : '周历'}</h2>
-        <Arrow direction="right" label="下一周" disabled={!start || pending || !moveDay(start, 13)}
-          onClick={() => changeWeek(moveDay(start, 7))} />
+        <Arrow direction="right" label="下一周" disabled={pending || !followingWeek} onClick={() => changeWeek(followingWeek)} />
       </div>
       {!!week.length && <nav className="week-grid" aria-label="本周日期">
         {week.map((day, index) => {
@@ -93,17 +136,12 @@ export function Goals({ active, revision }) {
         })}
       </nav>}
     </div>
-    {(error || (pending && !data)) && <ReadState error={error} retry={() => setRetry(retry + 1)} />}
+    {(error || (pending && !data)) && <ReadState error={error} retry={() => load(key)} />}
     {!!weekly.length && <section className="agenda-group">
-      <h2>整周目标</h2><GoalEntries documents={weekly} />
+      <h2>整周目标</h2>{entries(weekly)}
     </section>}
-    {months.map(month => {
-      const monthly = documents.filter(doc => doc.targetTime.precision === 'month' && doc.targetTime.value === month);
-      return !!monthly.length && <section className="agenda-group" key={month}>
-        <h2>{month.slice(0, 4)} 年 {Number(month.slice(5))} 月目标</h2><GoalEntries documents={monthly} />
-      </section>;
-    })}
-    {week.map((day, index) => {
+    {agenda.map(day => {
+      const index = week.indexOf(day);
       const daily = documents.filter(({ targetTime }) => ['hour', 'day'].includes(targetTime.precision) && targetTime.value.startsWith(day));
       return <section className="agenda-group" key={day}>
         <h2 id={`agenda-${day}`} className="agenda-date" tabIndex={-1} ref={node => {
@@ -113,7 +151,13 @@ export function Goals({ active, revision }) {
           <time dateTime={day}>{shortDay(day)}</time> <span>周{WEEKDAYS[index]}</span>
           {day === today && <span className="today-badge">今天</span>}
         </h2>
-        {daily.length ? <GoalEntries documents={daily} /> : <p className="no-goals">暂无目标</p>}
+        {daily.length ? entries(daily) : <p className="no-goals">暂无目标</p>}
+      </section>;
+    })}
+    {months.map(month => {
+      const monthly = documents.filter(doc => doc.targetTime.precision === 'month' && doc.targetTime.value === month);
+      return !!monthly.length && <section className="agenda-group" key={month}>
+        <h2>{month.slice(0, 4)} 年 {Number(month.slice(5))} 月目标</h2>{entries(monthly)}
       </section>;
     })}
   </section>;
