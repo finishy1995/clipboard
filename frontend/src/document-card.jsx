@@ -149,7 +149,7 @@ export function DocumentCard({ doc, query, actions, target = false }) {
         catch (error) { notify(error.message, true); }
       }}><Icon name="copy" />复制</button>}
       <button type="button" onClick={() => edit(doc)}><Icon name="edit" />编辑</button>
-      {doc.version >= 3 && <button type="button" onClick={() => history(doc)}><Icon name="history" />历史版本</button>}
+      {doc.version > 1 && <button type="button" onClick={() => history(doc)}><Icon name="history" />历史版本</button>}
       <button type="button" className={doc.pinned ? 'active' : ''} aria-label={doc.pinned ? '取消置顶这条记忆' : '置顶这条记忆'}
         disabled={Boolean(pinning)} onClick={() => togglePin(doc)}><Icon name="pin" />{doc.pinned ? '取消置顶' : '置顶'}</button>
     </footer>

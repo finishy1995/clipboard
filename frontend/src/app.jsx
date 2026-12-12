@@ -131,7 +131,7 @@ function App() {
       {updates.available && <div className="toast">应用已更新，提交或清空当前输入后将自动刷新</div>}
     </div>
     {actions.dialogs}
-    {image && <ImageViewer image={image} close={() => setImage(null)} />}
+    {image && <ImageViewer src={image} close={() => setImage(null)} />}
     {installHelp && <Modal title="安装 Memory" onClose={() => setInstallHelp(false)}>
       <p>在 iPhone 或 iPad 上打开 Safari 的分享菜单，选择「添加到主屏幕」。在 Chrome 中，打开浏览器菜单并选择「安装应用」。</p>
     </Modal>}

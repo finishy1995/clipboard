@@ -49,6 +49,8 @@ def test_edit_appends_version_and_keeps_old(client, state):
     assert v2['id'] == v1['id'] and v2['versionId'] != v1['versionId']
     assert v2['version'] == 2 and v2['content'] == 'new text' and v2['editedAt'] is not None
     assert v2['capturedAt'] == v1['capturedAt']
+    assert [doc['version'] for doc in client.get('/api/documents').json()['documents']] == [2]
+    assert [doc['versionId'] for doc in versions(client, v1)] == [v2['versionId'], v1['versionId']]
 
     old = state.db.documents.find_one({'_id': v1['versionId']})
     new = state.db.documents.find_one({'_id': v2['versionId']})

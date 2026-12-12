@@ -39,3 +39,9 @@ export function randomKey() {
 }
 
 export const PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif']);
+
+export function isImageFile(mimeType, name) {
+  if (mimeType.startsWith('image/')) return true;
+  return (!mimeType || mimeType === 'application/octet-stream') &&
+    /\.(jpe?g|png|gif|webp|avif|heic|heif|bmp|tiff?|svg|ico)$/i.test(name);
+}

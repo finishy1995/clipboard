@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useId, useRef, useState } from 'react';
 import { fileUrl } from './api.js';
-import { formatBytes, PREVIEW_TYPES } from './format.js';
+import { formatBytes, isImageFile, PREVIEW_TYPES } from './format.js';
 
 export const Workspace = createContext(null);
 export const useWorkspace = () => useContext(Workspace);
@@ -87,15 +87,15 @@ export function Attachments({ files, query }) {
     {!!images.length && <div className="image-grid">{images.map(file =>
       <figure key={file.id} className="image-tile">
         <button type="button" aria-label={`查看大图：${file.name}`}
-          onClick={() => setImage({ src: fileUrl(file), name: file.name })}>
-          <img src={fileUrl(file)} alt={file.name} loading="lazy" decoding="async" />
+          onClick={() => setImage(fileUrl(file))}>
+          <img src={fileUrl(file)} alt="" loading="lazy" decoding="async" />
         </button>
-        <figcaption><span className="file-name"><Highlight text={file.name} query={query} /></span>
-          <a href={fileUrl(file, true)}>下载</a></figcaption>
+        <figcaption><a href={fileUrl(file, true)}>下载</a></figcaption>
       </figure>)}</div>}
     {others.map(file => <div className="attachment-card" key={file.id}>
       <span className="file-icon"><Icon name="file" /></span>
-      <div className="file-info"><span className="file-name"><Highlight text={file.name} query={query} /></span>
+      <div className="file-info"><span className="file-name">{isImageFile(file.mimeType, file.name) ? '图片' :
+        <Highlight text={file.name} query={query} />}</span>
         <small>{formatBytes(file.size)}</small></div>
       <span className="file-links">
         {INLINE_TYPES.has(file.mimeType) && file.storageTier !== 'oss' &&
@@ -106,10 +106,10 @@ export function Attachments({ files, query }) {
   </div>;
 }
 
-export function ImageViewer({ image, close }) {
+export function ImageViewer({ src, close }) {
   const [zoom, setZoom] = useState(1);
-  return <Modal id="image-viewer" title={image.name} onClose={close} className="image-dialog">
-    <div className="image-stage"><img src={image.src} alt={image.name}
+  return <Modal id="image-viewer" title="图片预览" onClose={close} className="image-dialog">
+    <div className="image-stage"><img src={src} alt="大图"
       style={zoom === 1 ? undefined : { width: `${zoom * 100}%`, maxHeight: 'none', maxWidth: 'none' }} /></div>
     <div className="actions end">
       <button type="button" aria-label="缩小图片" disabled={zoom <= 1} onClick={() => setZoom(zoom - 0.5)}>−</button>

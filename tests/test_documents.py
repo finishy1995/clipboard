@@ -48,10 +48,12 @@ def test_pin_validation(client):
 
 def test_search_all_terms_across_text_and_filenames(client):
     file = upload(client, b'x', name='Quarterly-Report.pdf')
-    hit = add(client, '季度 总结', [file['id']])
+    image = upload(client, b'x', name='Quarterly-Chart.png', mime='image/png')
+    hit = add(client, '季度 总结', [file['id'], image['id']])
     add(client, '季度 计划')
     add(client, 'unrelated')
     assert ids(client.get('/api/documents', params={'q': '季度 report'})) == [hit['id']]
+    assert ids(client.get('/api/documents', params={'q': '季度 chart'})) == [hit['id']]
     assert len(ids(client.get('/api/documents', params={'q': '季度'}))) == 2
     assert ids(client.get('/api/documents', params={'q': 'a.b*'})) == []
 

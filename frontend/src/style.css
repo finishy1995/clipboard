@@ -255,7 +255,7 @@ fieldset { padding: 0; margin: 0; border: 0; min-inline-size: 0; }
 .image-tile button { display: block; width: 100%; padding: 0; overflow: hidden; border: 0; border-radius: 12px; background: var(--hover); box-shadow: none; }
 .image-tile button:hover:enabled { background: var(--hover); }
 .image-tile img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; transition: transform .35s var(--ease); }
-.image-tile figcaption { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-top: 6px; color: var(--ink-soft); font-size: .82rem; }
+.image-tile figcaption { margin-top: 6px; color: var(--ink-soft); font-size: .82rem; }
 .attachment-card {
   display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--line-soft);
   border-radius: 12px; background: var(--wash); font-size: .9rem;
@@ -264,7 +264,6 @@ fieldset { padding: 0; margin: 0; border: 0; min-inline-size: 0; }
 .file-icon svg { width: 19px; height: 19px; }
 .file-info { flex: 1; min-width: 0; display: grid; gap: 1px; }
 .file-name { min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
-.image-tile .file-name { font-weight: 400; }
 .file-links { display: flex; gap: 14px; }
 .attachment-card a, .image-tile a { white-space: nowrap; font-weight: 500; text-decoration: none; }
 .attachment-card a:hover, .image-tile a:hover { text-decoration: underline; }

@@ -48,9 +48,12 @@ const editor = page => page.locator('#content');
 const entry = (page, text) => page.locator('.memory-list .entry', { hasText: text });
 const current = async (page, label) => assert.equal(await nav(page, label).getAttribute('aria-current'), 'page');
 const waitDraft = (page, text) => page.waitForFunction(value => document.querySelector('#content')?.value === value, text);
-const clickMemory = async (page, text) => {
+const openAllMemories = async page => {
   await nav(page, '回忆').click();
   await button(page, '全部').click();
+};
+const clickMemory = async (page, text) => {
+  await openAllMemories(page);
   await entry(page, text).waitFor();
 };
 const shot = (page, name) => SHOTS && page.screenshot({ path: path.join(SHOTS, name), animations: 'disabled' });
@@ -118,8 +121,14 @@ async function attachmentsAndMemory(page, context) {
   await editor(page).fill(originalText);
   await page.locator('#file-input').setInputFiles([
     file('photo.png', 'image/png', PNG),
+    file('scan.heic', 'application/octet-stream', Buffer.alloc(64)),
     file(report, 'application/pdf', Buffer.alloc(2500 * 1024, 7)),
   ]);
+  const drafts = page.getByRole('list', { name: '待保存的文件' });
+  await drafts.getByText(report, { exact: true }).waitFor();
+  await drafts.getByText('图片', { exact: true }).waitFor();
+  assert.equal(await drafts.getByText('photo.png', { exact: true }).count(), 0);
+  assert.equal(await drafts.getByText('scan.heic', { exact: true }).count(), 0);
   await nav(page, '回忆').focus();
   await page.keyboard.press('Enter');
   await current(page, '回忆');
@@ -127,7 +136,7 @@ async function attachmentsAndMemory(page, context) {
   await page.goBack();
   await current(page, '记录');
   assert.equal(await editor(page).inputValue(), originalText);
-  assert.equal(await page.locator('.draft-file').count(), 2);
+  assert.equal(await page.locator('.draft-file').count(), 3);
   await page.goForward();
   await current(page, '回忆');
   await nav(page, '记录').click();
@@ -138,13 +147,21 @@ async function attachmentsAndMemory(page, context) {
   await clickMemory(page, report);
   const first = entry(page, report);
   await first.locator('img').waitFor();
+  await first.getByText('图片', { exact: true }).waitFor();
+  assert.equal(await first.getByText('photo.png', { exact: true }).count(), 0);
+  assert.equal(await first.getByText('scan.heic', { exact: true }).count(), 0);
   await page.waitForFunction(() => document.querySelector('.image-tile img').naturalWidth === 2);
   await first.getByRole('button', { name: '查看大图：photo.png' }).click();
-  await page.getByRole('dialog').getByRole('button', { name: '放大图片' }).click();
+  const viewer = page.getByRole('dialog', { name: '图片预览' });
+  await viewer.getByRole('button', { name: '放大图片' }).click();
+  assert.equal(await viewer.getByText('photo.png', { exact: true }).count(), 0);
   await page.keyboard.press('Escape');
-  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await viewer.waitFor({ state: 'hidden' });
+  const imageDownload = page.waitForEvent('download');
+  await first.locator('.image-tile').getByRole('link', { name: '下载' }).click();
+  assert.equal((await imageDownload).suggestedFilename(), 'photo.png');
   const download = page.waitForEvent('download');
-  await first.locator('.attachment-card').getByRole('link', { name: '下载' }).click();
+  await first.locator('.attachment-card', { hasText: report }).getByRole('link', { name: '下载' }).click();
   assert.equal((await download).suggestedFilename(), report);
 
   await nav(page, '记录').click();
@@ -177,6 +194,9 @@ async function attachmentsAndMemory(page, context) {
     versionId: doc.versionId, aliases: ['房间号别名'], images: [{ fileId: image.id, ocrText: 'Blue Harbor Café' }],
   } });
   const search = page.getByRole('searchbox', { name: '搜索记忆' });
+  const imageSearch = page.waitForResponse(response => new URL(response.url()).searchParams.get('q') === 'photo.png');
+  await search.fill('photo.png');
+  assert.deepEqual((await (await imageSearch).json()).documents.map(doc => doc.id), [docId]);
   for (const term of [report, originalText, '房间号别名', 'Harbor']) {
     await search.fill(term);
     await first.locator('mark').filter({ hasText: term }).waitFor();
@@ -192,12 +212,18 @@ async function attachmentsAndMemory(page, context) {
   await page.getByRole('textbox', { name: '记忆文字' }).fill('第一条的第二版');
   await button(page, '保存修改').click();
   await first.getByText('第一条的第二版', { exact: true }).waitFor();
-  assert.equal(await first.getByRole('button', { name: '历史版本' }).count(), 0);
+  const historyButton = first.getByRole('button', { name: '历史版本' });
+  const history = page.getByRole('dialog', { name: '历史版本' });
+  await historyButton.click();
+  await history.getByText(originalText, { exact: true }).waitFor();
+  assert.equal(await history.getByText('第 2 版 · 当前', { exact: true }).count(), 1);
+  assert.equal(await history.getByText('photo.png', { exact: true }).count(), 0);
+  await page.keyboard.press('Escape');
   await first.getByRole('button', { name: '编辑', exact: true }).click();
   await page.getByRole('textbox', { name: '记忆文字' }).fill('第一条的新版本');
   await button(page, '保存修改').click();
-  await first.getByRole('button', { name: '历史版本' }).click();
-  await page.getByRole('dialog').getByText(originalText, { exact: true }).waitFor();
+  await historyButton.click();
+  await history.getByText('第 3 版 · 当前', { exact: true }).waitFor();
   await page.keyboard.press('Escape');
   await button(page, '全部').click();
   await first.waitFor();
@@ -207,15 +233,16 @@ async function attachmentsAndMemory(page, context) {
   await button(page, '快速拍照上传').click();
   await button(page, '拍照并上传').click();
   await page.getByText('快速照片已上传', { exact: true }).waitFor();
-  await clickMemory(page, 'quick-photo-');
+  await openAllMemories(page);
+  await page.locator('.memory-list').getByRole('button', { name: /^查看大图：quick-photo-/ }).waitFor();
 
   await nav(page, '记录').click();
   await addNoiseImage(page, 'compress.png');
   await page.locator('.draft-file .file-size').getByText(/→/).waitFor();
   await button(page, '记录').click();
   await page.locator('.draft-file').waitFor({ state: 'hidden' });
-  await clickMemory(page, 'compress.jpg');
-  await page.waitForFunction(() => [...document.images].some(img => img.alt === 'compress.jpg' && img.naturalWidth === 1280));
+  await openAllMemories(page);
+  await page.waitForFunction(() => document.querySelector('[aria-label="查看大图：compress.jpg"] img')?.naturalWidth === 1280);
 
   await nav(page, '记录').click();
   const size = await addNoiseImage(page, 'resume.png');
@@ -236,8 +263,8 @@ async function attachmentsAndMemory(page, context) {
   await button(page, '记录').click();
   await page.locator('.draft-file').waitFor({ state: 'hidden' });
   assert.equal(resumed, Math.ceil(size / (1024 * 1024)) - 1);
-  await clickMemory(page, 'resume.png');
-  await page.waitForFunction(() => [...document.images].some(img => img.alt === 'resume.png' && img.naturalWidth === 1600));
+  await clickMemory(page, '断点续传');
+  await page.waitForFunction(() => document.querySelector('[aria-label="查看大图：resume.png"] img')?.naturalWidth === 1600);
   return docId;
 }
 

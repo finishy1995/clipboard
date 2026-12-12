@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { diaryTemplate, todayLabel } from './dates.js';
-import { byteLength, formatBytes } from './format.js';
+import { byteLength, formatBytes, isImageFile } from './format.js';
 import { MAX_TEXT_BYTES } from './composer-draft.js';
 import { createQuickPhoto } from './images.js';
 import { fileOf } from './uploads.js';
@@ -120,10 +120,11 @@ export function Composer({ draft, active, onCamera }) {
         const file = fileOf(item);
         return <li className="draft-file attachment-card" key={item.key}>
           {item.previewUrl ? <button type="button" className="draft-image" aria-label={`查看大图：${item.source.name}`}
-            onClick={() => setImage({ src: item.previewUrl, name: item.source.name })}>
+            onClick={() => setImage(item.previewUrl)}>
             <img src={item.previewUrl} alt="" /></button> : <span className="file-icon"><Icon name="file" /></span>}
           <div className="file-info">
-            <span className="file-name">{item.source.name}</span>
+            {!item.previewUrl && <span className="file-name">
+              {isImageFile(item.source.type, item.source.name) ? '图片' : item.source.name}</span>}
             <small className="file-size">{file === item.source ? formatBytes(file.size) :
               `${formatBytes(item.source.size)} → ${formatBytes(file.size)}`}</small>
             {(state.saving || item.sent > 0 || item.fileId) && <progress aria-label={`${item.source.name}上传进度`}
