@@ -22,6 +22,7 @@ PAGE_SIZE = 20
 PINNED_LIMIT = 500
 SEARCH_FIELDS = ('content', 'fileNames', '_analysis.tags', '_analysis.aliases', '_analysis.description',
                  '_analysis.images.ocrText', '_analysis.images.description')
+TARGET_ORDER = {'month': 0, 'week': 1, 'day': 2, 'hour': 3}
 
 
 def parse_cursor(cursor: str) -> tuple[datetime, str]:
@@ -39,10 +40,12 @@ class DocumentService:
     def __init__(self, db: Database, settings: Settings):
         self.documents, self.files, self.settings = db.documents, db.files, settings
         self.analysis = db.document_analysis
+        self.target_times = db.document_target_times
 
     def public(self, docs: list[dict]) -> list[dict]:
         ids = [fid for d in docs for fid in d.get('fileIds', [])]
         files = {f['_id']: f for f in self.files.find({'_id': {'$in': ids}})} if ids else {}
+        zone = ZoneInfo(self.settings.timezone)
         result = []
         for d in docs:
             version = d.get('version', 1)
@@ -54,6 +57,7 @@ class DocumentService:
                 'files': [public_file(files[fid]) for fid in d.get('fileIds', []) if fid in files],
                 'capturedAt': iso(d.get('capturedAt')),
                 'createdAt': iso(d.get('createdAt')),
+                'capturedLocalAt': d['capturedAt'].astimezone(zone).isoformat() if d.get('capturedAt') else None,
                 'editedAt': iso(d.get('createdAt')) if version > 1 else None,
                 'pinned': d.get('pinnedAt') is not None,
                 'pinnedAt': iso(d.get('pinnedAt')),
@@ -129,8 +133,12 @@ class DocumentService:
         if include_pinned and result:
             version_ids = [item['versionId'] for item in result]
             analyzed = {row['_id'] for row in self.analysis.find({'_id': {'$in': version_ids}}, {'_id': 1})}
+            targets = {row['_id']: row['targetTime'] for row in self.target_times.find({'_id': {'$in': version_ids}})}
             for item in result:
-                item['analyzed'] = item['versionId'] in analyzed
+                version_id = item['versionId']
+                item['analyzed'] = version_id in analyzed
+                item['targetTimeAnalyzed'] = version_id in targets
+                item['targetTime'] = targets.get(version_id)
         return {'documents': result, 'nextCursor': cursor}
 
     def has_active_attachment(self, doc_id: str, file_id: str) -> bool:
@@ -146,6 +154,29 @@ class DocumentService:
         end = start + timedelta(days=1)
         docs = self.documents.find({'status': 'active', 'capturedAt': {'$gte': start, '$lt': end}})
         return self.public(list(docs.sort([('capturedAt', DESCENDING), ('_id', DESCENDING)])))
+
+    def target_timeline(self, day: str | None) -> dict:
+        today = utcnow().astimezone(ZoneInfo(self.settings.timezone)).date().isoformat()
+        day = today if day is None else day
+        try:
+            parsed = date.fromisoformat(day)
+        except ValueError:
+            raise ApiError(400, '日期格式应为 YYYY-MM-DD')
+        require(parsed.isoformat() == day, '日期格式应为 YYYY-MM-DD')
+        week = parsed.isocalendar()
+        targets = [day[:7], f'{week.year:04d}-W{week.week:02d}', day, *(f'{day}T{hour:02d}' for hour in range(24))]
+        rows = self.target_times.aggregate([
+            {'$match': {'targetTime.value': {'$in': targets}}},
+            {'$lookup': {'from': self.documents.name, 'localField': '_id', 'foreignField': '_id', 'as': 'document'}},
+            {'$unwind': '$document'},
+            {'$match': {'document.status': 'active'}},
+            {'$sort': {'document.capturedAt': DESCENDING, '_id': DESCENDING}},
+        ])
+        ordered = sorted(rows, key=lambda row: (TARGET_ORDER[row['targetTime']['precision']], row['targetTime']['value']))
+        docs = self.public([row['document'] for row in ordered])
+        for doc, row in zip(docs, ordered):
+            doc['targetTime'] = row['targetTime']
+        return {'date': day, 'today': today, 'documents': docs}
 
     def pin(self, doc_id: str, pinned: object) -> dict:
         require(type(pinned) is bool, '置顶状态必须为布尔值')

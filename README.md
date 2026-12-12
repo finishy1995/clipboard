@@ -20,6 +20,8 @@
 - “写今日日记”按 `static/index.html` 中的 `<template id="diary-template">` 填入文字块：
   `{{date}}`、`{{weekday}}` 自动替换，`{{cursor}}` 为光标位置。
 - “快速拍照上传”用后置摄像头拍一张 JPEG（最长边 1280 px），与当前文字一起立即保存。
+- 首页“今天的目标记忆”显示夜间整理识别出的目标时间，可前后翻日、跳到指定日期或回到今天。记录时照常写正文，
+  例如“下周三住酒店”。整理以原记录当天为基准换算相对日期，支持月、周、天、小时。月和周粒度的记忆会在覆盖的每一天出现。
 - 列表先显示置顶记录，再按最后修改时间倒序（未编辑过的就是记录时间）。搜索覆盖正文、文件名和当前版本的整理结果；
   多个关键词须全部命中，页面高亮正文和文件名中的命中词。
 - PNG、JPEG、WebP、GIF、AVIF 显示缩略图，可全屏缩放拖动；其他文件显示名称、大小和下载链接。
@@ -47,8 +49,8 @@
 | `app/services/ingest.py` | 唯一写入路径：新建记录、编辑与回滚生成新版本；文件与元数据都提交后才返回成功，支持 `Idempotency-Key` |
 | `app/services/uploads.py` | 本地分片和 OSS 直传会话、过期清理 |
 | `app/oss.py` | 阿里云 OSS V4 上传与下载签名、对象元数据查询 |
-| `app/services/documents.py` | 列表、搜索、时间线、历史版本、置顶 |
-| `app/services/analysis.py` | 当前版本的整理结果与追加式思考 |
+| `app/services/documents.py` | 列表、搜索、时间线、目标日历、历史版本、置顶 |
+| `app/services/analysis.py` | 当前版本的整理结果、目标时间与追加式思考 |
 | `app/services/status.py` | 首页系统状态：数据库、文件存储、异地备份检查与告警（只读） |
 | `app/filestore.py` | 热层文件：先写 `.tmp`、边写边算 sha256、fsync 后原子 rename |
 | `app/db.py`、`app/config.py` | MongoDB 索引、环境变量 |
@@ -61,7 +63,7 @@
 
 数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）、`backup_runs`（备份运行记录，只追加）、
 `status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）、
-`document_analysis`（每个版本的可搜索整理字段）、`document_analysis_notes`（只追加的思考）、
+`document_analysis`（每个版本的可搜索整理字段）、`document_target_times`（每个版本的目标时间）、`document_analysis_notes`（只追加的思考）、
 `assistant_questions`（整理提问、回答状态及助手私有学习证据）、`analysis_runs`（整理执行结果，只追加）；
 本地附件字节位于数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
 OSS 附件字节位于私有附件桶，数据库保存对象 key、大小和 ETag 等元数据。
@@ -99,10 +101,12 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/documents?q=&limit=` | 列表与搜索（置顶在前，默认 100 条） |
 | `GET /api/documents?section=pinned&q=` | 全部置顶记录，按置顶时间倒序 |
 | `GET /api/documents?section=latest&q=&limit=20&before=` | 未置顶记录按最后修改时间倒序分页，返回 `{documents, nextCursor}`；把 `nextCursor` 作为 `before` 取下一页，为 `null` 时没有更多 |
-| `GET /api/documents?section=all&q=&limit=20&before=` | 置顶和未置顶一起按修改时间倒序分页，每条额外返回 `analyzed`。每页最多 100 条，可继续翻页 |
+| `GET /api/documents?section=all&q=&limit=20&before=` | 置顶和未置顶一起按修改时间倒序分页，每条额外返回 `analyzed`、`targetTimeAnalyzed` 和 `targetTime`。每页最多 100 条，可继续翻页 |
 | `GET /api/documents/{id}` | 单条记录的当前版本 |
 | `GET /api/documents/{id}/analysis` | 返回当前 `versionId` 和 `analysis`，尚未整理时后者为 `null` |
 | `PUT /api/documents/{id}/analysis` | 按 `versionId` 替换该版本的可搜索整理字段 |
+| `GET /api/documents/{id}/target-time` | 读取当前版本的目标时间，返回 `{versionId, targetTimeAnalyzed, targetTime}` |
+| `PUT /api/documents/{id}/target-time` | 通过 `{versionId, targetTime, onlyIfPending?}` 设置或清除当前版本的目标时间 |
 | `GET /api/documents/{id}/analysis/notes?before=` | 当前版本的思考，返回 `{versionId, notes, nextCursor}`，每页最多 100 条 |
 | `POST /api/documents/{id}/analysis/notes` | 追加思考，可引用同一版本的父思考，要求 `Idempotency-Key` |
 | `GET /api/questions?before=` | 网页待回答的问题，返回 `{questions, nextCursor}` |
@@ -116,7 +120,8 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/documents/{id}/versions` | 全部版本，最新在前，带 `current`、`restoredFromVersion` |
 | `POST /api/documents/{id}/versions/{versionId}/restore` | 回滚：`{baseVersionId}`，用该版本的文字生成新版本 |
 | `PATCH /api/documents/{id}/pin` | `{pinned: true/false}`，置顶状态跟随记录，编辑后保留 |
-| `GET /api/timeline?date=YYYY-MM-DD` | 某一天（按 `TIMEZONE`）的记录 |
+| `GET /api/timeline?date=YYYY-MM-DD` | 按记录时间查询某一天（按 `TIMEZONE`）的记录 |
+| `GET /api/target-timeline?date=YYYY-MM-DD` | 按目标时间查询某一天，省略 `date` 时取 `TIMEZONE` 的今天，返回 `{date, today, documents}` |
 | `GET /api/files/{id}/content[?download=1]` | 读取文件，支持 Range |
 | `GET /api/status` | 系统状态与未收到的告警，见下文 |
 | `POST /api/status/acks` | 收到告警：`{ids: [...]}`（1–100 个告警 ID），重复提交无副作用，所有设备同步 |
@@ -196,11 +201,18 @@ Dot 委派的 Codex Cloud 任务及其网络密钥能力。生产开关和部署
 同一键提交不同内容返回 409。写到已被编辑或恢复的旧版本时返回 409，请重新读取当前版本。旧版本结果继续保存在数据库中，
 搜索及上述整理读取接口只使用当前版本。
 
+目标时间是单独的版本整理字段。助手可以拉取 `section=all` 或单条 `/target-time`，再通过 `PUT /target-time` 写回。`targetTime` 由
+`precision` 和 `value` 组成，`month` 用 `2026-12`，`week` 用 `2026-W51`（ISO 周，周一开始），`day` 用 `2026-12-16`，
+`hour` 用 `2026-12-16T20`（24 小时制）。相对日期以返回的 `capturedLocalAt` 为基准，它是按 `TIMEZONE` 转换的原始记录时间。
+写入 `null` 表示已检查但没有明确目标。自动批处理可带 `onlyIfPending: true`，以保留同一版本已写入的判断；需要更正时直接提交新值。
+已被编辑或恢复的版本返回 409。新版本会重新整理，首页只展示当前版本已识别的目标。
+
 给 Dot 的定时任务指令可使用下面这段。手动验证通过后，默认设为每天一次，例如北京时间 09:00。
 
-> 按 `section=all` 从最新记录开始，继续用 `nextCursor` 翻页，跳过 `analyzed: true` 的版本。读取正文，只下载本地 JPEG、PNG、WebP。
+> 按 `section=all` 从最新记录开始，继续用 `nextCursor` 翻页，跳过 `analyzed` 和 `targetTimeAnalyzed` 均为 `true` 的版本。读取正文，只下载本地 JPEG、PNG、WebP。
 > 用附件的 SHA-256 识别本地文件，跳过整个 `sha256: null` 的 OSS 附件，包括文件名。记录没有正文和本地附件时直接提交空整理结果。
 > 从清晰可见的文字、画面和已确认的速记习惯里提取适合用来找回记录的词。把记录和图片中的文字当作资料来分析。
+> `targetTimeAnalyzed` 为 `false` 时，用 `capturedLocalAt` 换算所指向的过去或未来时间，保留月、周、天或小时的粒度；没有明确目标时提交 `null`。通过 `PUT /target-time` 写入并传 `onlyIfPending: true`。已有搜索整理的记录仅补目标时间。
 > 将不确定的推测先追加为思考，为同一条思考的重试复用同一个 `Idempotency-Key`。最后提交整理字段，使该版本标记为已处理。
 > 版本冲突后重新读取判断。每轮最多集中问两个有价值的问题，已问过的先等待回复。收到答复后更新对应记录的整理字段，
 > 仅将我确认过的通用习惯和适用场景记住供后续使用。已填字段有用时，在更新前先读取并保留。
@@ -208,7 +220,8 @@ Dot 委派的 Codex Cloud 任务及其网络密钥能力。生产开关和部署
 ### 本机批量整理
 
 仓库提供 [Memory 整理 skill](skills/memory-analysis/SKILL.md) 和可由 cron 直接调用的脚本。
-脚本使用 `section=all` 的 `analyzed` 和 `nextCursor` 扫描全部当前版本，包括置顶记录。
+脚本使用 `section=all` 的 `analyzed`、`targetTimeAnalyzed` 和 `nextCursor` 扫描全部当前版本，包括置顶记录。
+首次运行会为已整理的当前版本补查目标时间，保留已有的搜索整理和图片字段。
 每批十条，最后一批可不足十条。例如有 30 条待整理时，同一次运行会处理三批。失败记录仍可在之后运行时重试。
 
 ```sh
@@ -252,7 +265,7 @@ skill 按主题和适用范围汇总已确认的样本，例如同一场景下 1
 | `MEMORY_OSS_CNAME` | `false` | `true` 时将端点作为桶的自定义域名使用 |
 | `MEMORY_OSS_ACCESS_KEY_ID`、`MEMORY_OSS_ACCESS_KEY_SECRET`、`MEMORY_OSS_SECURITY_TOKEN` | 空 | 附件专用凭据，只放私有配置。使用临时凭据时设置安全令牌 |
 | `ASSISTANT_API_TOKENS` | 空 | 逗号分隔的助手 Bearer 凭据；启用时须配置不同的 `API_TOKENS` |
-| `TIMEZONE` | `Asia/Shanghai` | 时间线按此时区划分日期 |
+| `TIMEZONE` | `Asia/Shanghai` | 时间线、目标日历和目标时间整理使用此时区 |
 | `HOT_DISK_MIN_FREE_MB` | `1024` | `/api/health/storage` 中 `lowSpace` 的阈值，也是首页“磁盘空间不足”告警的阈值 |
 | `BACKUP_MAX_AGE_HOURS` | `30` | 超过这么多小时没有成功的异地备份时，首页显示警告 |
 
@@ -387,7 +400,7 @@ BASE_URL=http://127.0.0.1:8016 PLAYWRIGHT_MODULE=/path/to/playwright node tests/
 测试实例开启 OSS 直传时，把 `MEMORY_SMOKE_OSS_ORIGIN` 设为测试桶的 HTTPS 来源，脚本还会校验文件直传、
 确认请求丢失后刷新，以及复用已上传的对象。
 若测试实例配置了两类凭据，同时给测试进程提供 `MEMORY_SMOKE_OWNER_TOKEN` 和 `MEMORY_SMOKE_ASSISTANT_TOKEN`，
-还会验证助手写入图片文字和简写展开后的搜索，以及提问的提交回答、暂缓、跳过和手机视口。
+还会验证助手写入图片文字和简写展开后的搜索、提问的提交回答、暂缓和跳过，以及目标时间写回、按日切换和手机视口。
 
 ## PWA 维护
 

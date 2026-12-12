@@ -112,8 +112,10 @@ class Memory:
             for doc in page['documents']:
                 if type(doc.get('analyzed')) is not bool:
                     raise RunError('列表缺少 analyzed 标记，无法判断待整理版本')
+                if type(doc.get('targetTimeAnalyzed')) is not bool:
+                    raise RunError('列表缺少 targetTimeAnalyzed 标记，需要升级 Memory 服务')
                 version = doc['versionId']
-                if doc['analyzed'] or version in versions:
+                if (doc['analyzed'] and doc['targetTimeAnalyzed']) or version in versions:
                     continue
                 versions.add(version)
                 batch.append(doc)
@@ -157,25 +159,28 @@ class Memory:
         current = self.request(path)
         if current['versionId'] != doc['versionId']:
             raise RunError('当前版本已切换')
-        if current['analysis'] is not None:
-            return False
-
-        payload = dict(result)
-        note = payload.pop('note')
-        question = payload.pop('question')
-        if question:
-            self.request('/api/assistant/questions', 'POST',
-                         {'documentId': doc['id'], 'versionId': doc['versionId'], **question})
-        if note:
-            key = hashlib.sha256((doc['versionId'] + '\n' + note).encode()).hexdigest()
-            self.request(path + '/notes', 'POST',
-                         {'versionId': doc['versionId'], 'content': note},
-                         key='memory-analysis-' + key)
-        self.request(path, 'PUT', payload)
-        saved = self.request(path)
-        if not saved['analysis'] or any(saved['analysis'].get(k) != v for k, v in payload.items()):
-            raise RunError('整理结果回读校验失败')
-        return True
+        needs_analysis = current['analysis'] is None
+        needs_target = not doc.get('targetTimeAnalyzed', False)
+        if needs_analysis:
+            payload = {field: result[field] for field in ('versionId', *ANALYSIS_FIELDS, 'images')}
+            if question := result['question']:
+                self.request('/api/assistant/questions', 'POST',
+                             {'documentId': doc['id'], 'versionId': doc['versionId'], **question})
+            if note := result['note']:
+                key = hashlib.sha256((doc['versionId'] + '\n' + note).encode()).hexdigest()
+                self.request(path + '/notes', 'POST',
+                             {'versionId': doc['versionId'], 'content': note}, key='memory-analysis-' + key)
+            self.request(path, 'PUT', payload)
+            saved = self.request(path)
+            if not saved['analysis'] or any(saved['analysis'].get(k) != v for k, v in payload.items()):
+                raise RunError('整理结果回读校验失败')
+        if needs_target:
+            target_path = document_path(doc) + '/target-time'
+            target = self.request(target_path, 'PUT', {'versionId': doc['versionId'],
+                                  'targetTime': result['targetTime'], 'onlyIfPending': True})
+            if target['versionId'] != doc['versionId'] or target['targetTimeAnalyzed'] is not True:
+                raise RunError('目标时间写回校验失败')
+        return needs_analysis or needs_target
 
 
 def object_schema(**fields):
@@ -189,11 +194,14 @@ ANALYSIS_FIELDS = {'tags': WORDS, 'aliases': WORDS, 'description': STRING}
 QUESTION = object_schema(question=STRING, options=WORDS)
 IMAGE = object_schema(fileId=STRING, ocrText=STRING, description=STRING)
 OBSERVATION = object_schema(key=STRING, context=STRING, value=STRING)
+TARGET_TIME = {'anyOf': [object_schema(precision={'type': 'string', 'enum': ['month', 'week', 'day', 'hour']},
+                                       value=STRING), {'type': 'null'}]}
 
 
 def schema():
     item = object_schema(versionId=STRING, **ANALYSIS_FIELDS, images={'type': 'array', 'items': IMAGE},
-                         note={'type': ['string', 'null']}, question={'anyOf': [QUESTION, {'type': 'null'}]})
+                         targetTime=TARGET_TIME, note={'type': ['string', 'null']},
+                         question={'anyOf': [QUESTION, {'type': 'null'}]})
     return object_schema(results={'type': 'array', 'items': item})
 
 
@@ -221,6 +229,7 @@ def checked_result(doc, result):
     ids = [image['fileId'] for image in images]
     if len(ids) != len(set(ids)) or set(ids) != image_ids(doc):
         raise RunError('图片整理结果与来源附件不匹配')
+    fields['targetTime'] = result['targetTime']
     fields['images'] = [
         {'fileId': image['fileId'], 'ocrText': checked_text(image['ocrText'], 30000),
          'description': checked_text(image['description'], 1000)} for image in images]
@@ -240,7 +249,7 @@ def checked_result(doc, result):
 
 
 def model_input(api, doc, directory, offset):
-    metadata = {field: doc[field] for field in ('versionId', 'capturedAt', 'content')}
+    metadata = {field: doc[field] for field in ('versionId', 'capturedLocalAt', 'content')}
     metadata['files'] = []
     attachments = []
     for file in local_files(doc):
@@ -354,7 +363,7 @@ def process_batch(api, docs, resolve_codex, batch_number, profile):
             try:
                 if not doc['content'].strip() and not local_files(doc):
                     empty = {'versionId': doc['versionId'], 'tags': [], 'aliases': [],
-                             'description': '', 'images': [], 'note': None, 'question': None}
+                             'description': '', 'images': [], 'targetTime': None, 'note': None, 'question': None}
                     if api.save(doc, empty):
                         saved += 1
                     else:

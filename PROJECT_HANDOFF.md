@@ -47,6 +47,12 @@ v0.6.0 启动时会为 `assistant_questions` 建索引，原记录无需迁移�
 部署 v0.6.1 时，先更新服务，再同步本机 `memory-analysis` skill。新版本会创建 `analysis_runs` 的索引，
 每次正式执行由脚本登记结果。可在隔离环境验证登记流程，生产宿主机可只读查看最近一次正式运行的结果。
 
+### 上线目标时间整理
+
+部署 v0.8.0 后，将仓库的 `skills/memory-analysis` 同步到 02:30 LaunchAgent 调用的本机 skill 路径。首次夜间运行会补查
+已整理条目的目标时间，现有记录版本无需迁移。可用 `--dry-run` 查看待处理数量。备份自动纳入 `document_target_times` 集合。
+若回滚到早于 v0.8.0 的应用镜像，同时恢复与应用匹配的 skill 版本。目标时间集合可保留供重新升级后使用。
+
 ## 回滚
 
 1. 查看 `docker compose ps` 和 `docker compose logs clipboard`。

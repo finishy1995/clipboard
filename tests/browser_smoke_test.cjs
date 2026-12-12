@@ -29,9 +29,11 @@ async function run() {
   page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
 
   await page.goto(BASE_URL);
-  await page.waitForSelector('.empty, .entry');
-  const initial = await page.locator('.entry').count();
-  const entriesAre = n => page.waitForFunction(count => document.querySelectorAll('.entry').length === count, initial + n);
+  await page.waitForSelector('#latest-history .empty, #latest-history .entry');
+  const historyEntries = '.entry:not(.target-entry)';
+  const initial = await page.locator(historyEntries).count();
+  const entriesAre = n => page.waitForFunction(([selector, count]) => document.querySelectorAll(selector).length === count,
+    [historyEntries, initial + n]);
   const report = `report-${Date.now()}.pdf`;
 
   // Text + two files (one large enough to need several chunks) become a single entry.
@@ -71,11 +73,11 @@ async function run() {
   const target = first;
   await target.getByRole('button', { name: '置顶这条记忆' }).click();
   await target.getByRole('button', { name: '取消置顶这条记忆' }).waitFor();
-  assert.match(await page.locator('.entry').first().innerText(), new RegExp(report));
+  assert.match(await page.locator(historyEntries).first().innerText(), new RegExp(report));
 
   // Search covers file names and highlights matches.
   await page.fill('#memory-search', report);
-  await page.waitForFunction(() => document.querySelectorAll('.entry').length === 1);
+  await page.waitForFunction(selector => document.querySelectorAll(selector).length === 1, historyEntries);
   assert.equal(await page.locator('.search-highlight').first().innerText(), report);
   await page.click('#clear-search');
   await entriesAre(2);
@@ -102,10 +104,10 @@ async function run() {
       });
       await page.fill('#memory-search', term);
       assert.equal((await result).status(), 200);
-      await page.waitForFunction(id => {
-        const entries = document.querySelectorAll('.entry');
+      await page.waitForFunction(([selector, id]) => {
+        const entries = document.querySelectorAll(selector);
         return entries.length === 1 && entries[0].dataset.entryId === id;
-      }, record.id);
+      }, [historyEntries, record.id]);
       await page.click('#clear-search');
       await entriesAre(2);
     }
@@ -253,13 +255,46 @@ async function run() {
     await firstCard.getByRole('button', { name: '提交回答' }).click();
     await firstCard.waitFor({ state: 'detached' });
     await page.reload();
-    await page.waitForSelector('.empty, .entry');
+    await page.waitForSelector('#latest-history .empty, #latest-history .entry');
     assert.equal(await page.locator('.question-card').count(), 0);
     const pending = await context.request.get(`${BASE_URL}/api/assistant/answers`, { headers: assistant });
     const answer = (await pending.json()).answers.find(item => item.question === firstQuestion);
     assert.deepEqual(answer.answer, { text: '是酒店房间号', option: '房间号' });
     assert.ok(!(await context.request.get(`${BASE_URL}/api/questions`, { headers: owner }).then(r => r.json()))
       .questions.some(item => item.question === firstQuestion || item.question === secondQuestion));
+    await page.setViewportSize({ width: 393, height: 852 });
+
+    const calendar = await context.request.get(`${BASE_URL}/api/target-timeline`, { headers: owner });
+    assert.equal(calendar.status(), 200);
+    const { today } = await calendar.json();
+    const planned = `夜间整理的酒店记录 ${Date.now()}`;
+    const saved = await context.request.post(`${BASE_URL}/api/ingest`, { headers: owner, data: { content: planned } });
+    assert.equal(saved.status(), 201, await saved.text());
+    const doc = (await saved.json()).document;
+    const scheduled = await context.request.put(`${BASE_URL}/api/documents/${doc.id}/target-time`, {
+      headers: assistant, data: { versionId: doc.versionId, targetTime: { precision: 'hour', value: `${today}T20` } },
+    });
+    assert.equal(scheduled.status(), 200, await scheduled.text());
+
+    await page.reload();
+    const goal = page.locator('.target-entry', { hasText: planned });
+    await goal.waitFor();
+    assert.equal(await goal.locator('.target-badge').textContent(), `${today} 20:00`);
+    assert.equal(await page.inputValue('#target-date'), today);
+    await page.click('#target-next');
+    await goal.waitFor({ state: 'detached' });
+    await page.waitForSelector('#target-history .empty');
+    await page.click('#target-prev');
+    await goal.waitFor();
+    await page.fill('#target-date', '2030-01-01');
+    await goal.waitFor({ state: 'detached' });
+    await page.waitForSelector('#target-history .empty');
+    await page.click('#target-today');
+    await goal.waitFor();
+    for (const width of [320, 393, 432]) {
+      await page.setViewportSize({ width, height: 852 });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
+    }
     await page.setViewportSize({ width: 393, height: 852 });
   }
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);

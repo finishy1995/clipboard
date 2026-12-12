@@ -16,18 +16,20 @@ skill = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(skill)
 
 
-def doc(index, *, analyzed=False, image=False):
+def doc(index, *, analyzed=False, image=False, target_analyzed=None):
     content = b'picture'
     files = [{'id': 'file-1', 'name': 'sample.jpg', 'mimeType': 'image/jpeg',
               'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()}] if image else []
     return {'id': f'doc-{index}', 'versionId': f'v-{index}', 'analyzed': analyzed,
-            'content': '一条示例记录', 'capturedAt': '2026-12-03T12:00:00Z', 'files': files}
+            'targetTimeAnalyzed': analyzed if target_analyzed is None else target_analyzed,
+            'content': '一条示例记录', 'capturedLocalAt': '2026-12-03T20:00:00+08:00', 'files': files}
 
 
 class FakeMemory(skill.Memory):
     def __init__(self, pages):
         self.pages = pages
         self.analyses = {}
+        self.targets = {}
         self.notes = {}
         self.runs = {}
         self.rejected = set()
@@ -49,6 +51,10 @@ class FakeMemory(skill.Memory):
         if image:
             return b'picture'
         number = int(url.path.split('/')[3].removeprefix('doc-'))
+        if url.path.endswith('/target-time'):
+            assert payload['onlyIfPending'] is True
+            return {'versionId': payload['versionId'], 'targetTimeAnalyzed': True,
+                    'targetTime': self.targets.setdefault(number, payload['targetTime'])}
         if method == 'POST':
             self.notes.setdefault(key, payload)
         if method == 'PUT':
@@ -64,6 +70,7 @@ def model_response(records):
         {'versionId': record['versionId'], 'tags': ['测试'], 'aliases': [], 'description': '示例',
          'images': [{'fileId': file['fileId'], 'ocrText': '样例', 'description': '样例图'}
                     for file in record['files'] if 'imageNumber' in file],
+         'targetTime': None,
          'note': '待确认' if record['versionId'] == 'v-2' else None, 'question': None}
         for record in records]}
 
@@ -98,6 +105,7 @@ class MemorySkillTest(unittest.TestCase):
         self.assertEqual(set(api.analyses), set(range(33)) - {0, 9, 32})
         self.assertEqual(api.analyses[2]['images'][0]['ocrText'], '样例')
         self.assertEqual(len(api.notes), 1)
+        self.assertEqual(set(api.targets), set(api.analyses))
         self.assertEqual(list(api.runs.values()), [True])
 
     def test_reports_success_when_there_is_nothing_to_analyze(self):
@@ -145,6 +153,25 @@ class MemorySkillTest(unittest.TestCase):
             self.assertEqual(skill.run(api, dry_run=False, codex_bin='unused'), 0)
             which.assert_not_called()
         self.assertEqual(api.analyses[1]['description'], '')
+        self.assertEqual(api.targets, {1: None})
+
+    def test_backfills_target_using_local_capture_without_replacing_existing_analysis(self):
+        item = dict(doc(2, analyzed=True, target_analyzed=False), content='下周三住酒店')
+        api = FakeMemory({None: ([item], None)})
+        original = {'versionId': 'v-2', 'tags': ['已核实'], 'description': '手工整理', 'images': []}
+        api.analyses[2] = original
+        target = {'precision': 'day', 'value': '2026-12-09'}
+
+        def analyze(codex, directory, records, attachments, profile):
+            self.assertEqual(records[0]['capturedLocalAt'], '2026-12-03T20:00:00+08:00')
+            return {'v-2': dict(model_response(records)['results'][0], targetTime=target)}
+
+        with patch.object(skill, 'analyze', side_effect=analyze), \
+                patch.object(skill.shutil, 'which', return_value='/bin/codex'):
+            self.assertEqual(skill.run(api, dry_run=False, codex_bin='codex'), 0)
+        self.assertEqual(api.analyses, {2: original})
+        self.assertEqual(api.targets, {2: target})
+        self.assertEqual(api.notes, {})
 
     def test_keeps_processing_after_failed_write_and_retries_without_duplicate_note(self):
         docs = [doc(i) for i in range(1, 13)]
@@ -163,7 +190,7 @@ class MemorySkillTest(unittest.TestCase):
             self.assertEqual(list(api.runs.values()), [False])
             api.rejected.clear()
             api.changed.clear()
-            api.pages[None] = ([dict(row, analyzed=i in api.analyses)
+            api.pages[None] = ([dict(row, analyzed=i in api.analyses, targetTimeAnalyzed=i in api.targets)
                                 for i, row in enumerate(docs, 1)], None)
             self.assertEqual(skill.run(api, dry_run=False, codex_bin='codex'), 0)
         self.assertEqual(set(api.analyses), set(range(1, 13)))

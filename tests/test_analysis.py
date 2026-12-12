@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 from app.config import Settings, _token_hashes
@@ -171,3 +173,69 @@ def test_analysis_rejects_images_from_other_records_or_unsupported_types(secured
     assert put_analysis(secured, document, images=[{'fileId': pdf['id']}]).status_code == 400
     assert put_analysis(secured, document, tags=[{}]).status_code == 400
     assert post_note(secured, document, key='', content='需要幂等键').status_code == 400
+
+
+def test_target_calendar_uses_local_today_and_covers_each_precision(secured, monkeypatch):
+    monkeypatch.setattr('app.services.documents.utcnow', lambda: datetime(2025, 12, 31, 17, tzinfo=timezone.utc))
+    fixtures = [('month', '2026-01'), ('week', '2026-W01'), ('day', '2026-01-01'),
+                ('hour', '2026-01-01T08'), ('hour', '2026-01-01T15')]
+    for precision, value in reversed(fixtures):
+        doc = create(secured, value, captured='2025-12-02T18:00:00Z')
+        assert doc['capturedLocalAt'] == '2025-12-03T02:00:00+08:00'
+        response = secured.put(f"/api/documents/{doc['id']}/target-time", headers=ASSISTANT, json={
+            'versionId': doc['versionId'], 'targetTime': {'precision': precision, 'value': value}})
+        assert response.status_code == 200, response.text
+    create(secured, '只有记录日期', captured='2026-01-01T04:00:00Z')
+
+    def calendar(day=None):
+        return secured.get('/api/target-timeline', params={'date': day} if day else {}).json()
+
+    today = calendar()
+    assert today['date'] == today['today'] == '2026-01-01'
+    assert [(d['targetTime']['precision'], d['targetTime']['value']) for d in today['documents']] == fixtures
+    assert [d['content'] for d in calendar('2025-12-31')['documents']] == ['2026-W01']
+    assert [d['content'] for d in calendar('2026-01-04')['documents']] == ['2026-01', '2026-W01']
+    assert [d['content'] for d in calendar('2026-01-05')['documents']] == ['2026-01']
+    assert calendar('2026-02-01')['documents'] == []
+    assert secured.get('/api/target-timeline?date=2026-W01-4').status_code == 400
+
+
+def test_target_time_write_is_independent_and_version_scoped(secured, db):
+    doc = create(secured, '下周三住酒店')
+    path = f"/api/documents/{doc['id']}"
+    target_path = f'{path}/target-time'
+    before = db.documents.find_one({'_id': doc['versionId']})
+    target = {'precision': 'day', 'value': '2026-12-16'}
+    payload = {'versionId': doc['versionId'], 'targetTime': target}
+    assert secured.get(target_path, headers=ASSISTANT).json()['targetTimeAnalyzed'] is False
+    assert secured.put(target_path, headers={'Authorization': ''}, json=payload).status_code == 401
+    assert secured.put(target_path, headers=ASSISTANT, json=payload).json()['targetTime'] == target
+    assert db.documents.find_one({'_id': doc['versionId']}) == before
+    assert secured.get(f'{path}/analysis', headers=ASSISTANT).json()['analysis'] is None
+    assert secured.put(target_path, headers=ASSISTANT, json=dict(payload, targetTime=None, onlyIfPending=True)
+                       ).json()['targetTime'] == target
+    assert secured.put(target_path, headers=ASSISTANT, json=dict(payload, targetTime=None)).json() == {
+        'versionId': doc['versionId'], 'targetTimeAnalyzed': True, 'targetTime': None}
+    feed = secured.get('/api/documents?section=all', headers=ASSISTANT).json()['documents'][0]
+    assert feed['targetTimeAnalyzed'] and not feed['analyzed'] and feed['targetTime'] is None
+    assert secured.put(target_path, headers=ASSISTANT, json=payload).status_code == 200
+
+    edit = secured.post(f'{path}/versions', json={'content': '计划改期', 'baseVersionId': doc['versionId']})
+    assert edit.status_code == 201, edit.text
+    assert secured.put(target_path, headers=ASSISTANT, json=payload).status_code == 409
+    assert secured.get(target_path, headers=ASSISTANT).json()['targetTimeAnalyzed'] is False
+    assert secured.get('/api/target-timeline?date=2026-12-16').json()['documents'] == []
+
+
+@pytest.mark.parametrize('target', [
+    {'precision': 'month', 'value': '2026-13'},
+    {'precision': 'week', 'value': '2025-W53'},
+    {'precision': 'day', 'value': '2025-02-29'},
+    {'precision': 'hour', 'value': '2026-12-16T24'},
+    {'precision': 'hour', 'value': '2026-12-16T08:30'},
+])
+def test_invalid_calendar_targets_are_rejected(secured, target):
+    doc = create(secured, '备忘')
+    result = secured.put(f"/api/documents/{doc['id']}/target-time", headers=ASSISTANT,
+                         json={'versionId': doc['versionId'], 'targetTime': target})
+    assert result.status_code == 400

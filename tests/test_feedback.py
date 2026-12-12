@@ -173,19 +173,25 @@ def test_skill_consumes_answers_before_analyzing_new_records(secured, monkeypatc
                 'versionId': answered_doc['versionId'], 'tags': ['数字'], 'aliases': [],
                 'description': '数字和图片', 'images': [
                     {'fileId': image['id'], 'ocrText': '楼层指示', 'description': '门牌'}],
-                'note': None, 'question': None,
+                'targetTime': None, 'note': None, 'question': None,
             }]}
         if 'canUpdateAnalysis' in prompt:
             assert len(calls) == (2 if with_image else 1)
             assert '1203' in prompt
             return RESULT
         assert '"sampleSize": 1' in prompt and '"value": "房间号"' in prompt
-        assert '1602' in prompt and '1203' not in prompt
-        return {'results': [{
+        assert '1602' in prompt
+        assert ('1203' in prompt) is not with_image  # Only the image pass has already checked the target.
+        results = [{
             'versionId': queued_doc['versionId'], 'tags': ['数字'], 'aliases': [],
-            'description': '一条数字速记', 'images': [], 'note': None,
+            'description': '一条数字速记', 'images': [], 'targetTime': None, 'note': None,
             'question': {'question': '1602 也是房间号吗？', 'options': ['是', '否']},
-        }]}
+        }]
+        if not with_image:
+            results.append({'versionId': answered_doc['versionId'], 'tags': [], 'aliases': [],
+                            'description': '一条数字速记', 'images': [], 'targetTime': None,
+                            'note': None, 'question': None})
+        return {'results': results}
 
     monkeypatch.setattr(skill, 'run_model', run_model)
     monkeypatch.setattr(skill.shutil, 'which', lambda _: '/bin/codex')

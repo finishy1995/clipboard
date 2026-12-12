@@ -170,6 +170,11 @@ def get_document(doc_id: str, request: Request):
     return {'document': request.app.state.documents.get(doc_id)}
 
 
+@reader_router.get('/target-timeline', summary='按目标时间查看某一天的记录')
+def target_timeline(request: Request, date: str | None = None):
+    return request.app.state.documents.target_timeline(date)
+
+
 # ===== 整理 =====
 
 @analysis_router.get('/documents/{doc_id}/analysis', summary='读取当前版本的整理结果')
@@ -182,6 +187,17 @@ async def put_analysis(doc_id: str, request: Request):
     payload = await read_json(request)
     analysis = await run_in_threadpool(request.app.state.analysis.put, doc_id, payload)
     return {'analysis': analysis}
+
+
+@analysis_router.get('/documents/{doc_id}/target-time', summary='读取当前版本的目标时间整理结果')
+def get_target_time(doc_id: str, request: Request):
+    return request.app.state.analysis.get_target_time(doc_id)
+
+
+@analysis_router.put('/documents/{doc_id}/target-time', summary='设置当前版本的目标时间整理结果')
+async def put_target_time(doc_id: str, request: Request):
+    payload = await read_json(request)
+    return await run_in_threadpool(request.app.state.analysis.put_target_time, doc_id, payload)
 
 
 @analysis_router.get('/documents/{doc_id}/analysis/notes', summary='分页读取当前版本的整理思考')

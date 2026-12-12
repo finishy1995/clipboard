@@ -1239,6 +1239,25 @@
       .memory-search button { flex-shrink:0; min-height:42px; font-size:13px; }
       .history-group + .history-group { margin-top:28px; }
       .history-subtitle { display:flex; align-items:baseline; gap:8px; margin:0 2px 12px; font-size:17px; font-weight:700; }
+      .target-section { margin-block: 28px; }
+      .target-section h2 { margin: 0 0 12px; }
+      .target-navigation { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+      .target-navigation button { min-height: 44px; }
+      .target-navigation input {
+        box-sizing: border-box;
+        width: 9em;
+        min-width: 0;
+        min-height: 44px;
+        padding: 6px 9px;
+        font: inherit;
+        font-size: 16px;
+        color: #26384b;
+        background: rgba(255,255,255,.84);
+        border: 1px solid rgba(82,119,155,.27);
+        border-radius: 13px;
+      }
+      .target-entry .entry-meta { justify-content: flex-start; }
+      .target-entry .target-badge { color: #185c9e; background: #e5f0ff; }
       .pager { display:flex; flex-wrap:wrap; justify-content:center; gap:10px; margin-top:18px; }
       .pager button { min-height:42px; font-size:13px; }
       .search-highlight { color:#343015; background:#fff0a6; border-radius:3px; box-shadow:0 0 0 2px #fff0a6; }
@@ -1459,6 +1478,19 @@
         <button id="question-more" class="secondary" type="button" hidden>查看更多问题</button>
       </section>
 
+      <section class="target-section" aria-labelledby="target-title">
+        <h2 id="target-title">今天的目标记忆</h2>
+        <nav class="target-navigation" aria-label="切换目标日期">
+          <button id="target-prev" class="secondary" type="button" aria-label="前一天" disabled>‹</button>
+          <input id="target-date" type="date" aria-label="目标日期" min="0001-01-01" max="9999-12-31" disabled />
+          <button id="target-next" class="secondary" type="button" aria-label="后一天" disabled>›</button>
+          <button id="target-today" class="secondary" type="button">回到今天</button>
+        </nav>
+        <div id="target-history" class="history" aria-live="polite">
+          <div class="loading">正在读取今天的目标记忆……</div>
+        </div>
+      </section>
+
       <section aria-labelledby="history-title">
         <div class="history-heading">
           <div class="history-title">
@@ -1619,6 +1651,12 @@
       const imageViewerImage = $("#image-viewer-image");
       const imageViewerClose = $("#image-viewer-close");
       const counter = $("#counter");
+      const targetHistory = $("#target-history");
+      const targetTitle = $("#target-title");
+      const targetDate = $("#target-date");
+      const targetPrev = $("#target-prev");
+      const targetNext = $("#target-next");
+      const targetToday = $("#target-today");
       const pinnedGroup = $("#pinned-group");
       const pinnedHistory = $("#pinned-history");
       const pinnedCount = $("#pinned-count");
@@ -1655,6 +1693,8 @@
       const PAGE_SIZE = 20;
       let pinnedEntries = [], pinnedLoaded = false, pinnedRequestSequence = 0;
       let latestEntries = [], latestLoaded = false, latestRequestSequence = 0;
+      let selectedTargetDay = '', targetTodayDate = '', targetRequestSequence = 0;
+      let loadedTargetDay = '', targetEntries = [];
       // Start cursor of every page visited; the last one is the current page, `null` is the newest page.
       let pageCursors = [null], nextCursor = null;
       let draftFiles = [];
@@ -2425,6 +2465,7 @@
           });
           if (editing === state) editing = null;
           await loadEntries({ silent: true, force: true });
+          loadTargetEntries({ silent: true });
           showToast(data.document.versionId === state.versionId ? '内容没有变化' : '已保存修改，旧版本可在“历史”中查看');
         } catch (error) {
           state.saving = false;
@@ -2579,6 +2620,7 @@
           closeVersions();
           if (editing?.id === id && !editing.saving && !editDirty()) editing = null;
           await loadEntries({ silent: true, force: true });
+          loadTargetEntries({ silent: true });
           showToast(data.document.versionId === current.versionId
             ? '与当前内容相同，没有生成新版本' : `已恢复为第 ${version.version} 版的内容`);
         } catch (error) {
@@ -2620,7 +2662,7 @@
         serviceStatus.focus({ preventScroll: true });
       });
 
-      function renderFileBlock(entry) {
+      function renderFileBlock(entry, writeText = appendSearchText) {
         const block = document.createElement('div');
         block.className = 'file-block';
         const images = entry.files.filter(file => PREVIEW_TYPES.has(file.mimeType));
@@ -2644,7 +2686,7 @@
             const caption = document.createElement('figcaption');
             const name = document.createElement('p');
             name.className = 'file-name';
-            appendSearchText(name, file.name);
+            writeText(name, file.name);
             const download = document.createElement('a');
             download.href = fileUrl(file, true);
             download.textContent = '下载';
@@ -2664,7 +2706,7 @@
           info.className = 'file-info';
           const name = document.createElement('p');
           name.className = 'file-name';
-          appendSearchText(name, file.name);
+          writeText(name, file.name);
           const size = document.createElement('span');
           size.className = 'file-size';
           size.textContent = formatBytes(file.size);
@@ -2793,6 +2835,96 @@
         message.textContent = navigator.onLine ? '服务器暂时无法连接，请稍后重试。' : '当前处于离线状态，联网后会自动恢复。';
         container.replaceChildren(message);
       }
+
+      function showTargetDay(day) {
+        targetTitle.textContent = !selectedTargetDay || day === targetTodayDate ? '今天的目标记忆' : '当天的目标记忆';
+        targetDate.value = day;
+        targetDate.disabled = !day;
+        targetPrev.disabled = !day || day === targetDate.min;
+        targetNext.disabled = !day || day === targetDate.max;
+      }
+
+      function formatTargetTime({ precision, value }) {
+        if (precision === 'hour') return `${value.slice(0, 10)} ${value.slice(-2)}:00`;
+        if (precision === 'month') return `${value.slice(0, 4)} 年 ${Number(value.slice(-2))} 月`;
+        if (precision === 'week') return `${value.slice(0, 4)} 年第 ${Number(value.slice(-2))} 周`;
+        return value;
+      }
+
+      function renderTargets() {
+        if (!targetEntries.length) {
+          renderEmpty(targetHistory, '这一天没有目标记忆', '夜间整理后，有明确目标时间的记忆会显示在对应日期。');
+          return;
+        }
+        const cards = targetEntries.map(entry => {
+          const article = document.createElement('article');
+          article.className = 'entry target-entry';
+          const meta = document.createElement('div');
+          meta.className = 'entry-meta';
+          const badge = document.createElement('span');
+          badge.className = 'kind-badge target-badge';
+          badge.textContent = formatTargetTime(entry.targetTime);
+          const captured = document.createElement('time');
+          captured.dateTime = entry.capturedAt;
+          captured.textContent = `记录于 ${formatTime(entry.capturedAt)}`;
+          meta.append(badge, captured);
+          article.append(meta);
+          if (entry.content) {
+            const content = document.createElement('pre');
+            content.textContent = entry.content;
+            article.append(content);
+          }
+          if (entry.files.length) article.append(renderFileBlock(entry, (node, text) => { node.textContent = text; }));
+          return article;
+        });
+        targetHistory.replaceChildren(...cards);
+      }
+
+      async function loadTargetEntries({ silent = false } = {}) {
+        const sequence = ++targetRequestSequence;
+        const query = selectedTargetDay ? `?${new URLSearchParams({ date: selectedTargetDay })}` : '';
+        try {
+          const data = await api(`/api/target-timeline${query}`);
+          if (sequence !== targetRequestSequence) return;
+          targetTodayDate = data.today;
+          showTargetDay(data.date);
+          if (loadedTargetDay === data.date && JSON.stringify(targetEntries) === JSON.stringify(data.documents)) return;
+          loadedTargetDay = data.date;
+          targetEntries = data.documents;
+          renderTargets();
+        } catch {
+          if (sequence !== targetRequestSequence || (silent && loadedTargetDay)) return;
+          renderLoadError(targetHistory);
+          targetHistory.append(button('重新读取', 'secondary', () => loadTargetEntries()));
+          loadedTargetDay = '';
+        }
+      }
+
+      function selectTargetDay(day) {
+        selectedTargetDay = day;
+        showTargetDay(day || targetTodayDate);
+        loadedTargetDay = '';
+        const loading = document.createElement('div');
+        loading.className = 'loading';
+        loading.textContent = '正在读取目标记忆……';
+        targetHistory.replaceChildren(loading);
+        loadTargetEntries();
+      }
+
+      function stepTargetDay(offset) {
+        const date = new Date(`${targetDate.value}T00:00:00Z`);
+        date.setUTCDate(date.getUTCDate() + offset);
+        const day = date.toISOString().slice(0, 10);
+        selectTargetDay(day === targetTodayDate ? '' : day);
+      }
+
+      targetDate.addEventListener('change', () => {
+        if (targetDate.value && targetDate.validity.valid) selectTargetDay(targetDate.value === targetTodayDate ? '' : targetDate.value);
+        else showTargetDay(selectedTargetDay || targetTodayDate);
+      });
+      targetPrev.addEventListener('click', () => stepTargetDay(-1));
+      targetNext.addEventListener('click', () => stepTargetDay(1));
+      targetToday.addEventListener('click', () => selectTargetDay(''));
 
       // The pinned and latest sections load independently, so one failing never blocks the other or the composer.
       async function loadPinned({ silent = false, force = false } = {}) {
@@ -3581,7 +3713,7 @@
         forceRefreshButton.textContent = '刷新中…';
         try {
           await updateApplicationShell();
-          const loaded = await loadEntries({ force: true });
+          const [loaded] = await Promise.all([loadEntries({ force: true }), loadTargetEntries()]);
           if (loaded) showToast('已强制刷新为服务器最新内容');
         } finally {
           forceRefreshButton.disabled = false;
@@ -3595,6 +3727,7 @@
       });
       window.addEventListener('online', () => {
         loadEntries();
+        loadTargetEntries();
         if (!questionsLoaded) loadQuestions();
         if (retryWhenOnline && !saving) saveEntry();
       });
@@ -3630,13 +3763,17 @@
       queueDraftTask(restoreDraft);
       if (window.matchMedia('(pointer: fine)').matches) editor.focus({ preventScroll: true });
       // History waits until the composer has painted, so recording is never held up by the list.
-      requestAnimationFrame(() => setTimeout(() => loadEntries().finally(() => {
-        checkServerStatus();
-        loadQuestions();
-      }), 0));
+      requestAnimationFrame(() => setTimeout(() => {
+        loadTargetEntries();
+        loadEntries().finally(() => {
+          checkServerStatus();
+          loadQuestions();
+        });
+      }, 0));
       setInterval(() => {
         if (saving || editing) return;
         loadPinned({ silent: true });
+        loadTargetEntries({ silent: true });
         if (pageCursors.length === 1) loadLatest({ silent: true });
       }, 30000);
     </script>

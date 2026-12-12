@@ -6,6 +6,7 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from ..core import ApiError, check_idempotency_key, iso, new_id, require, text_field, text_terms, utcnow
+from .target_time import parse_target_time
 
 IMAGE_TYPES = {'image/jpeg', 'image/png', 'image/webp'}
 NOTE_PAGE_SIZE = 100
@@ -25,6 +26,7 @@ class AnalysisService:
     def __init__(self, db: Database):
         self.documents, self.files = db.documents, db.files
         self.analysis, self.notes = db.document_analysis, db.document_analysis_notes
+        self.target_times = db.document_target_times
 
     def _current(self, doc_id: str) -> dict:
         current = self.documents.find_one({'rootId': doc_id, 'status': 'active'})
@@ -44,6 +46,29 @@ class AnalysisService:
         version_id = self._current(doc_id)['_id']
         row = self.analysis.find_one({'_id': version_id})
         return {'versionId': version_id, 'analysis': _public_analysis(row) if row else None}
+
+    def get_target_time(self, doc_id: str) -> dict:
+        version_id = self._current(doc_id)['_id']
+        row = self.target_times.find_one({'_id': version_id})
+        return {'versionId': version_id, 'targetTimeAnalyzed': row is not None,
+                'targetTime': row['targetTime'] if row else None}
+
+    def put_target_time(self, doc_id: str, payload: dict) -> dict:
+        version_id = self.target(doc_id, payload.get('versionId'))['_id']
+        require('targetTime' in payload, '请提交目标时间或 null')
+        target_time = parse_target_time(payload['targetTime'])
+        only_if_pending = payload.get('onlyIfPending', False)
+        require(type(only_if_pending) is bool, 'onlyIfPending 必须为布尔值')
+        fields = {'targetTime': target_time}
+        operator = '$setOnInsert' if only_if_pending else '$set'
+        try:
+            row = self.target_times.find_one_and_update({'_id': version_id}, {operator: fields},
+                                                        upsert=True, return_document=ReturnDocument.AFTER)
+        except DuplicateKeyError:
+            if not only_if_pending:
+                raise
+            row = self.target_times.find_one({'_id': version_id})
+        return {'versionId': version_id, 'targetTimeAnalyzed': True, 'targetTime': row['targetTime']}
 
     def put(self, doc_id: str, payload: dict) -> dict:
         current = self.target(doc_id, payload.get('versionId'))
