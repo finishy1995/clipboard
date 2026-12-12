@@ -182,5 +182,11 @@ MongoDB 8.0 容器和本地文件系统 restic 仓库验证备份、增量、`ch
 公网入口仍受 Cloudflare Access 保护。程序备份位于 `.deploy-backups/v0.6.1-20261204-085904/`，数据备份位于
 `backups/memory-daily/20261204-085919/`，可用 `memory:v0.6.0` 回滚应用镜像。
 
+2026-12-12：v0.8.0（`6509403`）已在生产上线，并已同步 02:30 LaunchAgent 使用的全局 `memory-analysis` skill。
+171 项隔离单元测试和隔离 Chromium 冒烟测试通过。宿主机确认应用、存储、PWA 和目标日历接口正常，部署前后均为
+128 条有效记录和 136 个版本。MongoDB 和 `memory-backup` 容器保持运行。只读预览发现 128 条待整理，共 13 批，留待夜间任务处理。
+旧程序及全局 skill 快照在 `.deploy-backups/v0.8.0-20261212-153453.JqKFzD/`，配套数据备份在
+`backups/predeploy-v0.8.0-20261212-153453.JqKFzD/20261212-153457/`。回滚应用使用 `memory:v0.7.1`。
+
 v0.1.0 已验证：mongomock、独立 MongoDB 8.0 测试容器、只读根文件系统的 Docker 镜像、Chromium 桌面与移动视口模拟。
 iOS Safari 和 Android 真机未实测。
