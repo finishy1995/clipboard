@@ -201,5 +201,12 @@ MongoDB 8.0 容器和本地文件系统 restic 仓库验证备份、增量、`ch
 旧程序及全局 skill 快照在 `.deploy-backups/v0.8.0-20261212-153453.JqKFzD/`，配套数据备份在
 `backups/predeploy-v0.8.0-20261212-153453.JqKFzD/20261212-153457/`。回滚应用使用 `memory:v0.7.1`。
 
+2026-12-12：v0.9.0（`190bea3`）已在生产上线。175 项隔离单元测试和 Chromium 冒烟测试通过。
+Node 基础镜像拉取阻塞，本次在宿主机按锁文件构建前端并校验产物 SHA-256，运行镜像复用 v0.8.0 的 Python 依赖。
+临时构建配方保存在部署快照中。宿主机核对首页、PWA 缓存、存储健康、按日和按周接口均正常。
+部署前后均为 128 条有效记录和 136 个版本，MongoDB 和备份容器保持运行。可用 `memory:v0.8.0` 回滚应用。
+部署快照位于 `.deploy-backups/v0.9.0-20261212-170922.hoOvcf/`，配套数据备份位于
+`backups/predeploy-v0.9.0-20261212-170922.hoOvcf/20261212-171604/`。
+
 v0.1.0 已验证：mongomock、独立 MongoDB 8.0 测试容器、只读根文件系统的 Docker 镜像、Chromium 桌面与移动视口模拟。
 iOS Safari 和 Android 真机未实测。
