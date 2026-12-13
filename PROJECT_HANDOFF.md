@@ -69,6 +69,24 @@ v0.9.0 增加 `frontend/index.html`、`frontend/src/`、`frontend/build.mjs`、`
 `static/index.html`。回滚后在宿主机只读核对 `/health` 和 `/service-worker.js` 的版本。浏览器等新版或回滚版的
 Service Worker 接管页面后刷新，记录草稿沿用同一个 IndexedDB。
 
+### v0.11.0 日历同步
+
+2026-12-13，生产已部署 `aae7b4c`。184 项隔离单元测试通过，9 项集成测试未运行。Node.js 22 按锁文件生成前端，
+基于 `memory:v0.10.1` 和预下载的依赖包离线构建。宿主机核对首页、PWA、存储和同步状态通过，MongoDB 和备份容器未重启。
+程序快照在 `.deploy-backups/v0.11.0-20261213-134322.eh07Q2/`，数据库和附件配套备份在
+`backups/predeploy-v0.11.0-20261213-134322.eh07Q2/20261213-134337/`，已校验两份文件的 SHA-256。
+
+- 本机 `compose.override.yaml` 由 Compose 自动加载，追加 `.secrets/calendar.env` 和独立外部卷
+  `memory-calendar-private-20261213`，以只读方式挂到 `/run/secrets`。使用默认 Compose 命令时保留这两个私有配置文件。
+  显式指定配置时要同时提供 `-f compose.yaml -f compose.override.yaml`。不要把凭据放入应用镜像、数据卷或版本库。
+- 桌面目录直接挂载曾阻塞容器创建。恢复或轮换凭据时，从受保护的 `.secrets/calendar-service.json` 通过标准输入
+  写到新建的独立私有卷，文件名为 `calendar-service.json`，属主为镜像中的 app 用户，权限 0400。更新本机覆盖配置中的外部卷名，
+  仅重建应用。凭据卷不在数据库和附件备份内。回滚可将 `memory:v0.10.1` 重新标记为 `memory:latest`，
+  执行 `docker compose up -d --no-deps --no-build clipboard`。旧版本不运行日历同步，也不支持分钟级目标展示，保留记录和游标。
+- 上海时间每天 02:20 同步。首次同步从 2026-10-13 00:00 开始，2026-12-13 13:46 成功，已保存增量游标。
+  新增 108 条，全部附有分钟级目标时间，未导入全天 Home。有效记录从 134 增至 242，版本从 142 增至 250。
+  用所有者身份读取 `GET /api/calendar-worker` 查看状态，暂停和恢复见 README。
+
 ## 回滚
 
 1. 查看 `docker compose ps` 和 `docker compose logs clipboard`。
