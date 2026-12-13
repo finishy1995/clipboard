@@ -14,6 +14,7 @@ from pymongo.errors import DuplicateKeyError
 from ..config import Settings
 from ..core import ApiError, check_idempotency_key, new_id, require, utcnow
 from ..filestore import FileStore
+from .google_calendar import document_content
 from .uploads import UploadService, attachment_mime_type, clean_filename
 
 def _doc_id_for(key: str | None) -> str:
@@ -117,7 +118,7 @@ class IngestService:
         current = self.documents.find_one({'rootId': root_id, 'status': 'active'})
         require(current is not None, '这条记录不存在', 404)
         require(current['_id'] == base_version_id, '这条记忆已在别处修改，请刷新后重试', 409)
-        if current.get('content') == content:
+        if current.get('content') == content or document_content(current) == content:
             return current, False
         require(content.strip() or current.get('fileIds'), '文字和文件不能同时为空')
 
@@ -145,7 +146,7 @@ class IngestService:
         """Rollback = a new version carrying an old version's text; the old version is not modified."""
         target = self.documents.find_one({'_id': version_id, 'rootId': root_id})
         require(target is not None, '这个版本不存在', 404)
-        return self.revise(root_id, target.get('content') or '', base_version_id, key=key,
+        return self.revise(root_id, document_content(target), base_version_id, key=key,
                            channel=channel, kind=kind, restored_from=version_id)
 
     def finish_pending(self, root_id: str | None = None) -> int:

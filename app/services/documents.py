@@ -13,6 +13,7 @@ from pymongo.database import Database
 
 from ..config import Settings
 from ..core import ApiError, iso, require, utcnow
+from .google_calendar import document_content
 from .uploads import public_file
 
 SORT = [('pinnedAt', DESCENDING), ('revisedAt', DESCENDING), ('_id', DESCENDING)]
@@ -69,7 +70,7 @@ class DocumentService:
                 'id': d.get('rootId', d['_id']),
                 'versionId': d['_id'],
                 'version': version,
-                'content': d.get('content') or '',
+                'content': document_content(d),
                 'files': [public_file(files[fid]) for fid in d.get('fileIds', []) if fid in files],
                 'capturedAt': iso(d.get('capturedAt')),
                 'createdAt': iso(d.get('createdAt')),
@@ -120,12 +121,21 @@ class DocumentService:
             {'$lookup': {'from': self.analysis.name, 'localField': '_id',
                          'foreignField': '_id', 'as': '_analysis'}},
             {'$match': {'$and': terms}},
-            {'$limit': limit},
         ]
-        docs = list(self.documents.aggregate(pipeline))
-        for doc in docs:
-            if analysis := doc.pop('_analysis'):
+        docs = []
+        for doc in self.documents.aggregate(pipeline, batchSize=limit):
+            analysis = doc.pop('_analysis')
+            # Legacy calendar text can match hidden metadata. Filter before counting a page.
+            if doc.get('source', {}).get('kind') == 'google_calendar':
+                visible = document_content(doc).casefold()
+                if not all(term.casefold() in visible or (analysis and analysis_matches(analysis[0], term))
+                           for term in query.split()):
+                    continue
+            elif analysis:
                 doc['searchMatches'] = analysis_matches(analysis[0], query)
+            docs.append(doc)
+            if len(docs) == limit:
+                break
         return docs
 
     def list(self, query: str = '', limit: int | None = None) -> list[dict]:

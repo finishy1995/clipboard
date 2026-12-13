@@ -15,7 +15,7 @@ from pymongo.database import Database
 from ..config import Settings
 from ..core import ApiError, iso, require, text_terms, utcnow
 from .analysis import AnalysisService
-from .google_calendar import ExpiredCursor, GoogleCalendar, record
+from .google_calendar import ExpiredCursor, GoogleCalendar, legacy_record, record
 from .ingest import IngestService
 
 
@@ -46,7 +46,21 @@ class CalendarWorker:
         self.lock = Lock()
         self.thread = Thread(target=self._loop, name='google-calendar', daemon=True)
 
+    def _backfill_sources(self) -> None:
+        # Upgrade only the link, using the last synced text even if a local edit followed.
+        for link in self.links.find({'calendarName': {'$exists': False}}):
+            doc = self.ingest.documents.find_one(
+                {'rootId': link['rootId'], 'source.kind': 'google_calendar',
+                 'status': {'$in': ['active', 'superseded']}}, sort=[('version', -1)])
+            if not doc or digest(doc['content']) != link['fingerprint']:
+                continue
+            if legacy := legacy_record(doc):
+                content, metadata = legacy
+                self.links.update_one({'_id': link['_id'], 'fingerprint': link['fingerprint']},
+                                      {'$set': {**metadata, 'fingerprint': digest(content)}})
+
     def start(self) -> None:
+        self._backfill_sources()
         if self.credentials:
             self.thread.start()
 
@@ -196,14 +210,20 @@ class CalendarWorker:
         if not link and (first := self.ingest.existing('gcal:' + identity)):
             require(first['source']['kind'] == 'google_calendar', '日历记录标识冲突', 409)
             link = {'rootId': first['rootId'], 'title': first['content'].splitlines()[0], 'fingerprint': None}
+        metadata = {'calendarName': name, 'eventUrl': event.get('htmlLink')}
         if event.get('status') == 'cancelled':
             if not link or link.get('cancelled'):
                 return
-            content, target = '已取消：' + link['title'] + '\n日历：' + name, None
+            metadata['eventUrl'] = link.get('eventUrl')
+            title = link['title']
+            content, target = '已取消：' + title, None
         else:
-            content, target = record(event, name, self.zone)
+            title = event.get('summary') or '（无标题）'
+            content, target = record(event, self.zone)
         fingerprint = digest(content)
         if link and link['fingerprint'] == fingerprint:
+            if any(link.get(k) != v for k, v in metadata.items()):
+                self.links.update_one({'_id': identity}, {'$set': metadata})
             return
 
         source = {'kind': 'google_calendar', 'channel': 'google_calendar'}
@@ -219,8 +239,7 @@ class CalendarWorker:
             doc, created = self.ingest.revise(root, content, current['_id'], key=key, **source)
             action = 'updated'
         self.analysis.put_target_time(doc['rootId'], {'versionId': doc['_id'], 'targetTime': target})
-        fields = dict(rootId=doc['rootId'], fingerprint=fingerprint,
-                      title=event.get('summary') or '（无标题）', cancelled=target is None)
+        fields = dict(rootId=doc['rootId'], fingerprint=fingerprint, title=title, cancelled=target is None, **metadata)
         if event.get('recurringEventId'):
             fields['series'] = digest(cid, event['recurringEventId'])
         self.links.replace_one({'_id': identity}, fields, upsert=True)

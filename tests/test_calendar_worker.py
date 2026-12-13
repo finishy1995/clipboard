@@ -195,3 +195,64 @@ def test_explicit_calendar_id(calendar, monkeypatch):
     monkeypatch.setattr(remote, 'pages', pages)
     worker.tick(NOW)
     assert worker.status()['counts']['created'] == 1
+
+
+def test_source_fields_do_not_create_versions(calendar, db, client):
+    worker, remote = calendar
+    event = dict(EVENT, location='楼上', description='说明文字', hangoutLink='https://meet.example/',
+                 htmlLink='https://calendar.example/1')
+    remote.items = [event]
+    worker.tick(NOW)
+    first = db.documents.find_one({'status': 'active'})
+    assert first['content'] == ('会议\n开始：2026-01-03T09:35:00+08:00\n'
+                                '结束：2026-01-03T10:30:00+08:00\n地点：楼上')
+    link = db.calendar_events.find_one()
+    assert link['calendarName'] == '生活' and link['eventUrl'] == event['htmlLink']
+    assert client.get('/api/documents').json()['documents'][0]['content'] == first['content']
+    counts = dict(created=0, updated=0)
+    worker._apply('chosen', '工作', dict(event, htmlLink='https://calendar.example/2',
+                                        description='新说明', hangoutLink='新链接'), counts)
+    link = db.calendar_events.find_one()
+    assert link['calendarName'] == '工作' and link['eventUrl'] == 'https://calendar.example/2'
+    assert db.documents.count_documents({}) == 1 and counts['updated'] == 0
+    worker._apply('chosen', '工作', dict(event, location='楼下'), counts)
+    active = db.documents.find_one({'status': 'active'})
+    assert active['content'].endswith('地点：楼下') and active['version'] == 2
+    worker._apply('chosen', '工作', {'id': 'a', 'status': 'cancelled'}, counts)
+    assert db.documents.find_one({'status': 'active'})['content'] == '已取消：会议'
+    assert db.calendar_events.find_one()['eventUrl'] == event['htmlLink']
+
+
+def test_legacy_calendar_projection_and_backfill(calendar, client, db):
+    worker, remote = calendar
+    original = ('会议\n日历：生活\n开始：2026-01-03T09:35:00+08:00\n结束：2026-01-03T10:30:00+08:00'
+                '\n地点：楼上\n会议：https://meet.example/\n说明：保密\n地点：描述中的地点\n日程：https://calendar.example/')
+    expected = '会议\n开始：2026-01-03T09:35:00+08:00\n结束：2026-01-03T10:30:00+08:00\n地点：楼上'
+    ordinary, _ = worker.ingest.ingest(original, [])
+    identity = calendar_worker.digest('chosen', 'a')
+    first, _ = worker.ingest.ingest(original, [], key='gcal:' + identity, kind='google_calendar')
+    root = first['_id']
+    db.calendar_events.insert_one(dict(_id=identity, rootId=root, fingerprint=calendar_worker.digest(original),
+                                       title='会议', cancelled=False))
+    worker.start()
+    worker.start()
+    link = db.calendar_events.find_one()
+    assert link['calendarName'] == '生活' and link['eventUrl'] == 'https://calendar.example/'
+    assert link['fingerprint'] == calendar_worker.digest(expected)
+    remote.items = [dict(EVENT, location='楼上', htmlLink=link['eventUrl'])]
+    worker.tick(NOW)
+    assert worker.status()['error'] is None
+    assert db.documents.find_one({'_id': root}) == first
+    path = f'/api/documents/{root}'
+    assert client.get(path).json()['document']['content'] == expected
+    results = client.get('/api/documents', params={'q': '保密', 'limit': 1, 'section': 'latest'}).json()
+    assert [d['id'] for d in results['documents']] == [ordinary['_id']]
+    assert results['documents'][0]['content'] == original and results['nextCursor'] is None
+    assert len(client.get('/api/documents', params={'q': '楼上'}).json()['documents']) == 2
+    edited = client.post(path + '/versions', json={'content': '手动编辑\n日历：保留', 'baseVersionId': root})
+    current = edited.json()['document']
+    assert current['version'] == 2 and current['content'].endswith('日历：保留')
+    assert client.get(path + '/versions').json()['versions'][1]['content'] == expected
+    restored = client.post(path + f'/versions/{root}/restore', json={'baseVersionId': current['versionId']})
+    assert restored.json()['document']['content'] == expected
+    assert db.documents.find_one({'_id': root})['content'] == original

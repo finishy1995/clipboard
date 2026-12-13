@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Iterator
@@ -60,7 +61,7 @@ class ExpiredCursor(Exception):
     pass
 
 
-def record(event: dict, name: str, zone: ZoneInfo) -> tuple[str, dict]:
+def record(event: dict, zone: ZoneInfo) -> tuple[str, dict]:
     def local(field: dict) -> str:
         if 'date' in field:
             return field['date']
@@ -72,12 +73,35 @@ def record(event: dict, name: str, zone: ZoneInfo) -> tuple[str, dict]:
     start = local(event['start'])
     all_day = 'date' in event['start']
     target = {'precision': 'day' if all_day else 'minute', 'value': start[:10] if all_day else start[:16]}
-    lines = [event.get('summary') or '（无标题）', f'日历：{name}', f'开始：{start}']
+    lines = [event.get('summary') or '（无标题）', f'开始：{start}']
     if event.get('end'):
         suffix = '（不含当日）' if all_day else ''
         lines.append(f"结束：{local(event['end'])}{suffix}")
-    for field, label in [('location', '地点'), ('hangoutLink', '会议'), ('description', '说明'),
-                         ('htmlLink', '日程')]:
-        if event.get(field):
-            lines.append(f'{label}：{event[field]}')
+    if event.get('location'):
+        lines.append(f"地点：{event['location']}")
     return '\n'.join(lines), target
+
+
+def legacy_record(doc: dict) -> tuple[str, dict] | None:
+    """Split only the old worker template. Never interpret labels in a user's own edits."""
+    if doc.get('source', {}).get('kind') != 'google_calendar':
+        return None
+    content = doc['content']
+    title, marker, body = content.partition('\n日历：')
+    if not marker or '\n开始：' in title:
+        return None
+    name, start, rest = body.partition('\n开始：')
+    if not start:
+        if title.startswith('已取消：'):
+            return title, {'calendarName': name, 'eventUrl': None}
+        return None
+    # A description can span many lines and can itself contain field labels.
+    visible = re.split(r'\n(?:会议|说明|日程)：', rest, maxsplit=1)[0]
+    last = rest.rsplit('\n', 1)[-1]
+    url = last.removeprefix('日程：') if last.startswith('日程：') else None
+    return title + start + visible, {'calendarName': name, 'eventUrl': url}
+
+
+def document_content(doc: dict) -> str:
+    legacy = legacy_record(doc)
+    return legacy[0] if legacy else doc.get('content') or ''
