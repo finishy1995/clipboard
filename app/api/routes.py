@@ -46,6 +46,18 @@ async def read_json(request: Request) -> dict:
     return payload
 
 
+@router.get('/calendar-worker', summary='查看 Google 日历同步状态')
+def calendar_status(request: Request):
+    require(request.app.state.settings.api_token_hashes, '请先配置 API_TOKENS', 403)
+    return request.app.state.calendar.status()
+
+
+@router.patch('/calendar-worker', summary='暂停、恢复或设置日历名称过滤规则')
+async def calendar_configure(request: Request):
+    require(request.app.state.settings.api_token_hashes, '请先配置 API_TOKENS', 403)
+    return await run_in_threadpool(request.app.state.calendar.configure, await read_json(request))
+
+
 # ===== 记录 =====
 
 @router.post('/ingest', summary='记录一条：文字和/或文件', status_code=201)

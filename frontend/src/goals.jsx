@@ -128,7 +128,7 @@ export function Goals({ active, goalWeeks, actions }) {
       </div>
       {!!week.length && <nav className="week-grid" aria-label="本周日期">
         {week.map((day, index) => {
-          const marked = documents.some(({ targetTime }) => ['hour', 'day'].includes(targetTime.precision) && targetTime.value.startsWith(day));
+          const marked = documents.some(({ targetTime }) => ['minute', 'hour', 'day'].includes(targetTime.precision) && targetTime.value.startsWith(day));
           return <button key={day} type="button" className="calendar-day" aria-current={day === today ? 'date' : undefined}
             aria-label={`${day}${day === today ? '（今天）' : ''}${marked ? '，有目标' : ''}`} onClick={() => goTo(day)}>
             <span>周{WEEKDAYS[index]}</span><strong>{Number(day.slice(-2))}</strong><i className={marked ? 'has-goal' : ''} />
@@ -142,7 +142,7 @@ export function Goals({ active, goalWeeks, actions }) {
     </section>}
     {agenda.map(day => {
       const index = week.indexOf(day);
-      const daily = documents.filter(({ targetTime }) => ['hour', 'day'].includes(targetTime.precision) && targetTime.value.startsWith(day));
+      const daily = documents.filter(({ targetTime }) => ['minute', 'hour', 'day'].includes(targetTime.precision) && targetTime.value.startsWith(day));
       return <section className={`agenda-group${daily.length ? '' : ' empty-day'}`} key={day}>
         <h2 id={`agenda-${day}`} className="agenda-date" tabIndex={-1} ref={node => {
           if (node) days.current.set(day, node);

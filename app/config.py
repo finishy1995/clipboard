@@ -38,8 +38,12 @@ class Settings:
     assistant_token_hashes: frozenset[str] = field(default_factory=frozenset)
     oss_upload_mode: str = 'legacy'
     oss: OssConfig | None = None
+    google_calendar_credentials: str = ''
+    google_calendar_id: str = ''
 
     def __post_init__(self) -> None:
+        if self.google_calendar_credentials and not self.api_token_hashes:
+            raise ValueError('Google 日历同步需要配置 API_TOKENS')
         if self.assistant_token_hashes and not self.api_token_hashes:
             raise ValueError('ASSISTANT_API_TOKENS 需要同时配置 API_TOKENS')
         if self.assistant_token_hashes & self.api_token_hashes:
@@ -53,6 +57,8 @@ class Settings:
     @classmethod
     def from_env(cls) -> 'Settings':
         return cls(
+            google_calendar_id=os.environ.get('GOOGLE_CALENDAR_ID', '').strip(),
+            google_calendar_credentials=os.environ.get('GOOGLE_CALENDAR_CREDENTIALS', ''),
             mongo_uri=os.environ.get('MONGO_URI', ''),
             hot_root=Path(os.environ.get('HOT_ROOT', '/data/hot/files')),
             max_file_bytes=_int('MAX_FILE_MB', 100) * MB,

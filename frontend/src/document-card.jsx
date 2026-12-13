@@ -134,6 +134,7 @@ export function DocumentCard({ doc, query, actions, target = false }) {
   const { edit, history, pinning, togglePin } = actions;
   return <article className={`card entry${target ? ' goal-entry' : ''}${doc.pinned ? ' pinned' : ''}`} data-entry-id={doc.id}>
     <header className="entry-meta">
+      {target && doc.targetTime.precision === 'minute' && <time className="hour">{doc.targetTime.value.slice(11)}</time>}
       {target && doc.targetTime.precision === 'hour' && <time className="hour">{doc.targetTime.value.slice(-2)}:00</time>}
       <time dateTime={doc.capturedAt} title={formatTime(doc.capturedAt)}>{formatShortTime(doc.capturedAt)}</time>
       {doc.editedAt && <span title={formatTime(doc.editedAt)}>编辑于 {formatShortTime(doc.editedAt)}</span>}

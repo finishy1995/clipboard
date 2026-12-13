@@ -22,7 +22,7 @@ PAGE_SIZE = 20
 PINNED_LIMIT = 500
 SEARCH_FIELDS = ('content', 'fileNames', '_analysis.tags', '_analysis.aliases', '_analysis.description',
                  '_analysis.images.ocrText', '_analysis.images.description')
-TARGET_ORDER = {'month': 0, 'week': 1, 'day': 2, 'hour': 3}
+TARGET_ORDER = {'month': 0, 'week': 1, 'day': 2, 'hour': 3, 'minute': 3}
 
 
 def analysis_matches(analysis: dict, query: str) -> list[str]:
@@ -190,11 +190,12 @@ class DocumentService:
     def _target_documents(self, days: list[date]) -> list[dict]:
         week = days[0].isocalendar()
         targets = {f'{week.year:04d}-W{week.week:02d}'}
-        for day in days:
-            value = day.isoformat()
-            targets.update((value[:7], value, *(f'{value}T{hour:02d}' for hour in range(24))))
+        targets.update(day.isoformat()[:7] for day in days)
+        # A single cross-year range also includes unrelated YYYY-Www values.
+        ranges = [{'targetTime.value': {'$gte': day.isoformat(), '$lte': day.isoformat() + 'T23:59'}}
+                  for day in days]
         rows = self.target_times.aggregate([
-            {'$match': {'targetTime.value': {'$in': sorted(targets)}}},
+            {'$match': {'$or': [{'targetTime.value': {'$in': sorted(targets)}}, *ranges]}},
             {'$lookup': {'from': self.documents.name, 'localField': '_id', 'foreignField': '_id', 'as': 'document'}},
             {'$unwind': '$document'},
             {'$match': {'document.status': 'active'}},

@@ -10,6 +10,7 @@ FORMATS = {
     'month': (r'[0-9]{4}-[0-9]{2}', 'YYYY-MM'),
     'week': (r'[0-9]{4}-W[0-9]{2}', 'YYYY-Www'),
     'day': (r'[0-9]{4}-[0-9]{2}-[0-9]{2}', 'YYYY-MM-DD'),
+    'minute': (r'[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]', 'YYYY-MM-DDTHH:mm'),
     'hour': (r'[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3])', 'YYYY-MM-DDTHH'),
 }
 
@@ -19,7 +20,7 @@ def parse_target_time(raw: object) -> dict[str, str] | None:
         return None
     require(isinstance(raw, dict), '目标时间必须是对象或 null')
     precision, value = raw.get('precision'), raw.get('value')
-    require(isinstance(precision, str) and precision in FORMATS, '目标时间精度只能是 month、week、day 或 hour')
+    require(isinstance(precision, str) and precision in FORMATS, '目标时间精度只能是 month、week、day、hour 或 minute')
     pattern, label = FORMATS[precision]
     message = f'请输入有效的目标时间（{label}）'
     require(isinstance(value, str) and re.fullmatch(pattern, value), message)

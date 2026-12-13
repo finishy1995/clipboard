@@ -260,7 +260,7 @@ def test_target_week_crosses_year_and_reads_only_active_targets(secured, monkeyp
     for precision, value in reversed(fixtures):
         record(precision, value)
     for precision, value in [('day', '2025-12-28'), ('hour', '2026-01-05T00'),
-                              ('week', '2026-W02'), ('month', '2026-02')]:
+                              ('week', '2025-W52'), ('week', '2026-W02'), ('month', '2026-02')]:
         record(precision, value)
     old = record('day', '2026-01-02')
     edit = secured.post(f"/api/documents/{old['id']}/versions",

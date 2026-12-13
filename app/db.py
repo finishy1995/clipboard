@@ -40,6 +40,7 @@ def ensure_indexes(db: Database) -> None:
     _index(documents, 'active_timeline', [('pinnedAt', DESCENDING), ('revisedAt', DESCENDING), ('_id', DESCENDING)],
            partialFilterExpression=ACTIVE)
     _index(documents, 'active_captured', [('capturedAt', DESCENDING)], partialFilterExpression=ACTIVE)
+    _index(db.calendar_events, 'calendar_series', [('series', ASCENDING)], sparse=True)
     _index(db.document_target_times, 'target_value', [('targetTime.value', ASCENDING)], sparse=True)
     _index(documents, 'active_revised', [('revisedAt', DESCENDING), ('_id', DESCENDING)],
            partialFilterExpression=ACTIVE)

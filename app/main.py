@@ -20,6 +20,7 @@ from .db import connect, ensure_indexes
 from .filestore import FileStore
 from .oss import OssStore
 from .services.analysis import AnalysisService
+from .services.calendar_worker import CalendarWorker
 from .services.documents import DocumentService
 from .services.feedback import FeedbackService
 from .services.ingest import IngestService
@@ -72,9 +73,14 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         state.status = StatusService(state.db, state.store, settings)
         state.ingest.finish_pending()
         state.uploads.expire()
-        yield
-        if db is None:
-            state.db.client.close()
+        state.calendar = CalendarWorker(state.db, settings, state.ingest, state.analysis)
+        state.calendar.start()
+        try:
+            yield
+        finally:
+            state.calendar.close()
+            if db is None:
+                state.db.client.close()
 
     app = FastAPI(title='Memory', version=__version__, lifespan=lifespan,
                   description='先记住，再理解。配置 API_TOKENS 后用 `Authorization: Bearer <token>` 鉴权。'

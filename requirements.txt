@@ -4,3 +4,6 @@ pymongo==4.20.2
 python-multipart==0.0.34
 tzdata==2026.6
 alibabacloud-oss-v2==1.4.2
+requests==2.34.2
+regex==2025.11.3
+google-auth==2.40.3

@@ -346,6 +346,7 @@ async function questionsAndGoals(page, context, entryId) {
   const weekKey = `${year}-W${String(number).padStart(2, '0')}`;
   const goals = [
     ['整月项目', 'month', wk.today.slice(0, 7)], ['整周项目', 'week', weekKey],
+    ['日历会议', 'minute', otherDay + 'T09:35'],
     ['每日项目', 'day', otherDay], ['晚间目标', 'hour', otherDay + 'T18'], ['早间目标', 'hour', otherDay + 'T08'],
   ];
   for (const [content, precision, value] of goals) {
@@ -387,7 +388,8 @@ async function questionsAndGoals(page, context, entryId) {
   assert.equal(await page.locator('.agenda-date').first().getAttribute('id'), `agenda-${wk.today}`);
   const day = page.locator(`#agenda-${otherDay}`);
   assert.equal(await day.evaluate(node => document.activeElement === node), true);
-  assert.deepEqual(await day.locator('..').locator('article pre').allTextContents(), ['每日项目', '早间目标', '晚间目标']);
+  assert.deepEqual(await day.locator('..').locator('article pre').allTextContents(), ['每日项目', '早间目标', '日历会议', '晚间目标']);
+  assert.equal(await day.locator('..').locator('article', { hasText: '日历会议' }).locator('.hour').textContent(), '09:35');
   assert.equal(await page.locator('.agenda-group').getByText('整周项目', { exact: true }).count(), 1);
   assert.equal(await page.locator('.agenda-group').getByText('整月项目', { exact: true }).count(), 1);
   assert.match(await page.locator('.calendar-day[aria-current="date"]').getAttribute('aria-label'), new RegExp(wk.today));

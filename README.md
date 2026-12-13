@@ -211,7 +211,7 @@ Dot 委派的 Codex Cloud 任务及其网络密钥能力。生产开关和部署
 
 目标时间是单独的版本整理字段。助手可以拉取 `section=all` 或单条 `/target-time`，再通过 `PUT /target-time` 写回。`targetTime` 由
 `precision` 和 `value` 组成，`month` 用 `2026-12`，`week` 用 `2026-W51`（ISO 周，周一开始），`day` 用 `2026-12-16`，
-`hour` 用 `2026-12-16T20`（24 小时制）。相对日期以返回的 `capturedLocalAt` 为基准，它是按 `TIMEZONE` 转换的原始记录时间。
+`hour` 用 `2026-12-16T20`（24 小时制），`minute` 用 `2026-12-16T20:35`。相对日期以返回的 `capturedLocalAt` 为基准，它是按 `TIMEZONE` 转换的原始记录时间。
 写入 `null` 表示已检查但没有明确目标。自动批处理可带 `onlyIfPending: true`，以保留同一版本已写入的判断；需要更正时直接提交新值。
 已被编辑或恢复的版本返回 409。新版本会重新整理，首页只展示当前版本已识别的目标。
 
@@ -273,6 +273,8 @@ skill 按主题和适用范围汇总已确认的样本，例如同一场景下 1
 | `MEMORY_OSS_CNAME` | `false` | `true` 时将端点作为桶的自定义域名使用 |
 | `MEMORY_OSS_ACCESS_KEY_ID`、`MEMORY_OSS_ACCESS_KEY_SECRET`、`MEMORY_OSS_SECURITY_TOKEN` | 空 | 附件专用凭据，只放私有配置。使用临时凭据时设置安全令牌 |
 | `ASSISTANT_API_TOKENS` | 空 | 逗号分隔的助手 Bearer 凭据；启用时须配置不同的 `API_TOKENS` |
+| `GOOGLE_CALENDAR_CREDENTIALS` | 空 | 容器内 Google 日历 OAuth 凭据文件路径，留空关闭 worker |
+| `GOOGLE_CALENDAR_ID` | 空 | 指定单个日历 ID，留空则遍历账号的可读日历列表 |
 | `TIMEZONE` | `Asia/Shanghai` | 时间线、目标日历和目标时间整理使用此时区 |
 | `HOT_DISK_MIN_FREE_MB` | `1024` | `/api/health/storage` 中 `lowSpace` 的阈值，也是首页“磁盘空间不足”告警的阈值 |
 | `BACKUP_MAX_AGE_HOURS` | `30` | 超过这么多小时没有成功的异地备份时，首页显示警告 |
@@ -371,6 +373,57 @@ python scripts/offsite_backup.py verify-restore --hot-root <恢复出的 hot/fil
 `hot/`、`uploads/`（`files.tar.gz`），写入 SHA256 清单后恢复应用。默认保留最近 7 天，位于 `backups/memory-daily/`
 （已被 git 和 Docker 忽略），可用 `--backup-dir` 或 `MEMORY_BACKUP_DIR` 修改。现在只在部署前手动运行，每日备份由上面的异地备份负责。
 OSS 对象字节由独立的跨区域副本保管。本地备份恢复时也需要能访问主桶或副本。
+
+## Google 日历同步
+
+主容器随 FastAPI 启停一个后台线程，保持单个 uvicorn worker。默认关闭。每天按 `TIMEZONE`（默认上海）02:20
+同步一次，启动或恢复时已过当天执行时间且尚未成功则补跑，失败后间隔 15 分钟重试。状态、过滤规则和每个日历的游标
+存入 `calendar_worker`，日历 ID 和事件 ID 的组合摘要与记录的对应关系存入 `calendar_events`。
+
+### 首次启用
+
+1. 配置 `API_TOKENS`。如需排除日历，先在未启用凭据的版本上调用下方 PATCH 设置规则，再启用同步，防止启动即导入。
+2. 在 Google Cloud 启用 Calendar API，配置 OAuth 同意屏幕和**桌面应用**客户端，下载到本机 `.secrets/google-client.json`。
+   在有浏览器的电脑上用独立 Python 环境执行下列命令。脚本通过回环地址完成 [Google 桌面授权](https://developers.google.com/identity/protocols/oauth2/native-app)，
+   只申请 `calendar.readonly`，离线凭据保存为 `.secrets/google-calendar.json`，不覆盖已有文件。
+
+   ```sh
+   calendar_env=$(mktemp -d)
+   python3 -m venv "$calendar_env"
+   "$calendar_env/bin/python" -m pip install 'google-auth-oauthlib>=1.2,<2'
+   "$calendar_env/bin/python" scripts/google_calendar_auth.py
+   ```
+
+3. 仅将生成的凭据文件以只读方式挂载到主容器，确保容器应用用户可读且其他用户无权访问。
+   在私有配置里把 `GOOGLE_CALENDAR_CREDENTIALS` 设为对应的容器内绝对路径，重启主容器。每次运行自动换取访问令牌。
+   授权失效时重新授权并替换私有挂载。不要把凭据写入仓库、接口参数或日志。
+
+也可在第 2 步改用服务账号。将密钥 JSON 存入本机 `.secrets/calendar-service.json`（权限 0600），
+给服务账号共享目标日历并允许查看所有日程详情。按第 3 步只读挂载该文件，在私有配置中同时设置
+`GOOGLE_CALENDAR_CREDENTIALS` 和 `GOOGLE_CALENDAR_ID`（日历设置中的日历 ID）。共享日历可能未出现在服务账号的列表中。
+指定 ID 时直接读取该日历，按原始日历名称匹配排除正则。未指定 ID 且列表为空时同步会报错。
+
+### 管理和导入范围
+
+以下接口只接受所有者凭据，使用 `Authorization: Bearer <token>`。未配置 `API_TOKENS` 时不可用。
+
+| 请求 | 用途 |
+| --- | --- |
+| `GET /api/calendar-worker` | 查看是否已配置、暂停、运行中、时区、计划、规则、最近尝试和成功时间、错误及新增、更新、排除日历计数 |
+| `PATCH /api/calendar-worker` | 传 `{"paused":true}` 暂停，传 `{"paused":false}` 恢复。当前请求或单条写入可能先完成 |
+| `PATCH /api/calendar-worker` | 传 `{"excludePatterns":["^节假日$","生日","(?i)^work"]}` 替换规则，传空数组清除。可与 paused 一起设置 |
+
+对有读取权限的日历（含隐藏日历）按显示名称匹配，优先使用自定义名称。任一正则搜索命中就跳过整个日历，
+不读取其日程、不推进游标、不改已有记录。最多 50 条，每条 200 字符。无效正则返回 400。更改规则不会删除已导入的内容。
+
+- 跳过标题完全等于 `Home` 的全天日程（包括重复实例）。有具体时间的 `Home` 和其他全天日程正常导入。
+- 每个日历首次从当地**两个月前同日零点**开始，遇短月取月末，包含跨过起点的日程。普通日程不设未来截止时间。
+  按 [Google 增量同步协议](https://developers.google.com/workspace/calendar/api/guides/sync) 分页，全部处理成功才保存游标，游标过期从原起点重新拉取。
+  重复日程按实例建记录，首次回补同一历史区间，之后从上次同步日开始，每次展开至今天起第 30 天零点之前。
+- 正文记录标题、日历、起止时间、地点、会议链接、说明和日程链接。首次采集时间取实际写入时刻，
+  目标时间取开始时刻，换算到 `TIMEZONE` 并精确到分钟，全天事件保留原日期。目标周历按时间顺序显示。
+- 导入正文未变化则跳过，变化时对同一记录追加版本，包含本地编辑在内的旧版本仍可查看。
+  收到取消通知时只为已导入的事件追加取消版本，新版本目标为 `null`。不向 Google 写入任何内容。
 
 ## 测试与验证
 
