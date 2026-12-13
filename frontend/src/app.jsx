@@ -8,14 +8,16 @@ import { Memory } from './memory.jsx';
 import { Questions } from './questions.jsx';
 import { useInstall, useShellUpdates } from './pwa.js';
 import { Icon, ImageViewer, Modal, Workspace } from './shared.jsx';
+import { Settings, TASKS } from './settings.jsx';
 import { SystemStatus } from './status.jsx';
 import './style.css';
 
-const PAGES = [['memory', '回忆'], ['record', '记录'], ['target', '目标']];
+const PAGES = [['memory', '回忆'], ['record', '记录'], ['target', '目标'], ['settings', '设置']];
+const taskFor = page => TASKS.find(task => page === 'settings-' + task.key);
 
 function currentPage() {
   const page = new URL(location.href).searchParams.get('page');
-  return PAGES.some(([key]) => key === page) ? page : 'record';
+  return PAGES.some(([key]) => key === page) || taskFor(page) ? page : 'record';
 }
 
 function pageUrl(page) {
@@ -27,6 +29,9 @@ function pageUrl(page) {
 
 function App() {
   const [page, setPage] = useState(currentPage);
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [settingsRevision, setSettingsRevision] = useState(0);
+  const task = taskFor(page);
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState(null);
   const [image, setImage] = useState(null);
@@ -53,7 +58,7 @@ function App() {
   const state = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
   const install = useInstall();
   const updates = useShellUpdates(!state.ready || state.saving || Boolean(state.text || state.files.length ||
-    questionDirty || editing || camera || statusOpen || installHelp || image));
+    questionDirty || settingsDirty || editing || camera || statusOpen || installHelp || image));
 
   useEffect(() => {
     draft.restore();
@@ -68,23 +73,26 @@ function App() {
   }, [draft]);
 
   useEffect(() => {
-    if (!questionDirty && !editDirty && !state.saving) return;
+    if (!settingsDirty && !questionDirty && !editDirty && !state.saving) return;
     const warn = event => { event.preventDefault(); event.returnValue = true; };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [editDirty, questionDirty, state.saving]);
+  }, [settingsDirty, editDirty, questionDirty, state.saving]);
 
   function navigate(event, next) {
     if (event.button !== 0 || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     if (next === page) return;
+    if (settingsDirty && !window.confirm('放弃尚未保存的设置吗？')) return;
     history.pushState(null, '', pageUrl(next));
     setPage(next);
     window.scrollTo(0, 0);
   }
 
   async function refresh() {
+    if (settingsDirty) return notify('请先保存设置再刷新', true);
     setChecking(true);
+    setSettingsRevision(value => value + 1);
     changed();
     goalWeeks.refresh();
     try {
@@ -104,7 +112,7 @@ function App() {
         </a>
         <nav className="site-nav" aria-label="主导航">
           {PAGES.map(([key, label]) => <a key={key} href={pageUrl(key)}
-            aria-current={page === key ? 'page' : undefined} onClick={event => navigate(event, key)}>
+            aria-current={(task ? 'settings' : page) === key ? 'page' : undefined} onClick={event => navigate(event, key)}>
             <Icon name={key} /><span>{label}</span></a>)}
         </nav>
         <div className="site-tools">
@@ -125,6 +133,8 @@ function App() {
         <Questions active={page === 'record'} onDirty={setQuestionDirty} />
       </div>
       <div hidden={page !== 'target'}><Goals active={page === 'target'} goalWeeks={goalWeeks} actions={actions} /></div>
+      {(task || page === 'settings') && <Settings key={settingsRevision} task={task} navigate={navigate}
+        pageUrl={pageUrl} onDirty={setSettingsDirty} />}
     </main>
     <div aria-live="polite" role="status" className="announcer">
       {notice && <div className={`toast${notice.error ? ' toast-error' : ''}`}>{notice.message}</div>}

@@ -25,6 +25,7 @@ from .services.documents import DocumentService
 from .services.feedback import FeedbackService
 from .services.ingest import IngestService
 from .services.status import StatusService
+from .services.tasks import TaskSettings
 from .services.uploads import UploadService
 
 HTML_HEADERS = {
@@ -70,10 +71,11 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         state.documents = DocumentService(state.db, settings)
         state.analysis = AnalysisService(state.db)
         state.feedback = FeedbackService(state.db, state.analysis)
-        state.status = StatusService(state.db, state.store, settings)
+        state.calendar = CalendarWorker(state.db, settings, state.ingest, state.analysis)
+        state.tasks = TaskSettings(state.db, state.calendar, settings)
+        state.status = StatusService(state.db, state.store, settings, state.calendar)
         state.ingest.finish_pending()
         state.uploads.expire()
-        state.calendar = CalendarWorker(state.db, settings, state.ingest, state.analysis)
         state.calendar.start()
         try:
             yield

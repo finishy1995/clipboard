@@ -21,6 +21,11 @@ def require(condition: object, message: str, status: int = 400) -> None:
         raise ApiError(status, message)
 
 
+def validate_schedule(value: object) -> None:
+    require(isinstance(value, str) and re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', value),
+            '执行时间须为 24 小时制 HH:MM')
+
+
 def check_idempotency_key(key: str | None) -> str | None:
     if not key:
         return None

@@ -205,3 +205,17 @@ class MemorySkillTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_scheduled_launch_waits_for_server(tmp_path, monkeypatch):
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path))
+    monkeypatch.setenv('ASSISTANT_API_TOKENS', 'test-only')
+    with patch('sys.argv', ['run.py', '--scheduled']), patch.object(skill.Memory, 'request') as request, \
+            patch.object(skill, 'run', return_value=0) as run:
+        request.return_value = {'due': False}
+        assert skill.main() == 0
+        request.assert_called_once_with('/api/assistant/analysis-schedule')
+        run.assert_not_called()
+        request.return_value = {'due': True}
+        assert skill.main() == 0
+        run.assert_called_once()

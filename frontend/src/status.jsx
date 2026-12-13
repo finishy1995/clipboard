@@ -1,9 +1,47 @@
 import { useEffect, useState } from 'react';
 import { api, request, watchReachability } from './api.js';
 import { formatTime } from './format.js';
+import { TASKS } from './settings.jsx';
 import { Modal, useWorkspace } from './shared.jsx';
 
-const LEVELS = { ok: '正常', unknown: '未知', warning: '警告', error: '严重' };
+const LEVELS = { ok: '正常', unknown: '未知', warning: '警告', error: '严重', running: '运行中', disabled: '未启用' };
+
+function Check({ check }) {
+  return <div className="status-check">
+    <dt>{check.label} <span className={`level ${check.level}`}>{LEVELS[check.level]}</span></dt>
+    <dd>{check.summary}
+      {check.at && <small>{check.atLabel} {formatTime(check.at)}</small>}
+      {check.lastSuccess && <small>上次成功 {formatTime(check.lastSuccess)}</small>}
+      {check.schedule && <small>每天 {check.schedule} · {check.timezone}</small>}
+    </dd>
+  </div>;
+}
+
+function Health({ checks }) {
+  const tasks = TASKS.map(task => {
+    const items = checks.filter(check => task.checks.includes(check.key));
+    const level = ['error', 'warning', 'unknown', 'running', 'disabled', 'ok']
+      .find(level => items.some(check => check.level === level));
+    return { ...task, items, level };
+  }).filter(task => task.items.length);
+  const system = checks.filter(check => !TASKS.some(task => task.checks.includes(check.key)));
+  const count = level => tasks.filter(task => task.level === level).length;
+  const issues = count('error') + count('warning');
+  const summary = issues ? issues + ' 项异常' : count('unknown') ? count('unknown') + ' 项未知' :
+    count('running') ? count('running') + ' 项运行中' : count('ok') + ' 项正常';
+  const level = count('error') ? 'error' : issues ? 'warning' : count('unknown') ? 'unknown' : 'ok';
+  return <>
+    <dl>{system.map(check => <Check check={check} key={check.key} />)}</dl>
+    <details className="task-health">
+      <summary>后台任务 <span className={`level ${level}`}>{summary}
+        {count('disabled') > 0 && ' · ' + count('disabled') + ' 项未启用'}</span></summary>
+      {tasks.map(task => <div key={task.key}>
+        {task.items.length > 1 && <strong>{task.label}</strong>}
+        <dl>{task.items.map(check => <Check check={check} key={check.key} />)}</dl>
+      </div>)}
+    </details>
+  </>;
+}
 
 export function SystemStatus({ onOpen }) {
   const { notify } = useWorkspace();
@@ -47,7 +85,7 @@ export function SystemStatus({ onOpen }) {
   function toggle(value) {
     setOpen(value);
     onOpen(value);
-    if (value && !busy && !report) check();
+    if (value && !busy) check();
   }
 
   async function acknowledge(ids) {
@@ -78,10 +116,7 @@ export function SystemStatus({ onOpen }) {
       {alerts.length > 1 && <button type="button" disabled={busy} onClick={() => acknowledge(alerts.map(alert => alert.id))}>全部收到</button>}
       <h3>当前状态</h3>
       <p className={error ? 'error' : 'muted'}>{error || (report ? '服务器在线' : busy ? '正在检查…' : '还没有检查')}</p>
-      <dl>{report?.checks.map(check => <div key={check.key} className="status-check">
-        <dt>{check.label} <span className={`level ${check.level}`}>{LEVELS[check.level]}</span></dt>
-        <dd>{check.summary}{check.at && <small>{check.atLabel} {formatTime(check.at)}</small>}</dd>
-      </div>)}</dl>
+      {report && <Health checks={report.checks} />}
       <div className="actions end">
         {report && <small>检查于 {formatTime(report.checkedAt)} · v{report.version}</small>}
         <button type="button" disabled={busy} onClick={check}>重新检查</button>

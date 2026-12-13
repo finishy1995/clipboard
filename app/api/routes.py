@@ -46,13 +46,30 @@ async def read_json(request: Request) -> dict:
     return payload
 
 
+@router.get('/tasks', summary='查看后台任务设置')
+def task_settings(request: Request):
+    require(request.app.state.settings.api_token_hashes, '请先配置 API_TOKENS', 403)
+    return request.app.state.tasks.read()
+
+
+@router.patch('/tasks/{task}', summary='修改一项后台任务的设置')
+async def configure_task(task: str, request: Request):
+    require(request.app.state.settings.api_token_hashes, '请先配置 API_TOKENS', 403)
+    return await run_in_threadpool(request.app.state.tasks.configure, task, await read_json(request))
+
+
+@assistant_router.get('/analysis-schedule', summary='查询今天是否到时且尚未执行整理')
+def analysis_schedule(request: Request):
+    return request.app.state.tasks.analysis_due()
+
+
 @router.get('/calendar-worker', summary='查看 Google 日历同步状态')
 def calendar_status(request: Request):
     require(request.app.state.settings.api_token_hashes, '请先配置 API_TOKENS', 403)
     return request.app.state.calendar.status()
 
 
-@router.patch('/calendar-worker', summary='暂停、恢复或设置日历名称过滤规则')
+@router.patch('/calendar-worker', summary='设置日历同步开关、时间和过滤规则')
 async def calendar_configure(request: Request):
     require(request.app.state.settings.api_token_hashes, '请先配置 API_TOKENS', 403)
     return await run_in_threadpool(request.app.state.calendar.configure, await read_json(request))

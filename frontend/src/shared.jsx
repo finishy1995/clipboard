@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useId, useRef, useState } from 'react';
 import { fileUrl } from './api.js';
-import { formatBytes, isImageFile, PREVIEW_TYPES } from './format.js';
+import { displayContent, formatBytes, isImageFile, PREVIEW_TYPES } from './format.js';
 
 export const Workspace = createContext(null);
 export const useWorkspace = () => useContext(Workspace);
@@ -10,6 +10,7 @@ export function Icon({ name }) {
     memory: 'M12 3 3 7.5l9 4.5 9-4.5z M3 12l9 4.5 9-4.5 M3 16.5 12 21l9-4.5',
     record: 'M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5 M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z',
     target: 'M7 3v3 M17 3v3 M4 9.5h16 M6 5h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z M8 13.5h2 M14 13.5h2 M8 17h2',
+    settings: 'M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10 M11 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M17 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M11 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
     left: 'm14 6-6 6 6 6',
     right: 'm10 6 6 6-6 6',
     clip: 'M21 11 12.3 19.7a5.7 5.7 0 0 1-8-8L13 3a3.8 3.8 0 0 1 5.4 5.4l-8.7 8.7a1.9 1.9 0 0 1-2.7-2.7L15 6.4',
@@ -121,7 +122,7 @@ export function ImageViewer({ src, close }) {
 
 export function DocumentContent({ doc, query }) {
   return <>
-    {doc.content && <pre><Highlight text={doc.content} query={query} /></pre>}
+    {doc.content && <pre><Highlight text={displayContent(doc)} query={query} /></pre>}
     <Attachments files={doc.files} query={query} />
   </>;
 }

@@ -34,6 +34,8 @@ class Settings:
     timezone: str = 'Asia/Shanghai'
     hot_disk_min_free_bytes: int = 1024 * MB
     backup_max_age_hours: int = 30
+    backup_time: str = '03:25'
+    backup_check_weekday: int = 6
     api_token_hashes: frozenset[str] = field(default_factory=frozenset)
     assistant_token_hashes: frozenset[str] = field(default_factory=frozenset)
     oss_upload_mode: str = 'legacy'
@@ -67,6 +69,8 @@ class Settings:
             timezone=os.environ.get('TIMEZONE', 'Asia/Shanghai'),
             hot_disk_min_free_bytes=_int('HOT_DISK_MIN_FREE_MB', 1024) * MB,
             backup_max_age_hours=_int('BACKUP_MAX_AGE_HOURS', 30),
+            backup_time=os.environ.get('BACKUP_TIME', '03:25'),
+            backup_check_weekday=_int('BACKUP_CHECK_WEEKDAY', 6),
             api_token_hashes=_token_hashes(os.environ.get('API_TOKENS', '')),
             assistant_token_hashes=_token_hashes(os.environ.get('ASSISTANT_API_TOKENS', '')),
             oss_upload_mode=os.environ.get('OSS_UPLOAD_MODE', 'legacy'),

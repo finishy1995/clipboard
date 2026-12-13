@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, documentPath } from './api.js';
+import { displayContent } from './format.js';
 import { Arrow, DocumentContent, Icon, ReadState, useWorkspace } from './shared.jsx';
 
 const EMPTY_ANSWER = { option: '', text: '' };
@@ -34,7 +35,7 @@ function QuestionContext({ question, cache }) {
   }, [attempt, context, question, cache]);
 
   if (!context) return <ReadState error={error} retry={() => { setError(null); setAttempt(attempt + 1); }} />;
-  const text = context.content.trim().replace(/\s+/g, ' ');
+  const text = displayContent(context).trim().replace(/\s+/g, ' ');
   const excerpt = [...text];
   const label = context.current === false ? `原记录 · 第 ${context.version} 版` : '原记录';
   return <div className="question-context">

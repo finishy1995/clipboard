@@ -17,6 +17,7 @@ from .. import __version__
 from ..config import Settings
 from ..core import check_idempotency_key, iso, require, utcnow
 from ..filestore import FileStore
+from .calendar_worker import CalendarWorker
 
 ALERT_WINDOW = timedelta(days=30)
 MAX_INCIDENTS = 50
@@ -52,8 +53,9 @@ def _incident_alert(doc: dict) -> dict:
 
 
 class StatusService:
-    def __init__(self, db: Database, store: FileStore, settings: Settings):
+    def __init__(self, db: Database, store: FileStore, settings: Settings, calendar: CalendarWorker):
         self.db, self.store, self.settings = db, store, settings
+        self.calendar = calendar
         # Open incidents, plus resolved ones not yet copied to MongoDB.
         self.incidents: list[dict] = []
         self.lock = threading.Lock()
@@ -79,7 +81,7 @@ class StatusService:
         alerts: list[dict] = []
         mongo = self._ping()
         checks = [self._database(mongo, now), self._storage(now), *self._backups(mongo, now, alerts),
-                  self._analysis(mongo, now)]
+                  self._analysis(mongo, now), self._calendar(mongo, now)]
         try:
             if not mongo:
                 raise PyMongoError('ping failed')
@@ -95,6 +97,35 @@ class StatusService:
                 alerts += [_incident_alert({**i, '_id': i['id']}) for i in self.incidents]
         alerts.sort(key=lambda alert: alert['at'], reverse=True)
         return {'checkedAt': iso(now), 'version': __version__, 'checks': checks, 'alerts': alerts}
+
+    def _calendar(self, mongo: bool, now: datetime) -> dict:
+        unknown = _check('calendar', '日历同步', 'unknown', '数据库不可用，无法读取同步记录')
+        if not mongo:
+            return unknown
+        try:
+            info = self.calendar.status()
+        except PyMongoError:
+            return unknown
+        counts = info['counts'] or {}
+        if not info['configured']:
+            level, detail = 'disabled', '未配置 Google 日历凭据'
+        elif info['paused']:
+            level, detail = 'disabled', '已关闭自动同步'
+        elif info['running']:
+            level, detail = 'running', '正在同步 Google 日历'
+        elif info['error']:
+            level, detail = 'error', info['error']
+        elif not info['lastSuccess']:
+            level, detail = 'unknown', '等待首次同步'
+        elif info['lastSuccess'] <= iso(now - timedelta(days=2)):
+            level, detail = 'warning', '已满 2 天未成功同步'
+        else:
+            level = 'ok'
+            detail = (f"新增 {counts.get('created', 0)} 条，更新 {counts.get('updated', 0)} 条，"
+                      f"排除 {counts.get('excluded', 0)} 个日历")
+        return _check('calendar', '日历同步', level, detail) | {
+            'at': info['lastAttempt'], 'atLabel': '上次尝试', 'lastSuccess': info['lastSuccess'],
+            'schedule': info['schedule'], 'timezone': info['timezone']}
 
     def record_analysis_run(self, ok: object, key: str | None) -> dict:
         require(isinstance(ok, bool), 'ok 必须是布尔值')
@@ -193,7 +224,8 @@ class StatusService:
         return _check('storage', '文件存储', 'ok', f'剩余 {_size(free)}')
 
     def _backups(self, mongo: bool, now: datetime, alerts: list[dict]) -> list[dict]:
-        unknown = [_check('backup', '异地备份', 'unknown', '数据库不可用，无法读取备份记录')]
+        unknown = [_check('backup', '异地备份', 'unknown', '数据库不可用，无法读取备份记录'),
+                   _check('backup-check', '备份完整性检查', 'unknown', '数据库不可用，无法读取检查记录')]
         if not mongo:
             return unknown
         runs = self.db.backup_runs

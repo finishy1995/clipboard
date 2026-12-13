@@ -256,3 +256,13 @@ def test_legacy_calendar_projection_and_backfill(calendar, client, db):
     restored = client.post(path + f'/versions/{root}/restore', json={'baseVersionId': current['versionId']})
     assert restored.json()['document']['content'] == expected
     assert db.documents.find_one({'_id': root})['content'] == original
+
+
+def test_custom_schedule(calendar):
+    worker, remote = calendar
+    worker.configure({'schedule': '02:21'})
+    worker.wake.clear()
+    worker.tick(NOW)
+    assert not remote.calls
+    worker.tick(NOW + timedelta(minutes=1))
+    assert worker.status()['counts']['created'] == 1

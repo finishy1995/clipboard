@@ -1,5 +1,12 @@
 const encoder = new TextEncoder();
 
+export function displayContent(doc) {
+  if (doc.source?.kind !== 'google_calendar') return doc.content;
+  // The worker has already converted these times to the server's calendar zone.
+  return doc.content.replace(/\n((?:开始|结束)：\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)(?:Z|[+-]\d\d:\d\d)(?=\n|$)/g,
+    '\n$1 $2');
+}
+
 export function byteLength(text) {
   return encoder.encode(text).length;
 }

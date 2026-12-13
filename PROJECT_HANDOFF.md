@@ -43,7 +43,7 @@ v0.6.0 启动时会为 `assistant_questions` 建索引，原记录无需迁移�
 `GET /api/assistant/answers` 与 `GET /api/assistant/profile`，用网页凭据核对待回答区。
 回滚应用时，暂停依赖新接口的 skill 或定时任务。
 
-生产 Mac 使用用户级 LaunchAgent `com.finishy.memory-analysis`，每天按本机时间 02:30 执行本机
+v0.12.0 之前，生产 Mac 使用用户级 LaunchAgent `com.finishy.memory-analysis`，每天按本机时间 02:30 执行本机
 `memory-analysis` skill。运行摘要见 `~/.codex/memory-analysis.log`。后台任务从 Codex 的私有配置读取
 专用助手凭据，轮换时需同步更新这份配置。2026-12-04 已手动触发并确认成功退出。
 
@@ -97,6 +97,17 @@ Service Worker 接管页面后刷新，记录草稿沿用同一个 IndexedDB。
 宿主机只读核对全部 108 条的来源和正文，32 条保留地点。原文及目标时间校验值一致，仍有 242 条有效记录、250 个版本。
 首页、PWA、存储和同步状态正常，MongoDB 和备份容器未重启。回滚到 v0.11.0 前先暂停同步，
 避免旧版按包含来源的正文重新生成版本。
+
+### v0.12.0 后台任务
+
+- 应用与备份容器均需升级。原有时区与默认时间不变，保持两侧时区和初始备份配置一致。
+  备份服务沿用只读权限读取 `task_settings`，运行结果仍追加到 `backup_runs`。不修改生产 Compose、私有环境文件或数据卷。
+- 备份旧版应用、备份镜像、全局整理脚本和用户 LaunchAgent。应用上线后同步仓库的
+  `skills/memory-analysis/scripts/run.py` 到全局同名路径。为 `com.finishy.memory-analysis` 增加
+  `--scheduled`，把固定时间的 `StartCalendarInterval` 改成 `StartInterval` 60 秒，保留已有路径、私有配置和日志设置，重载用户任务。
+  未到时间仅查询，默认上海时间日历 02:20、整理 02:30、备份 03:25。所有者在「设置」调整计划。
+- 回滚时先恢复原 LaunchAgent 和全局脚本，再恢复备份镜像和应用镜像标签，使用
+  `docker compose --profile backup up -d --no-deps --no-build clipboard backup`。旧版会忽略新计划，保留数据库中的设置。
 
 ## 回滚
 

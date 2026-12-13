@@ -13,7 +13,7 @@ import regex
 from pymongo.database import Database
 
 from ..config import Settings
-from ..core import ApiError, iso, require, text_terms, utcnow
+from ..core import ApiError, iso, require, text_terms, utcnow, validate_schedule
 from .analysis import AnalysisService
 from .google_calendar import ExpiredCursor, GoogleCalendar, legacy_record, record
 from .ingest import IngestService
@@ -74,11 +74,13 @@ class CalendarWorker:
         row = self.state.find_one({'_id': 'settings'}) or {}
         return dict(configured=bool(self.credentials), running=self.lock.locked(),
                     paused=row.get('paused', False), excludePatterns=row.get('excludePatterns', []),
-                    timezone=self.zone.key, schedule='02:20', lastSuccess=iso(row.get('lastSuccess')),
+                    timezone=self.zone.key, schedule=row.get('schedule', '02:20'), lastSuccess=iso(row.get('lastSuccess')),
                     lastAttempt=iso(row.get('lastAttempt')), error=row.get('error'), counts=row.get('counts'))
 
     def configure(self, payload: dict) -> dict:
-        require(payload and payload.keys() <= {'paused', 'excludePatterns'}, '请提供暂停状态或过滤规则')
+        require(payload and payload.keys() <= {'paused', 'excludePatterns', 'schedule'}, '请提供有效的日历设置')
+        if 'schedule' in payload:
+            validate_schedule(payload['schedule'])
         if 'paused' in payload:
             require(type(payload['paused']) is bool, 'paused 必须为布尔值')
         if 'excludePatterns' in payload:
@@ -104,9 +106,9 @@ class CalendarWorker:
 
     def tick(self, now: datetime) -> None:
         local = now.astimezone(self.zone)
-        if (local.hour, local.minute) < (2, 20):
-            return
         row = self.state.find_one({'_id': 'settings'}) or {}
+        if local.strftime('%H:%M') < row.get('schedule', '02:20'):
+            return
         if row.get('paused') or row.get('successDay') == local.date().isoformat():
             return
         if row.get('error') and now - row['lastAttempt'] < timedelta(minutes=15):

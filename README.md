@@ -17,7 +17,7 @@
   应用用 HEAD 确认上传后只保存路径和元数据。OSS 上传显示进度，重试前先确认对象，未传完的文件从头上传。
 - 草稿（文字、文件、上传进度、幂等 key）保存在浏览器 IndexedDB，刷新页面或 PWA 被系统关闭后会恢复，
   再点保存从服务器已收到的位置续传；超过 20 小时的上传进度会丢弃并重新上传（服务端 24 小时清理）。
-- 应用默认打开「记录」。桌面从页头切换「回忆｜记录｜目标」，手机和独立运行的 PWA 使用底部导航。
+- 应用默认打开「记录」。桌面从页头切换「回忆｜记录｜目标｜设置」，手机和独立运行的 PWA 使用底部导航。
   浏览器前进和后退可切换页面，搜索、目标周、草稿和答题进度在本次打开期间保留。
 - 「记录」的「日记模板」使用 `frontend/src/dates.js` 中的模板，自动填入日期、星期并定位光标。
   「拍照」用后置摄像头拍 JPEG（最长边 1280 px），与当前文字及已选附件一同保存。保存成功仍留在「记录」。
@@ -36,9 +36,11 @@
 - 编辑只修改文字，文件块沿用；保存会追加新版本，文字没变时不生成版本。可从历史查看所有版本，
   或选择「恢复为此版本」用旧版文字生成新版本。
 - 记录不可删除；可变状态只有置顶和版本切换。24 小时后清理过期上传会话和未挂载文件的元数据及本地文件。OSS 对象保留。
-- 页头的「状态」显示连接和告警，打开后可查看数据库、文件存储、异地备份、备份完整性和记忆整理状态。
+- 页头的「状态」显示连接和告警，打开后可查看数据库和文件存储。展开「后台任务」可查看备份（异地备份与完整性检查）、记忆整理和日历同步。收起时按任务统计异常数。
   满 2 天未成功整理时显示黄色告警，满 7 天显示红色告警。点「收到」或「全部收到」后，确认状态由服务端同步到其他设备。
-  应用启动或设备恢复联网时读取状态，也可在弹窗中点「重新检查」。
+  应用启动、打开状态弹窗或设备恢复联网时读取状态，也可在弹窗中点「重新检查」。
+- 从「设置」进入每项后台任务的独立页面，按服务器时区设置每日时间，点击「保存设置」后对所有设备生效。
+  备份与记忆整理始终开启。日历同步可关闭，可按日历名称排除，服务器仍需配置 Google 凭据。
 - PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存用户内容。
 
 整理由外部助手调用 API 执行。应用自身不运行模型或定时整理 worker。
@@ -54,7 +56,8 @@
 | `app/oss.py` | 阿里云 OSS V4 上传与下载签名、对象元数据查询 |
 | `app/services/documents.py` | 列表、搜索、时间线、目标日历、历史版本、置顶 |
 | `app/services/analysis.py` | 当前版本的整理结果、目标时间与追加式思考 |
-| `app/services/status.py` | 首页系统状态：数据库、文件存储、异地备份检查与告警（只读） |
+| `app/services/status.py` | 首页系统状态、后台任务健康和告警 |
+| `app/services/tasks.py` | 后台任务设置和整理到期判断 |
 | `app/filestore.py` | 热层文件：先写 `.tmp`、边写边算 sha256、fsync 后原子 rename |
 | `app/db.py`、`app/config.py` | MongoDB 索引、环境变量 |
 | `frontend/` | React 页面、共用组件、浏览器模块与 esbuild 构建输入 |
@@ -68,7 +71,7 @@
 数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）、`backup_runs`（备份运行记录，只追加）、
 `status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）、
 `document_analysis`（每个版本的可搜索整理字段）、`document_target_times`（每个版本的目标时间）、`document_analysis_notes`（只追加的思考）、
-`assistant_questions`（整理提问、回答状态及助手私有学习证据）、`analysis_runs`（整理执行结果，只追加）；
+`assistant_questions`（整理提问、回答状态及助手私有学习证据）、`analysis_runs`（整理执行结果，只追加）、`task_settings`（备份与整理设置）；
 本地附件字节位于数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
 OSS 附件字节位于私有附件桶，数据库保存对象 key、大小和 ETag 等元数据。
 v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
@@ -130,6 +133,9 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/target-timeline?date=YYYY-MM-DD` | 按目标时间查询某一天，省略 `date` 时取 `TIMEZONE` 的今天，返回 `{date, today, documents}` |
 | `GET /api/target-timeline/week?date=YYYY-MM-DD` | 查询指定日期所在的周，省略 `date` 时取 `TIMEZONE` 的今天，返回 `{weekStart, weekEnd, today, documents}`，首尾日期均包含在内 |
 | `GET /api/files/{id}/content[?download=1]` | 读取文件，支持 Range |
+| `GET /api/tasks` | 所有者读取 `backup`、`analysis`、`calendar` 的设置，需配置 API_TOKENS |
+| `PATCH /api/tasks/{task}` | 所有者修改单项设置。均支持 `schedule`（24 小时制 HH:MM），备份支持 `checkFrequency`（daily、weekly、monthly）、`checkWeekday`（周一到周日为 0 到 6），日历支持 `paused`、`excludePatterns` |
+| `GET /api/assistant/analysis-schedule` | 仅整理助手读取 `{due, schedule}` |
 | `GET /api/status` | 系统状态与未收到的告警，见下文 |
 | `POST /api/status/acks` | 收到告警：`{ids: [...]}`（1–100 个告警 ID），重复提交无副作用，所有设备同步 |
 | `GET /health`、`GET /api/health/storage` | 健康检查（无需 Token） |
@@ -166,10 +172,11 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
 
 `GET /api/status` 始终返回 200，返回 `{checkedAt, version, checks, alerts}`：
 
-- `checks`：`database`、`storage`、`backup`、`backup-check`、`analysis` 五项，每项有 `level`（`ok`／`unknown`／`warning`／`error`）、
+- `checks`：`database`、`storage`、`backup`、`backup-check`、`analysis`、`calendar` 六项，每项有 `level`（`ok`／`unknown`／`warning`／`error`）、
   `summary` 和可选的 `at`、`atLabel`。磁盘剩余低于 `HOT_DISK_MIN_FREE_MB` 为警告；还没有任何 `backup_runs` 时备份为 `unknown`，不告警。
   `analysis` 的时间来自最近一次执行，状态按最近成功执行的时间计算，满 48 小时为 `warning`，满 168 小时为 `error`。
   有执行记录但没有成功时，从首次执行算起，满 48 小时前显示 `unknown`。尚无执行记录时显示 `unknown`。
+  `calendar` 还支持 `disabled`（关闭或未配置）和 `running`，展示最近尝试、成功时间和同步统计。同步失败为 `error`，满两天未成功为 `warning`。
 - `alerts`：最近 30 天内还没收到的告警（仍未恢复的不受 30 天限制），每条有稳定的 `id`、`level`、`title`、`detail`、`at`、
   `resolvedAt`（未恢复时为 `null`）。来源有三种：
   1. `backup_runs` 中失败的备份或检查（`id` 就是运行记录的 `_id`），之后有成功的运行时带 `resolvedAt`；
@@ -241,6 +248,8 @@ python3 skills/memory-analysis/scripts/run.py --env-file .secrets/memory.env --d
 计划任务可用绝对路径调用脚本、私有配置和 `--codex-bin`，
 以退出状态和汇总日志检查结果。正式运行结束时会登记执行结果，待整理为 0 条也算成功；预览不会登记。
 编辑生成的新版本会再次进入待整理列表。
+定时启动请每分钟用 `--scheduled` 调用脚本。拿到本机互斥锁后先向服务器查询，默认每天 02:30 到时后执行。
+当天已有正式执行结果（包括手动执行或失败）则跳过。手动执行仍可不带该参数立即运行。
 
 ### 整理提问与私有笔记
 
@@ -302,7 +311,7 @@ v51 的 `entries` 已在上线 v0.1.0 时一次性迁移到 `documents` / `files
 
 ### 每日异地备份
 
-`backup` 服务（`memory-backup` 容器，compose profile `backup`）每天 **03:25（`TIMEZONE`）** 做一次备份，不停应用：
+`backup` 服务（`memory-backup` 容器，compose profile `backup`）默认每天 **03:25（`TIMEZONE`）** 做一次备份，不停应用：
 
 1. `BACKUP_INCLUDE_DB=true`（默认）时，用 `mongodump` 逐个集合导出为目录（不压缩，交给 restic 去重压缩）。
    顺序固定为 `documents` → `files` → 其余集合按名称排序。导出后逐个解析 bson，`documents` 条数不能少于导出前的数量。
@@ -310,7 +319,11 @@ v51 的 `entries` 已在上线 v0.1.0 时一次性迁移到 `documents` / `files
    snapshot，写入阿里云 OSS（S3 协议）。
 3. 校验：根据本次导出的 `documents.bson` 检查所有版本引用的附件。用 `restic ls` 核对本地路径和每个集合的 BSON。
    通过 HEAD 核对 OSS 副本的对象路径、长度和 ETag，副本暂缺时按 5、15、30 秒间隔重查，仍缺失时将本次备份记为失败。
-4. 每周日备份之后执行 `restic check`；每月第一个周日改为 `restic check --read-data-subset=5%`。
+4. 默认每周日备份后执行 `restic check`。可改为每天、每周指定日或每月第一个指定星期几。
+   三种频次都在每月第一个指定星期几执行带抽查的检查，默认 `restic check --read-data-subset=5%`。
+
+备份进程每 30 秒读取一次 MongoDB 中的计划，网页设置优先于环境变量。调整时间后按下一次到点执行。
+两个容器保持相同的 `TIMEZONE`。如自定义初始值，在应用和备份两侧同步设置 `BACKUP_TIME` 与 `BACKUP_CHECK_WEEKDAY`。
 
 为什么不用停写：本地文件先原子落盘、OSS 文件先确认上传，再写记录，挂到记录的文件不会被删除，
 所以“先导出数据库、后扫描文件”最坏只会多出孤儿文件。mongodump 不是时间点快照：编辑正好发生在导出期间时，
@@ -376,7 +389,7 @@ OSS 对象字节由独立的跨区域副本保管。本地备份恢复时也需�
 
 ## Google 日历同步
 
-主容器随 FastAPI 启停一个后台线程，保持单个 uvicorn worker。默认关闭。每天按 `TIMEZONE`（默认上海）02:20
+主容器随 FastAPI 启停一个后台线程，保持单个 uvicorn worker。默认关闭。初始计划每天按 `TIMEZONE`（默认上海）02:20
 同步一次，启动或恢复时已过当天执行时间且尚未成功则补跑，失败后间隔 15 分钟重试。状态、过滤规则和每个日历的游标
 存入 `calendar_worker`，日历 ID 和事件 ID 的组合摘要与记录的对应关系存入 `calendar_events`。
 
@@ -410,6 +423,7 @@ OSS 对象字节由独立的跨区域副本保管。本地备份恢复时也需�
 | 请求 | 用途 |
 | --- | --- |
 | `GET /api/calendar-worker` | 查看是否已配置、暂停、运行中、时区、计划、规则、最近尝试和成功时间、错误及新增、更新、排除日历计数 |
+| `PATCH /api/calendar-worker` | 传 `{"schedule":"02:20"}` 修改每日同步时间，与设置页共用同一份配置 |
 | `PATCH /api/calendar-worker` | 传 `{"paused":true}` 暂停，传 `{"paused":false}` 恢复。当前请求或单条写入可能先完成 |
 | `PATCH /api/calendar-worker` | 传 `{"excludePatterns":["^节假日$","生日","(?i)^work"]}` 替换规则，传空数组清除。可与 paused 一起设置 |
 
@@ -425,6 +439,7 @@ OSS 对象字节由独立的跨区域副本保管。本地备份恢复时也需�
   仅来源信息变化时更新关联字段，不追加正文版本。旧日历记录在启动时从旧正文提取来源信息并更新关联集合，
   读取、复制、编辑和恢复历史版本时使用精简正文，已存版本原文保持不变。
 - 首次采集时间取实际写入时刻，
+  网页展示日历原始版本时，开始和结束按 `2026-12-07 09:00:00` 格式显示，保留服务器当地钟点。全天日期、存储、接口、编辑和复制原文不变。
   目标时间取开始时刻，换算到 `TIMEZONE` 并精确到分钟，全天事件保留原日期。目标周历按时间顺序显示。
 - 导入正文未变化则跳过，变化时对同一记录追加版本，包含本地编辑在内的旧版本仍可查看。
   收到取消通知时只为已导入的事件追加取消版本，新版本目标为 `null`。不向 Google 写入任何内容。
@@ -473,7 +488,7 @@ BASE_URL=http://127.0.0.1:18349 MEMORY_SMOKE_FIXTURE_DIR=/path/to/fixture \
   PLAYWRIGHT_MODULE=/path/to/playwright node tests/browser_smoke_test.cjs
 ```
 
-脚本使用 Chrome（可用 `PLAYWRIGHT_CHANNEL` 指定）和全新的浏览器上下文，覆盖三页导航与前进后退、搜索、置顶、编辑、历史、
+脚本使用 Chrome（可用 `PLAYWRIGHT_CHANNEL` 指定）和全新的浏览器上下文，覆盖四页导航与前进后退、后台任务折叠和设置、日历时间展示、搜索、置顶、编辑、历史、
 本地多附件与压缩、虚拟摄像头、断点续传、题目上下文和分页、键盘、周历跳转、离线启动和旧版草稿升级。
 可设置 `SCREENSHOT_DIR` 保存截图。视口覆盖 320、393、432 px 及桌面。真机 Safari 和 Android 的安装、触控和安全区需要另行验收。
 还可新建一个临时目录，用 `--oss` 启动 fixture，并给浏览器命令加 `MEMORY_SMOKE_OSS_ONLY=1`。它通过模拟附件桶

@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 import bson
 from pymongo.database import Database
+from pymongo.errors import PyMongoError
 
 from app.core import ApiError, iso, new_id, utcnow
 from app.db import connect
@@ -32,7 +33,7 @@ from app.oss import OssConfig, OssStore
 # guarantees every referenced row is in the dump. Other collections follow in name order.
 FIRST_COLLECTIONS = ('documents', 'files')
 RESTIC_PARTIAL = 3
-SCHEDULER_TICK = 300
+SCHEDULER_TICK = 30
 
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess]
 
@@ -106,11 +107,13 @@ def next_run(now: datetime, at: str, tz: ZoneInfo) -> datetime:
     return target if target > local else target + timedelta(days=1)
 
 
-def check_kind(day: datetime, check_weekday: int) -> str | None:
-    """Weekly `restic check`; the first one of each month also reads a sample of pack data."""
-    if day.weekday() != check_weekday:
-        return None
-    return 'read-data' if day.day <= 7 else 'check'
+def check_kind(day: datetime, check_weekday: int, frequency: str = 'weekly') -> str | None:
+    """Keep the monthly data sample on the first selected weekday at every frequency."""
+    if day.weekday() == check_weekday and day.day <= 7:
+        return 'read-data'
+    if frequency == 'daily' or (frequency == 'weekly' and day.weekday() == check_weekday):
+        return 'check'
+    return None
 
 
 def _json_default(value: object) -> object:
@@ -374,16 +377,35 @@ def verify_restore(db: Database, store: FileStore, oss: OssStore | None = None, 
 
 def serve(config: Config, worker: OffsiteBackup, sleep: Callable[[float], None] = time.sleep) -> None:
     tz = ZoneInfo(config.timezone)
+    plan = {}
+    previous = utcnow()
+    target = None
+    last_day = None
     while True:
-        target = next_run(utcnow(), config.backup_time, tz)
-        print(f'下次备份：{target.isoformat()}', flush=True)
-        # Sleep toward an absolute time so a host that slept through the slot runs as soon as it wakes.
-        while (remaining := (target - utcnow()).total_seconds()) > 0:
+        if worker.db is not None:
+            try:
+                plan = worker.db.task_settings.find_one({'_id': 'backup'}) or {}
+            except PyMongoError:
+                print('无法读取备份设置，沿用上次计划', flush=True)
+        schedule = plan.get('schedule', config.backup_time)
+        # Keep an absolute deadline across host sleep. Recalculate from the previous poll on changes.
+        if target is None or schedule != target.strftime('%H:%M'):
+            target = next_run(previous, schedule, tz)
+            if target.date() == last_day:
+                target += timedelta(days=1)
+            print(f'下次备份：{target.isoformat()}', flush=True)
+        previous = utcnow()
+        remaining = (target - previous).total_seconds()
+        if remaining > 0:
             sleep(min(remaining, SCHEDULER_TICK))
+            continue
         worker.backup()
-        kind = check_kind(target, config.check_weekday)
+        kind = check_kind(target, plan.get('checkWeekday', config.check_weekday), plan.get('checkFrequency', 'weekly'))
         if kind:
             worker.check(read_data=kind == 'read-data')
+        last_day = target.date()
+        previous = utcnow()
+        target = None
 
 
 def main(argv: Sequence[str] | None = None) -> int:

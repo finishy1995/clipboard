@@ -244,3 +244,32 @@ def test_backup_verifies_oss_in_dump_and_retries_replication(db, tmp_path, store
     assert waits == [5, 5, 15, 30]
     assert db.backup_runs.find_one({'_id': missing['_id']})['ok'] is False
     assert worker.backup()['error'].startswith('备份缺少 1 条已挂载文件元数据')
+
+
+def test_live_schedule_and_check_frequency(db, monkeypatch):
+    from datetime import timedelta
+    from scripts import offsite_backup
+
+    now = datetime(2026, 12, 7, 3, 0, tzinfo=SHANGHAI)
+    assert check_kind(now, 6, 'daily') == 'check'
+    assert check_kind(now, 0, 'monthly') == 'read-data'
+    assert check_kind(now + timedelta(days=7), 0, 'monthly') is None
+    assert check_kind(now + timedelta(days=7), 0, 'weekly') == 'check'
+    worker = OffsiteBackup(Config(), db)
+    calls = []
+    monkeypatch.setattr(offsite_backup, 'utcnow', lambda: now)
+    monkeypatch.setattr(worker, 'backup', lambda: calls.append(now))
+    monkeypatch.setattr(worker, 'check', lambda read_data: calls.append(read_data))
+
+    def sleep(seconds):
+        nonlocal now
+        if calls:
+            raise StopIteration
+        now += timedelta(seconds=seconds)
+        db.task_settings.update_one({'_id': 'backup'}, {'$set': {
+            'schedule': '03:01', 'checkFrequency': 'daily', 'checkWeekday': 6}}, upsert=True)
+        assert now.minute <= 1
+
+    with pytest.raises(StopIteration):
+        offsite_backup.serve(worker.config, worker, sleep)
+    assert calls == [datetime(2026, 12, 7, 3, 1, tzinfo=SHANGHAI), False]

@@ -459,6 +459,7 @@ def main():
     parser.add_argument('--env-file', type=Path)
     parser.add_argument('--codex-bin', default='codex')
     parser.add_argument('--dry-run', action='store_true', help='仅从 API 统计待整理数量和批次')
+    parser.add_argument('--scheduled', action='store_true', help='仅在服务器计划到时且当天尚未执行时整理')
     args = parser.parse_args()
     try:
         api = Memory(args.base_url, assistant_token(args.env_file))
@@ -471,6 +472,8 @@ def main():
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print('已有 Memory 整理任务运行')
+                return 0
+            if args.scheduled and not api.request('/api/assistant/analysis-schedule')['due']:
                 return 0
             return run(api, dry_run=False, codex_bin=args.codex_bin)
     except RUN_ERRORS as exc:

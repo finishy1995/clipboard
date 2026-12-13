@@ -569,6 +569,67 @@ async function ossUpload(browser) {
   await context.close();
 }
 
+async function tasksAndCalendar(browser) {
+  const { page, context, errors } = await prepare(browser, { width: 320, height: 720 });
+  const raw = '会议\n开始：2026-12-07T09:00:00+08:00\n结束：2026-12-07T10:10:00+08:00';
+  await page.route('**/api/documents?*', route => {
+    const doc = { content: raw, files: [], version: 1, capturedAt: new Date().toISOString() };
+    return route.fulfill({ json: { documents: [
+      { ...doc, id: 'calendar', source: { kind: 'google_calendar' } },
+      { ...doc, id: 'ordinary' },
+    ], pinnedPage: { documents: [] } } });
+  });
+  await page.goto(BASE);
+  await openAllMemories(page);
+  const entries = page.locator('.memory-list article');
+  assert.equal(await entries.first().locator('pre').textContent(), '会议\n开始：2026-12-07 09:00:00\n结束：2026-12-07 10:10:00');
+  assert.equal(await entries.last().locator('pre').textContent(), raw);
+  await entries.first().getByRole('button', { name: '编辑', exact: true }).click();
+  assert.equal(await page.getByRole('textbox', { name: '记忆文字' }).inputValue(), raw);
+  await page.keyboard.press('Escape');
+  await page.locator('.status-button').click();
+  const health = page.locator('.task-health');
+  await health.locator('summary').waitFor();
+  assert.equal(await health.getAttribute('open'), null);
+  await health.locator('summary').click();
+  for (const label of ['备份', '异地备份', '备份完整性检查', '记忆整理', '日历同步']) {
+    await health.locator('strong,dt').filter({ hasText: label }).first().waitFor();
+  }
+  await shot(page, 'task-health.png');
+  await page.keyboard.press('Escape');
+  await nav(page, '设置').click();
+  await page.locator('.task-list').waitFor();
+  await shot(page, 'settings.png');
+  for (const [key, label, time] of [['backup', '备份', '04:35'], ['analysis', '记忆整理', '05:56'], ['calendar', '日历同步', '06:15']]) {
+    await page.locator('.task-list').getByText(label, { exact: true }).click();
+    await current(page, '设置');
+    const toggle = page.getByRole('switch');
+    assert.equal(await toggle.isDisabled(), key !== 'calendar');
+    await page.getByLabel('每日执行时间').fill(time);
+    if (key === 'backup') await page.getByLabel('完整性检查').selectOption('monthly');
+    if (key === 'calendar') {
+      await toggle.click();
+      await page.getByLabel('排除的日历').fill('^生日$\n假日');
+    }
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+    await shot(page, key + '-settings.png');
+    const response = page.waitForResponse(r => r.url().endsWith('/api/tasks/' + key) && r.request().method() === 'PATCH');
+    await button(page, '保存设置').click();
+    assert.equal((await response).status(), 200);
+    await page.locator('.task-form button:disabled', { hasText: '保存设置' }).waitFor();
+    const saved = (await api(context, '/api/tasks'))[key];
+    assert.equal(saved.schedule, time);
+    if (key === 'calendar') {
+      assert.equal(saved.paused, true);
+      assert.deepEqual(saved.excludePatterns, ['^生日$', '假日']);
+    }
+    if (key === 'backup') assert.equal(saved.checkFrequency, 'monthly');
+    await page.goBack();
+  }
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
 async function run() {
   if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true });
   const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || 'chrome',
@@ -579,6 +640,8 @@ async function run() {
       process.stdout.write('模拟 OSS 直传、断点确认和签名下载通过\n');
       return;
     }
+    await tasksAndCalendar(browser);
+    process.stdout.write('后台任务状态、设置和日历时间展示通过\n');
     const { page, context, errors } = await prepare(browser);
     const id = await attachmentsAndMemory(page, context);
     process.stdout.write('页面导航、记忆和附件通过\n');
