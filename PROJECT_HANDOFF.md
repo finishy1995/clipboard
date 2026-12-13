@@ -117,6 +117,18 @@ Service Worker 接管页面后刷新，记录草稿沿用同一个 IndexedDB。
 - 回滚时先恢复原 LaunchAgent 和全局脚本，再恢复备份镜像和应用镜像标签，使用
   `docker compose --profile backup up -d --no-deps --no-build clipboard backup`。旧版会忽略新计划，保留数据库中的设置。
 
+### v0.12.1 置顶和周历性能
+
+2026-12-13，已上线 `340bdbb`。195 项隔离单元测试、8 项独立 MongoDB 8 集成测试和 Chrome 冒烟测试通过。
+宿主机用 Node.js 22 按锁文件构建，产物与测试版本一致。基于 `memory:v0.12.0` 离线构建，仅重建应用容器。
+程序快照与构建配方位于 `.deploy-backups/v0.12.1-20261213-145126.nD9ls7/`，配套数据备份位于
+`backups/predeploy-v0.12.1-20261213-145126.nD9ls7/20261213-145222/`，已复核两份压缩包的 SHA-256 和 gzip 完整性。
+
+宿主机核对应用健康、首页、PWA、存储和索引均正常。部署前后均有 243 条有效记录、251 个版本、108 条日历关联，
+没有待完成版本。MongoDB 和备份容器未重启。公网验收由用户负责。
+回滚时执行 `docker tag memory:v0.12.0 memory:latest` 和 `docker compose up -d --no-deps --no-build clipboard`，
+保留新增的 `active_pinned_revised` 部分索引，无需迁移数据。
+
 ## 回滚
 
 1. 查看 `docker compose ps` 和 `docker compose logs clipboard`。
