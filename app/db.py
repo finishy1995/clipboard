@@ -44,6 +44,8 @@ def ensure_indexes(db: Database) -> None:
     _index(db.document_target_times, 'target_value', [('targetTime.value', ASCENDING)], sparse=True)
     _index(documents, 'active_revised', [('revisedAt', DESCENDING), ('_id', DESCENDING)],
            partialFilterExpression=ACTIVE)
+    _index(documents, 'active_pinned_revised', [('revisedAt', DESCENDING), ('_id', DESCENDING)],
+           partialFilterExpression=ACTIVE | {'pinnedAt': {'$type': 'date'}})
     _index(documents, 'client_request_id', [('source.clientRequestId', ASCENDING)], unique=True,
            partialFilterExpression={'source.clientRequestId': {'$type': 'string'}})
     _index(documents, 'legacy_id', [('legacy.id', ASCENDING)], unique=True,

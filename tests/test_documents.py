@@ -174,6 +174,20 @@ def test_health(client, state):
     assert storage['hotFreeBytes'] > 0
 
 
+def test_revised_pinned_page_skips_analysis_and_target_reads(client, state, monkeypatch):
+    doc = add(client, 'pin')
+    client.patch(f"/api/documents/{doc['id']}/pin", json={'pinned': True})
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError('置顶首屏不应查询整理状态或目标时间')
+
+    monkeypatch.setattr(state.documents.analysis, 'find', unexpected)
+    monkeypatch.setattr(state.documents.target_times, 'find', unexpected)
+    response = client.get('/api/documents?section=pinned&order=revised')
+    assert ids(response) == [doc['id']]
+    assert 'analyzed' not in response.json()['documents'][0]
+
+
 def test_revised_pinned_section_paginates_in_revision_order(client):
     older = add(client, 'first', captured_at='2026-11-01T00:00:00Z')
     newer = add(client, 'second', captured_at='2026-11-02T00:00:00Z')

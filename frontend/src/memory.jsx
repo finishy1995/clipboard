@@ -17,11 +17,9 @@ export function Memory({ active, revision, actions }) {
   const stacks = pagination?.scope === scope ? pagination.stacks : {};
   const pageStack = stacks[section] || [null];
   const before = pageStack[pageStack.length - 1];
-  const requestSection = before ? section : 'all';
-  const key = JSON.stringify([requestSection, before]);
+  const key = JSON.stringify([section, before]);
   const pages = cache?.scope === scope ? cache.pages : {};
-  const data = pages[key];
-  const current = !before && section === 'pinned' ? data?.pinnedPage : data;
+  const current = pages[key];
   const error = failure?.scope === scope && failure.key === key ? failure.error : null;
   const loading = !current && !error;
 
@@ -33,11 +31,10 @@ export function Memory({ active, revision, actions }) {
   }, [input, composing, query]);
 
   useEffect(() => {
-    if (!active || data) return;
+    if (!active || current) return;
     const controller = new AbortController();
-    const params = new URLSearchParams({ section: requestSection, q: query });
-    if (!before) params.set('pinned_page', 'true');
-    if (requestSection === 'pinned') params.set('order', 'revised');
+    const params = new URLSearchParams({ section, q: query });
+    if (section === 'pinned') params.set('order', 'revised');
     if (before) params.set('before', before);
     api(`/api/documents?${params}`, { signal: controller.signal }).then(result => {
       if (!controller.signal.aborted) {
@@ -49,7 +46,7 @@ export function Memory({ active, revision, actions }) {
       if (!controller.signal.aborted) setFailure({ scope, key, error });
     });
     return () => controller.abort();
-  }, [active, attempt, before, data, key, query, requestSection, scope]);
+  }, [active, attempt, before, current, key, query, section, scope]);
 
   function changePage(next) {
     setPagination({ scope, stacks: { ...stacks, [section]: next } });

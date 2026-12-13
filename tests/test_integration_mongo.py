@@ -1,6 +1,8 @@
 """Runs against a real MongoDB: python -m pytest -m integration (needs TEST_MONGO_URI)."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -67,6 +69,33 @@ def test_history_versions_stay_out_of_list_index(live, real_db):
                                           'sort': dict(LATEST_SORT)}, verbosity='executionStats')
     assert explain['executionStats']['nReturned'] == 1
     assert explain['executionStats']['totalDocsExamined'] == 1
+
+
+def test_pinned_and_week_query_plans(live, real_db):
+    start = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    docs = [{'_id': str(i), 'rootId': str(i), 'version': 1, 'status': 'active',
+             'capturedAt': start, 'revisedAt': start + timedelta(minutes=i),
+             'pinnedAt': start if i < 5 else None} for i in range(200)]
+    real_db.documents.insert_many(docs)
+    pinned = {'status': 'active', 'pinnedAt': {'$type': 'date'}}
+    explain = real_db.documents.find(pinned).sort(LATEST_SORT).limit(21).explain()
+    plan = str(explain['queryPlanner']['winningPlan'])
+    assert 'active_pinned_revised' in plan and "'SORT'" not in plan
+    assert explain['executionStats']['totalDocsExamined'] == 5
+
+    real_db.document_target_times.insert_many([
+        {'_id': str(i), 'targetTime': {'precision': 'day', 'value': (start + timedelta(days=i)).date().isoformat()}}
+        for i in range(200)])
+    targets = live.app.state.documents.target_times
+    with patch.object(targets, 'aggregate', wraps=targets.aggregate) as aggregate:
+        result = live.get('/api/target-timeline/week?date=2026-12-07').json()
+    assert [doc['id'] for doc in result['documents']] == [str(i) for i in range(7)]
+    explain = real_db.command('explain', {'aggregate': targets.name, 'pipeline': aggregate.call_args.args[0],
+                                          'cursor': {}}, verbosity='executionStats')
+    cursor = explain['stages'][0]['$cursor'] if 'stages' in explain else explain
+    assert 'target_value' in str(cursor['queryPlanner']['winningPlan'])
+    # The cursor may include the seven indexed document lookups as well as the seven targets.
+    assert cursor['executionStats']['totalDocsExamined'] <= 14
 
 
 def test_database_rejects_second_active_version(live, real_db):

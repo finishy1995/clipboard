@@ -285,6 +285,25 @@ def test_target_week_crosses_year_and_reads_only_active_targets(secured, monkeyp
         assert secured.get(url, params={'date': value}).status_code == 400
 
 
+def test_week_last_minute_ties_and_target_changes(secured):
+    path = '/api/target-timeline/week?date=2026-12-31'
+    target = {'precision': 'minute', 'value': '2027-01-03T23:59'}
+    docs = [create(secured, str(day), captured=f'2026-12-{day}T08:00:00Z') for day in (10, 12, 12)]
+
+    def update(doc, value):
+        response = secured.put(f"/api/documents/{doc['id']}/target-time", headers=ASSISTANT,
+                               json={'versionId': doc['versionId'], 'targetTime': value})
+        assert response.status_code == 200
+
+    for doc in docs:
+        update(doc, target)
+    expected = sorted(docs, key=lambda doc: (doc['capturedAt'], doc['versionId']), reverse=True)
+    assert [doc['id'] for doc in secured.get(path).json()['documents']] == [doc['id'] for doc in expected]
+    update(docs[1], None)
+    update(docs[2], {'precision': 'minute', 'value': '2027-01-04T00:00'})
+    assert [doc['id'] for doc in secured.get(path).json()['documents']] == [docs[0]['id']]
+
+
 def test_target_week_uses_configured_timezone_and_starts_on_monday(make_client, monkeypatch):
     monkeypatch.setattr('app.services.documents.utcnow', lambda: datetime(2026, 1, 5, 2, tzinfo=timezone.utc))
     western = make_client(timezone='America/Los_Angeles')

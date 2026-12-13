@@ -49,7 +49,7 @@ function App() {
     setNotice({ message, error });
     timer.current = setTimeout(() => setNotice(null), error ? 6500 : 3600);
   }, []);
-  const goalWeeks = useGoalWeeks();
+  const goalWeeks = useGoalWeeks(page === 'record');
   const actions = useDocumentActions({ notify, onEditing: setEditing, onEditDirty: setEditDirty, changed: doc => {
     goalWeeks.updateDocument(doc);
     changed();

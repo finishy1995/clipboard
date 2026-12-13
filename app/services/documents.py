@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, time, timedelta
+from itertools import groupby
 from zoneinfo import ZoneInfo
 
 from pymongo import DESCENDING, ReturnDocument
@@ -199,19 +200,23 @@ class DocumentService:
 
     def _target_documents(self, days: list[date]) -> list[dict]:
         week = days[0].isocalendar()
-        targets = {f'{week.year:04d}-W{week.week:02d}'}
-        targets.update(day.isoformat()[:7] for day in days)
-        # A single cross-year range also includes unrelated YYYY-Www values.
-        ranges = [{'targetTime.value': {'$gte': day.isoformat(), '$lte': day.isoformat() + 'T23:59'}}
-                  for day in days]
+        targets = [f'{week.year:04d}-W{week.week:02d}']
+        # Keep ranges inside each month so they cannot include YYYY-Www or a bare YYYY-MM.
+        ranges = []
+        for month, dates in groupby((day.isoformat() for day in days), key=lambda value: value[:7]):
+            targets.append(month)
+            values = list(dates)
+            ranges.append({'targetTime.value': {'$gte': values[0], '$lte': values[-1] + 'T23:59'}})
         rows = self.target_times.aggregate([
-            {'$match': {'$or': [{'targetTime.value': {'$in': sorted(targets)}}, *ranges]}},
+            {'$match': {'$or': [{'targetTime.value': {'$in': targets}}, *ranges]}},
             {'$lookup': {'from': self.documents.name, 'localField': '_id', 'foreignField': '_id', 'as': 'document'}},
-            {'$unwind': '$document'},
+            # _id matches at most one version. Filtering first keeps the indexed equality lookup on MongoDB 8.
             {'$match': {'document.status': 'active'}},
-            {'$sort': {'document.capturedAt': DESCENDING, '_id': DESCENDING}},
+            {'$unwind': '$document'},
         ])
-        ordered = sorted(rows, key=lambda row: (TARGET_ORDER[row['targetTime']['precision']], row['targetTime']['value']))
+        # Stable sorts keep the newest record first for equal targets without a blocking sort after lookup.
+        ordered = sorted(rows, key=lambda row: (row['document']['capturedAt'], row['_id']), reverse=True)
+        ordered.sort(key=lambda row: (TARGET_ORDER[row['targetTime']['precision']], row['targetTime']['value']))
         docs = self.public([row['document'] for row in ordered])
         for doc, row in zip(docs, ordered):
             doc['targetTime'] = row['targetTime']

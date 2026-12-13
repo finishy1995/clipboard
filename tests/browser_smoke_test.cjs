@@ -130,8 +130,11 @@ async function attachmentsAndMemory(page, context) {
   assert.equal(await drafts.getByText('photo.png', { exact: true }).count(), 0);
   assert.equal(await drafts.getByText('scan.heic', { exact: true }).count(), 0);
   await nav(page, '回忆').focus();
+  const pinnedRead = page.waitForRequest(r => new URL(r.url()).pathname === '/api/documents');
   await page.keyboard.press('Enter');
   await current(page, '回忆');
+  assert.deepEqual(Object.fromEntries(new URL((await pinnedRead).url()).searchParams),
+    { section: 'pinned', q: '', order: 'revised' });
   assert.equal(await button(page, '置顶').getAttribute('aria-pressed'), 'true');
   await page.goBack();
   await current(page, '记录');
@@ -172,15 +175,18 @@ async function attachmentsAndMemory(page, context) {
   await clickMemory(page, '# 日记｜');
   await first.getByRole('button', { name: '置顶这条记忆' }).click();
   await first.getByRole('button', { name: '取消置顶这条记忆' }).waitFor();
-  let listReads = 0;
-  const countLists = request => { if (new URL(request.url()).pathname === '/api/documents') listReads++; };
+  const listReads = [];
+  const countLists = request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/documents') listReads.push(Object.fromEntries(url.searchParams));
+  };
   page.on('request', countLists);
   for (const view of ['置顶', '全部', '置顶']) {
     await button(page, view).click();
-    assert.equal(await first.isVisible(), true);
+    await first.waitFor();
     assert.equal(await page.locator('.memory-list').getAttribute('aria-busy'), 'false');
   }
-  assert.equal(listReads, 0);
+  assert.deepEqual(listReads, [{ section: 'pinned', q: '', order: 'revised' }]);
   page.off('request', countLists);
   await button(page, '全部').click();
   assert.match(await page.locator('.memory-list .entry').first().innerText(), /日记/, 'all sorts by revision, including pinned');
@@ -285,6 +291,7 @@ async function questionsAndGoals(page, context, entryId) {
     questions.push(question);
   }
   const order = [...questions].sort((a, b) => b.id.localeCompare(a.id));
+  const warm = page.waitForResponse(r => r.url() === BASE + '/api/target-timeline/week' && r.ok());
   await page.goto(BASE);
   await heading(page, order[0].question).waitFor();
   const answer = page.getByRole('textbox', { name: /补充文字/ });
@@ -300,7 +307,16 @@ async function questionsAndGoals(page, context, entryId) {
   await button(page, '上一题').click();
   assert.equal(await answer.inputValue(), '来回翻题时保留这段文字');
   assert.equal(await page.getByRole('radio', { name: '乙' }).isChecked(), true);
+  await warm;
+  const weekReads = [];
+  const countHome = request => {
+    if (request.url() === BASE + '/api/target-timeline/week') weekReads.push(request.url());
+  };
+  page.on('request', countHome);
   await nav(page, '目标').click();
+  await page.locator('.calendar-day[aria-current="date"]').waitFor();
+  assert.deepEqual(weekReads, [], 'opening goals reuses the current week fetched on the record page');
+  page.off('request', countHome);
   await nav(page, '记录').click();
   assert.equal(await answer.inputValue(), '来回翻题时保留这段文字');
   await shot(page, 'desktop-answer.png');
@@ -573,11 +589,14 @@ async function tasksAndCalendar(browser) {
   const { page, context, errors } = await prepare(browser, { width: 320, height: 720 });
   const raw = '会议\n开始：2026-12-07T09:00:00+08:00\n结束：2026-12-07T10:10:00+08:00';
   await page.route('**/api/documents?*', route => {
+    if (new URL(route.request().url()).searchParams.get('section') === 'pinned') {
+      return route.fulfill({ json: { documents: [], nextCursor: null } });
+    }
     const doc = { content: raw, files: [], version: 1, capturedAt: new Date().toISOString() };
     return route.fulfill({ json: { documents: [
       { ...doc, id: 'calendar', source: { kind: 'google_calendar' } },
       { ...doc, id: 'ordinary' },
-    ], pinnedPage: { documents: [] } } });
+    ], nextCursor: null } });
   });
   await page.goto(BASE);
   await openAllMemories(page);

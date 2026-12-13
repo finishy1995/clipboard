@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from './api.js';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, request } from './api.js';
 import { DocumentCard } from './document-card.jsx';
 import { moveDay, shortDay, WEEKDAYS } from './dates.js';
 import { Arrow, ReadState } from './shared.jsx';
@@ -17,9 +17,25 @@ function updateWeek(week, changes) {
   };
 }
 
-export function useGoalWeeks() {
+const WEEK_PATH = '/api/target-timeline/week';
+
+export function useGoalWeeks(onRecordPage) {
   const [weeks, setWeeks] = useState({});
   const pending = useRef(new Map());
+  const preview = useRef(null);
+
+  useEffect(() => {
+    if (!onRecordPage || weeks.current || navigator.connection?.saveData) return;
+    const timer = setTimeout(() => {
+      if (document.hidden || !navigator.onLine || pending.current.has('current')) return;
+      if (preview.current?.expires > Date.now()) return;
+      // Keep speculative reads out of the rendered week cache and never prompt for a token here.
+      const data = request(WEEK_PATH, { priority: 'low' }, true)
+        .then(response => response.ok ? response.json() : null).catch(() => null);
+      preview.current = { data, expires: Date.now() + 60000 };
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [onRecordPage, weeks.current]);
 
   const load = useCallback(key => {
     if (pending.current.has(key)) return;
@@ -27,7 +43,12 @@ export function useGoalWeeks() {
     pending.current.set(key, changes);
     setWeeks(previous => previous[key]?.error ? { ...previous, [key]: {} } : previous);
     const suffix = key === 'current' ? '' : `?date=${encodeURIComponent(key)}`;
-    api('/api/target-timeline/week' + suffix).then(data => {
+    const cached = key === 'current' && preview.current;
+    if (key === 'current') preview.current = null;
+    const read = cached?.expires > Date.now()
+      ? cached.data.then(data => data || api(WEEK_PATH))
+      : api(WEEK_PATH + suffix);
+    read.then(data => {
       if (pending.current.get(key) !== changes) return;
       const entry = { data: updateWeek(data, changes) };
       setWeeks(previous => ({ ...previous, [key]: entry, [data.weekStart]: entry }));
@@ -39,11 +60,13 @@ export function useGoalWeeks() {
   }, []);
 
   const refresh = useCallback(() => {
+    preview.current = null;
     pending.current.clear();
     setWeeks({});
   }, []);
 
   const updateDocument = useCallback(doc => {
+    preview.current = null;
     for (const changes of pending.current.values()) changes.set(doc.id, doc);
     const changes = new Map([[doc.id, doc]]);
     setWeeks(previous => Object.fromEntries(Object.entries(previous).map(([key, entry]) => [
@@ -72,9 +95,18 @@ export function Goals({ active, goalWeeks, actions }) {
   const week = start ? WEEKDAYS.map((_, index) => moveDay(start, index)) : [];
   const todayIndex = week.indexOf(today);
   const agenda = todayIndex > 0 ? [...week.slice(todayIndex), ...week.slice(0, todayIndex)] : week;
-  const documents = data?.documents || [];
   const months = [...new Set(week.map(day => day.slice(0, 7)))];
-  const weekly = documents.filter(doc => doc.targetTime.precision === 'week');
+  const groups = useMemo(() => {
+    const result = new Map();
+    for (const doc of data?.documents || []) {
+      const { precision, value } = doc.targetTime;
+      const key = precision === 'week' ? 'week' : value.slice(0, 10);
+      if (!result.has(key)) result.set(key, []);
+      result.get(key).push(doc);
+    }
+    return result;
+  }, [data]);
+  const weekly = groups.get('week') || [];
 
   useEffect(() => {
     if (!active) return;
@@ -128,7 +160,7 @@ export function Goals({ active, goalWeeks, actions }) {
       </div>
       {!!week.length && <nav className="week-grid" aria-label="本周日期">
         {week.map((day, index) => {
-          const marked = documents.some(({ targetTime }) => ['minute', 'hour', 'day'].includes(targetTime.precision) && targetTime.value.startsWith(day));
+          const marked = groups.has(day);
           return <button key={day} type="button" className="calendar-day" aria-current={day === today ? 'date' : undefined}
             aria-label={`${day}${day === today ? '（今天）' : ''}${marked ? '，有目标' : ''}`} onClick={() => goTo(day)}>
             <span>周{WEEKDAYS[index]}</span><strong>{Number(day.slice(-2))}</strong><i className={marked ? 'has-goal' : ''} />
@@ -142,7 +174,7 @@ export function Goals({ active, goalWeeks, actions }) {
     </section>}
     {agenda.map(day => {
       const index = week.indexOf(day);
-      const daily = documents.filter(({ targetTime }) => ['minute', 'hour', 'day'].includes(targetTime.precision) && targetTime.value.startsWith(day));
+      const daily = groups.get(day) || [];
       return <section className={`agenda-group${daily.length ? '' : ' empty-day'}`} key={day}>
         <h2 id={`agenda-${day}`} className="agenda-date" tabIndex={-1} ref={node => {
           if (node) days.current.set(day, node);
@@ -155,7 +187,7 @@ export function Goals({ active, goalWeeks, actions }) {
       </section>;
     })}
     {months.map(month => {
-      const monthly = documents.filter(doc => doc.targetTime.precision === 'month' && doc.targetTime.value === month);
+      const monthly = groups.get(month) || [];
       return !!monthly.length && <section className="agenda-group" key={month}>
         <h2>{month.slice(0, 4)} 年 {Number(month.slice(5))} 月目标</h2>{entries(monthly)}
       </section>;
