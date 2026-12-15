@@ -83,6 +83,9 @@ class MemorySkillTest(unittest.TestCase):
 
         def run_model(command, **kwargs):
             self.assertNotIn('ASSISTANT_API_TOKENS', kwargs['env'])
+            self.assertIn('--ignore-user-config', command)
+            self.assertEqual(command[command.index('--model') + 1], 'gpt-6.3-astra')
+            self.assertEqual(command[command.index('-c') + 1], 'model_reasoning_effort="medium"')
             output = Path(command[command.index('--output-last-message') + 1])
             records = json.loads(kwargs['input'].split('Memory 输入资料（JSON）\n')[1])
             calls.append(len(records))

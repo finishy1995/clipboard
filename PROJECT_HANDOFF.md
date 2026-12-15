@@ -129,6 +129,11 @@ Service Worker 接管页面后刷新，记录草稿沿用同一个 IndexedDB。
 回滚时执行 `docker tag memory:v0.12.0 memory:latest` 和 `docker compose up -d --no-deps --no-build clipboard`，
 保留新增的 `active_pinned_revised` 部分索引，无需迁移数据。
 
+### 记忆整理模型
+
+2026-12-16，本机 `memory-analysis` 脚本将批量整理和处理回答的模型固定为 `gpt-6.3-astra`，推理强度为中（`medium`）。
+LaunchAgent 每次启动时读取脚本，沿用原有计划，无需重启应用。
+
 ## 回滚
 
 1. 查看 `docker compose ps` 和 `docker compose logs clipboard`。

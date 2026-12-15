@@ -17,6 +17,7 @@ python3 scripts/run.py --env-file /path/to/clipboard/.secrets/memory.env --dry-r
 
 按原记录的 `capturedLocalAt` 解析“下周三”等相对日期，保留月、周、天或小时粒度。没有可确定的目标时写入 `null`，标记该版本已检查。为以前整理过的版本补写目标时间时保留已有搜索整理。脚本只写尚未有目标时间判断的版本，其他已授权的自动化可单独通过 `/target-time` 读取或更正。
 
+批量整理和处理回答均使用 `gpt-6.3-astra`，推理强度为中（`medium`），不读取 Codex 用户配置。
 目前只整理正文和本地附件，OSS 附件不下载、不处理：
 
 - 每批把正文和本地附件信息交给已登录的 Codex CLI，本地图片（JPEG、PNG、WebP）会下载给它看。

@@ -274,6 +274,7 @@ def run_model(codex, directory, prompt, output_schema, attachments=()):
     schema_path.write_text(json.dumps(output_schema))
     command = [str(codex), '-a', 'never', 'exec', '--sandbox', 'read-only',
                '--skip-git-repo-check', '--ignore-user-config', '--ephemeral',
+               '--model', 'gpt-6.3-astra', '-c', 'model_reasoning_effort="medium"',
                '--output-schema', str(schema_path), '--output-last-message', str(output)]
     if attachments:
         command.extend(['--image', *attachments])
