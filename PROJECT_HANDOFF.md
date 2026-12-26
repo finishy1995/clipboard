@@ -134,6 +134,18 @@ Service Worker 接管页面后刷新，记录草稿沿用同一个 IndexedDB。
 2026-12-16，本机 `memory-analysis` 脚本将批量整理和处理回答的模型固定为 `gpt-6.3-astra`，推理强度为中（`medium`）。
 LaunchAgent 每次启动时读取脚本，沿用原有计划，无需重启应用。
 
+### v0.13.0 目标延期和周历
+
+2026-12-26 生产主应用已部署 `3045bce`，包含 `4f6979c` 的目标延期和周历改动。采用 Node.js 22 按锁文件构建，
+基于 `memory:v0.12.1` 和已验证的静态文件离线打包，保留原镜像供回退。226 项单元测试、9 项隔离 MongoDB 测试、
+4 项 Node 测试、Chrome 常规及模拟 OSS 冒烟测试通过。上线后从宿主机核对首页、PWA 缓存、manifest、
+目标延期路由与核心存储，普通记录和健康集合数量保持一致。仅重建主应用，MongoDB、备份与 Garmin 容器未重启。
+
+程序、构建配方和私有覆盖配置原件保存在 `.deploy-backups/v0.13.0-20261226-205048.q4r0l5dh/`，
+配套备份位于 `backups/predeploy-v0.13.0-20261226-205048.q4r0l5dh/20261226-205226/`。
+已验证压缩包完整性、文件摘要以及热层备份内的健康归档。应用回退时保留当前私有配置中的 Garmin 密钥隔离，
+执行 `docker tag memory:v0.12.1 memory:latest` 和 `docker compose up -d --no-deps --no-build --pull never clipboard`。
+
 ### Garmin 独立采集器
 
 2026-12-26 已在生产 Mac 启用 `memory-garmin`。健康数据与普通记录分开存放。历史数据仅从用户提供的
