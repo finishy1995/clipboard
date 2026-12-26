@@ -131,5 +131,19 @@ def test_expire_drops_stale_sessions_and_unattached_files(client, state):
     assert state.store.final_path(attached['id']).is_file()
 
 
+def test_upload_burst_shares_cleanup_but_expired_sessions_fail_immediately(client, state, monkeypatch):
+    now = state.uploads._next_expiry_scan
+    monkeypatch.setattr('app.services.uploads.monotonic', lambda: now)
+    stale = create(client, 3)
+    state.db.upload_sessions.update_one({'_id': stale['uploadId']},
+                                        {'$set': {'expiresAt': utcnow() - timedelta(seconds=1)}})
+    create(client, 2)
+    assert client.get(f"/api/uploads/{stale['uploadId']}").status_code == 404
+    assert state.store.tmp_path(stale['fileId']).exists()
+    now += 61
+    create(client, 1)
+    assert not state.store.tmp_path(stale['fileId']).exists()
+
+
 def test_unknown_upload_is_404(client):
     assert client.post('/api/uploads/up_missing/complete').status_code == 404

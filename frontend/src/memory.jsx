@@ -1,7 +1,9 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, startTransition, useEffect, useRef, useState } from 'react';
 import { api } from './api.js';
 import { DocumentCard } from './document-card.jsx';
 import { Arrow, Icon, ReadState } from './shared.jsx';
+
+const PAGE_CACHE_LIMIT = 6;
 
 export const Memory = memo(function Memory({ active, revision, actions }) {
   const [section, setSection] = useState('pinned');
@@ -9,7 +11,10 @@ export const Memory = memo(function Memory({ active, revision, actions }) {
   const [composing, setComposing] = useState(false);
   const [query, setQuery] = useState('');
   const [pagination, setPagination] = useState(null);
-  const [cache, setCache] = useState(null);
+  const [lists, setLists] = useState(null);
+  const [results, setResults] = useState(null);
+  const cache = query ? results : lists;
+  const setCache = query ? setResults : setLists;
   const [failure, setFailure] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const search = useRef();
@@ -18,14 +23,19 @@ export const Memory = memo(function Memory({ active, revision, actions }) {
   const pageStack = stacks[section] || [null];
   const before = pageStack[pageStack.length - 1];
   const key = JSON.stringify([section, before]);
-  const pages = cache?.scope === scope ? cache.pages : {};
-  const current = pages[key];
+  const current = cache?.scope === scope ? cache.pages.get(key) : null;
   const error = failure?.scope === scope && failure.key === key ? failure.error : null;
   const loading = !current && !error;
 
   useEffect(() => {
-    if (!composing && input.trim() !== query) {
-      const timer = setTimeout(() => setQuery(input.trim()), 240);
+    if (!query) setResults(null);
+  }, [query]);
+
+  useEffect(() => {
+    const next = input.trim();
+    if (!composing && next !== query) {
+      if (!next) { setQuery(''); return; }
+      const timer = setTimeout(() => setQuery(next), 160);
       return () => clearTimeout(timer);
     }
   }, [input, composing, query]);
@@ -35,18 +45,22 @@ export const Memory = memo(function Memory({ active, revision, actions }) {
     const controller = new AbortController();
     const params = new URLSearchParams({ section, q: query });
     if (section === 'pinned') params.set('order', 'revised');
+    if (section === 'all') params.set('view', 'card');
     if (before) params.set('before', before);
     api(`/api/documents?${params}`, { signal: controller.signal }).then(result => {
       if (!controller.signal.aborted) {
-        setCache(previous => ({
-          scope, pages: { ...(previous?.scope === scope ? previous.pages : {}), [key]: result },
+        startTransition(() => setCache(previous => {
+          const pages = new Map(previous?.scope === scope ? previous.pages : []);
+          pages.set(key, result);
+          if (pages.size > PAGE_CACHE_LIMIT) pages.delete(pages.keys().next().value);
+          return { scope, pages };
         }));
       }
     }).catch(error => {
       if (!controller.signal.aborted) setFailure({ scope, key, error });
     });
     return () => controller.abort();
-  }, [active, attempt, before, current, key, query, section, scope]);
+  }, [active, attempt, before, current, key, query, section, scope, setCache]);
 
   function changePage(next) {
     setPagination({ scope, stacks: { ...stacks, [section]: next } });

@@ -212,7 +212,16 @@ async function attachmentsAndMemory(page, context) {
   await page.goBack();
   assert.equal(await search.inputValue(), 'Harbor');
   assert.equal(await button(page, '置顶').getAttribute('aria-pressed'), 'true');
+  listReads.length = 0;
+  page.on('request', countLists);
   await button(page, '清除').click();
+  await first.getByText(originalText, { exact: true }).waitFor();
+  await button(page, '全部').click();
+  await entry(page, '# 日记｜').waitFor();
+  await button(page, '置顶').click();
+  await first.waitFor();
+  page.off('request', countLists);
+  assert.deepEqual(listReads, [], 'clearing search restores both unfiltered pages without fetching');
   assert.equal(await first.getByRole('button', { name: '历史版本' }).count(), 0);
   await first.getByRole('button', { name: '编辑', exact: true }).click();
   await page.getByRole('textbox', { name: '记忆文字' }).fill('第一条的第二版');
@@ -677,6 +686,83 @@ async function ossUpload(browser) {
   await context.close();
 }
 
+async function retryAndParallelUploads(browser) {
+  shellMode('current');
+  const { context, page, errors } = await prepare(browser, { width: 393, height: 852 });
+  await page.goto(BASE);
+  await editor(page).fill('小图回执重试');
+  await page.locator('#file-input').setInputFiles(file('single.png', 'image/png', PNG));
+  const writes = [];
+  const sessions = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/uploads') sessions.push(request.postDataJSON().filename);
+    if (url.pathname === '/api/ingest') writes.push(request);
+  });
+  // Drop the first response after the server has committed, then reload from IndexedDB.
+  let receipt;
+  await page.route('**/api/ingest?*', async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 201);
+    receipt = (await response.json()).document;
+    await route.abort('internetdisconnected');
+  }, { times: 1 });
+  await button(page, '记录').click();
+  await page.getByText(/网络不稳定，上传已暂停/).waitFor();
+  assert.deepEqual(Object.keys(receipt).sort(), ['id', 'versionId']);
+  await page.reload();
+  await waitDraft(page, '小图回执重试');
+  const replay = page.waitForResponse(r => new URL(r.url()).pathname === '/api/ingest');
+  await button(page, '记录').click();
+  assert.equal((await replay).status(), 200);
+  await waitDraft(page, '');
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].headers()['idempotency-key'], writes[1].headers()['idempotency-key']);
+  assert.deepEqual(sessions, [], 'a small image should not create a chunked session');
+  const single = (await api(context, '/api/documents/' + receipt.id)).document;
+  assert.equal(single.files[0].name, 'single.png');
+  assert.equal(single.source.channel, 'web');
+
+  // Hold one chunk until the other transfer fails. No new work should start
+  // until retry, and the already committed file must keep its position.
+  const names = ['first.txt', 'second.txt', 'third.txt'];
+  const text = '第一行\n第二行';
+  await editor(page).fill(text);
+  await page.locator('#file-input').setInputFiles(names.map(name => file(name, 'text/plain', Buffer.from(name))));
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  let chunks = 0;
+  const failOne = async route => {
+    if (route.request().method() !== 'PATCH') return route.continue();
+    if (++chunks === 1) {
+      await blocked;
+      return route.continue();
+    }
+    await route.fulfill({ status: 409, json: { error: '模拟分片失败' } });
+  };
+  await page.route('**/api/uploads/*', failOne);
+  const conflict = page.waitForResponse(r => r.request().method() === 'PATCH' && r.status() === 409);
+  await button(page, '记录').click();
+  await conflict;
+  assert.equal(sessions.length, 2);
+  assert.equal(await editor(page).getAttribute('readonly'), '');
+  release();
+  await page.getByText('模拟分片失败').waitFor();
+  await page.unroute('**/api/uploads/*', failOne);
+  assert.equal(writes.length, 2, 'incomplete attachments must not create a record');
+  assert.equal(sessions.length, 2);
+  const saved = page.waitForResponse(r => new URL(r.url()).pathname === '/api/ingest');
+  await button(page, '记录').click();
+  const id = (await (await saved).json()).document.id;
+  await waitDraft(page, '');
+  const multi = (await api(context, '/api/documents/' + id)).document;
+  assert.equal(multi.content, text);
+  assert.deepEqual(multi.files.map(item => item.name), names);
+  assert.deepEqual(sessions.sort(), names);
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
 async function tasksAndCalendar(browser) {
   const { page, context, errors } = await prepare(browser, { width: 320, height: 720 });
   const raw = '会议\n开始：2026-12-07T09:00:00+08:00\n结束：2026-12-07T10:10:00+08:00';
@@ -763,6 +849,8 @@ async function run() {
     await context.close();
     await upgrade(browser);
     process.stdout.write('PWA 离线启动、旧版草稿续传与延后刷新通过\n');
+    await retryAndParallelUploads(browser);
+    process.stdout.write('单图回执重放、并行上传中断与重试通过\n');
   } finally {
     await browser.close();
     shellMode('current');

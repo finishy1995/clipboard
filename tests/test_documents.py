@@ -215,6 +215,59 @@ def test_revised_pinned_page_skips_analysis_and_target_reads(client, state, monk
     assert 'analyzed' not in response.json()['documents'][0]
 
 
+def test_card_view_keeps_pagination_and_skips_unused_status_queries(client, state, monkeypatch):
+    pinned = add(client, '置顶', captured_at='2026-12-02T00:00:00Z')
+    other = add(client, '普通', captured_at='2026-12-01T00:00:00Z')
+    client.patch(f"/api/documents/{pinned['id']}/pin", json={'pinned': True})
+    state.analysis.put(pinned['id'], {'versionId': pinned['versionId'], 'tags': ['整理标签']})
+    params = {'section': 'all', 'limit': 1}
+    full = client.get('/api/documents', params=params).json()
+    assert full['documents'][0]['analyzed'] is True
+    assert full['documents'][0]['targetTimeAnalyzed'] is False
+    assert client.get('/api/documents?view=unknown').status_code == 400
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError('普通卡片无需整理状态和目标时间')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state.documents.analysis, 'find', unexpected)
+        patch.setattr(state.documents.target_times, 'find', unexpected)
+        params['view'] = 'card'
+        first = client.get('/api/documents', params=params).json()
+        assert first['nextCursor'] == full['nextCursor']
+        assert first['documents'][0]['pinned'] is True
+        assert set(full['documents'][0]) - set(first['documents'][0]) == {
+            'analyzed', 'targetTimeAnalyzed', 'targetTime'}
+        second = client.get('/api/documents', params=params | {'before': first['nextCursor']}).json()
+        assert second == {'documents': [other], 'nextCursor': None}
+    hit = client.get('/api/documents', params=params | {'q': '整理标签'}).json()['documents'][0]
+    assert hit == first['documents'][0] | {'searchMatches': ['整理标签']}
+
+
+def test_search_beyond_recent_window_checks_all_terms_and_falls_back_for_broad_tags(client, state, monkeypatch):
+    monkeypatch.setattr('app.services.documents.SEARCH_WINDOW', 2)
+    monkeypatch.setattr('app.services.documents.MAX_ANALYSIS_IDS', 2)
+    old = add(client, '会议', captured_at='2026-12-01T00:00:00Z')
+    middle = add(client, '会议', captured_at='2026-12-02T00:00:00Z')
+    recent = add(client, '会议 文档[A].pdf', captured_at='2026-12-03T00:00:00Z')
+    wrong = add(client, '无关 文档[A].pdf', captured_at='2026-12-04T00:00:00Z')
+    add(client, '无关', captured_at='2026-12-05T00:00:00Z')
+    for doc in (recent, wrong, old, middle):
+        aliases = ['文档[A].PDF'] if doc in (old, middle) else []
+        state.analysis.put(doc['id'], {'versionId': doc['versionId'], 'tags': ['共享的关键字'], 'aliases': aliases})
+    params = {'section': 'all', 'q': '会议 文档[A].pdf 会议', 'limit': 1}
+    for index, doc in enumerate((recent, middle, old)):
+        page = client.get('/api/documents', params=params).json()
+        assert [item['id'] for item in page['documents']] == [doc['id']]
+        assert page['documents'][0]['analyzed'] is True
+        assert bool(page['nextCursor']) == (index < 2)
+        params['before'] = page['nextCursor']
+    broad = {'section': 'all', 'q': '会议 共享的关键字'}
+    assert ids(client.get('/api/documents', params=broad)) == [recent['id'], middle['id'], old['id']]
+    state.analysis.put(old['id'], {'versionId': old['versionId'], 'tags': ['已调整']})
+    assert ids(client.get('/api/documents', params=broad)) == [recent['id'], middle['id']]
+
+
 def test_revised_pinned_section_paginates_in_revision_order(client):
     older = add(client, 'first', captured_at='2026-11-01T00:00:00Z')
     newer = add(client, 'second', captured_at='2026-11-02T00:00:00Z')

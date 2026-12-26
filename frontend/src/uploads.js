@@ -94,7 +94,7 @@ async function uploadOssFile(path, signed, file, onProgress) {
   }
 }
 
-export async function uploadFile(item, onProgress) {
+async function uploadFile(item, onProgress) {
   const file = fileOf(item);
   let info = await resumeUpload(item);
   if (!info) {
@@ -106,13 +106,13 @@ export async function uploadFile(item, onProgress) {
     item.chunkSize = created.chunkSize ?? null;
     item.uploadCreatedAt = Date.now();
     info = created;
-    await onProgress(0);
+    await onProgress(0, true);
   }
   const path = `/api/uploads/${encodeURIComponent(item.uploadId)}`;
   if (info.storageTier === 'oss') {
     const done = await uploadOssFile(path, info.upload, file, onProgress);
     item.fileId = done.file.id;
-    onProgress(file.size);
+    onProgress(file.size, true);
     return;
   }
   let offset = info.received;
@@ -123,5 +123,24 @@ export async function uploadFile(item, onProgress) {
   }
   const done = await api(`${path}/complete`, { method: 'POST' });
   item.fileId = done.file.id;
-  onProgress(file.size);
+  onProgress(file.size, true);
+}
+
+export async function uploadFiles(files, onProgress) {
+  // Overlap two independent transfers, keeping each file's chunks sequential.
+  // On failure let the other upload settle before unlocking the draft for edits.
+  const pending = files.filter(item => !item.fileId);
+  let failure;
+  async function run() {
+    while (!failure && pending.length) {
+      const item = pending.shift();
+      try {
+        await uploadFile(item, (sent, checkpoint) => onProgress(item, sent, checkpoint));
+      } catch (error) {
+        failure ||= error;
+      }
+    }
+  }
+  await Promise.all([run(), run()]);
+  if (failure) throw failure;
 }

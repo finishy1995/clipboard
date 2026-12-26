@@ -28,19 +28,20 @@ def _authorize(request: Request, *, allow_assistant: bool = False, required: boo
     raise ApiError(401, '需要有效的 API Token')
 
 
-def require_token(request: Request) -> None:
+# These checks only inspect request headers and hashes already in memory.
+async def require_token(request: Request) -> None:
     _authorize(request)
 
 
-def require_reader(request: Request) -> None:
+async def require_reader(request: Request) -> None:
     _authorize(request, allow_assistant=True)
 
 
-def require_analysis_token(request: Request) -> None:
+async def require_analysis_token(request: Request) -> None:
     _authorize(request, allow_assistant=True, required=True)
 
 
-def require_assistant(request: Request) -> None:
+async def require_assistant(request: Request) -> None:
     _authorize(request, allow_assistant=True, required=True)
     if not getattr(request.state, 'assistant', False):
         raise ApiError(403, '需要整理助手凭据')

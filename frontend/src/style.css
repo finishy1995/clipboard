@@ -224,6 +224,9 @@ fieldset { padding: 0; margin: 0; border: 0; min-inline-size: 0; }
 .search input { min-height: 46px; padding-left: 42px; box-shadow: var(--shadow-sm); }
 .search button { flex: 0 0 auto; min-height: 46px; }
 .memory-list { display: grid; gap: 12px; }
+.memory-list .entry:nth-child(n+5), .version:nth-of-type(n+5) {
+  content-visibility: auto; contain-intrinsic-block-size: auto 180px;
+}
 .entry { padding: 18px 20px 10px; transition: border-color .2s, box-shadow .2s; }
 .entry-meta {
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-bottom: 8px;

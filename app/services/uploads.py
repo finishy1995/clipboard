@@ -5,6 +5,7 @@ import os
 import threading
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from urllib.parse import unquote
 
 from pymongo import ReturnDocument
@@ -15,6 +16,7 @@ from ..core import ApiError, new_id, require, utcnow
 from ..filestore import FileStore, FileTooLarge
 from ..oss import SIGNATURE_TTL, OssStore
 
+EXPIRY_SCAN_INTERVAL = 60
 IMAGE_EXTENSIONS = {
     '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif',
     '.webp': 'image/webp', '.avif': 'image/avif', '.heic': 'image/heic', '.heif': 'image/heif',
@@ -59,6 +61,7 @@ class UploadService:
         self.store, self.settings = store, settings
         self.oss = oss
         self.lock = threading.Lock()
+        self._next_expiry_scan = 0.0
 
     def new_file_record(self, file_id: str, name: str, mime: str, size: int, state: str, **extra) -> dict:
         row = dict(_id=file_id, docId=None, originalName=name, mimeType=mime, size=size,
@@ -93,7 +96,8 @@ class UploadService:
         require(type(size) is int and size >= 0, '文件大小无效')
         if size > self.settings.max_file_bytes:
             raise FileTooLarge(self.settings.max_file_bytes)
-        self.expire()
+        if monotonic() >= self._next_expiry_scan:
+            self.expire(if_due=True)
         file_id, upload_id, now = new_id('file'), new_id('up'), utcnow()
         name = clean_filename(payload.get('filename'))
         mime = attachment_mime_type(name, payload.get('mimeType'))
@@ -215,11 +219,14 @@ class UploadService:
                     self.store.discard(row['fileId'])
         return {'cancelled': row is not None}
 
-    def expire(self) -> int:
+    def expire(self, *, if_due: bool = False) -> int:
         """Drop expired open sessions and completed files never attached to a document."""
-        now, removed = utcnow(), 0
-        cutoff = now - timedelta(hours=self.settings.upload_session_ttl_hours)
         with self.lock:
+            # Several files may start together. Session expiry itself is checked on every access.
+            if if_due and monotonic() < self._next_expiry_scan:
+                return 0
+            now, removed = utcnow(), 0
+            cutoff = now - timedelta(hours=self.settings.upload_session_ttl_hours)
             for row in self.sessions.find({'status': 'open', 'expiresAt': {'$lt': now}}):
                 self.sessions.update_one({'_id': row['_id']}, {'$set': {'status': 'expired', 'updatedAt': now}})
                 deleted = self.files.delete_one({'_id': row['fileId'], 'state': 'uploading'})
@@ -240,4 +247,5 @@ class UploadService:
                             os.unlink(path)
                         except OSError:
                             pass
+            self._next_expiry_scan = monotonic() + EXPIRY_SCAN_INTERVAL
         return removed

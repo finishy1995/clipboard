@@ -31,6 +31,49 @@ def test_partial_unique_indexes_allow_many_unkeyed_documents(live, real_db):
     assert real_db.documents.count_documents({}) == 4
 
 
+@pytest.mark.parametrize('with_image', [False, True])
+def test_concurrent_create_retries_share_one_record_and_attachment(live, real_db, with_image):
+    headers = {'Idempotency-Key': 'integration-web-retries'}
+
+    def save(_):
+        payload = ({'files': {'files': ('a.png', b'photo', 'image/png')}, 'data': {'content': '记录'}}
+                   if with_image else {'json': {'content': '记录'}})
+        return live.post('/api/ingest?receipt=true', headers=headers, **payload)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        replies = list(pool.map(save, range(6)))
+    assert sorted(r.status_code for r in replies) == [200] * 5 + [201]
+    assert len({r.json()['document']['id'] for r in replies}) == 1
+    assert real_db.documents.count_documents({}) == 1
+    assert real_db.files.count_documents({}) == int(with_image)
+
+
+def test_sparse_search_filters_before_lookup_and_keeps_revision_order(live, real_db):
+    start = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    docs = [{'_id': str(i), 'rootId': str(i), 'version': 1, 'status': 'active', 'content': '会议',
+             'capturedAt': start, 'revisedAt': start + timedelta(minutes=i), 'pinnedAt': None}
+            for i in range(300)]
+    docs[2]['fileNames'] = ['BlueHarbor.jpg']
+    docs[3]['content'] = '会议 harbor'
+    real_db.documents.insert_many(docs)
+    real_db.document_analysis.insert_one({'_id': '1', 'images': [{'ocrText': 'Harbor'}]})
+    collection = live.app.state.documents.documents
+    params = {'section': 'all', 'view': 'card', 'q': '会议 Harbor', 'limit': 2}
+    with patch.object(collection, 'aggregate', wraps=collection.aggregate) as aggregate:
+        first = live.get('/api/documents', params=params).json()
+    assert [doc['id'] for doc in first['documents']] == ['3', '2']
+    rest = live.get('/api/documents', params=params | {'before': first['nextCursor']}).json()
+    assert [doc['id'] for doc in rest['documents']] == ['1']
+    assert rest['documents'][0]['searchMatches'] == ['Harbor'] and rest['nextCursor'] is None
+    pipeline = aggregate.call_args.args[0]
+    lookup = next(i for i, stage in enumerate(pipeline) if '$lookup' in stage)
+    candidates = list(collection.aggregate(pipeline[:lookup] + [{'$project': {'_id': 1}}]))
+    assert [doc['_id'] for doc in candidates] == ['3', '2', '1']
+    with patch.object(collection, 'aggregate', wraps=collection.aggregate) as frequent:
+        assert live.get('/api/documents', params=params | {'q': '会议'}).status_code == 200
+    assert frequent.call_count == 1
+
+
 def test_upload_ingest_read_roundtrip(live):
     file = upload(live, b'hello world', name='a.txt', mime='text/plain')
     doc = live.post('/api/ingest', json={'content': 'x', 'fileIds': [file['id']]}).json()['document']

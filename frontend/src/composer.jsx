@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { diaryTemplate, todayLabel } from './dates.js';
 import { byteLength, formatBytes, isImageFile } from './format.js';
 import { MAX_TEXT_BYTES } from './composer-draft.js';
@@ -61,7 +61,7 @@ function Camera({ close, draft }) {
   </Modal>;
 }
 
-export function Composer({ draft, active, onCamera }) {
+export const Composer = memo(function Composer({ draft, active, onCamera }) {
   const state = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
   const { setImage } = useWorkspace();
   const [camera, setCamera] = useState(false);
@@ -69,7 +69,7 @@ export function Composer({ draft, active, onCamera }) {
   const input = useRef();
   const editor = useRef();
   const busy = state.saving || !state.ready;
-  const size = byteLength(state.text);
+  const size = useMemo(() => byteLength(state.text), [state.text]);
 
   function toggleCamera(open) {
     setCamera(open);
@@ -155,4 +155,4 @@ export function Composer({ draft, active, onCamera }) {
     }} />
     {camera && <Camera close={() => toggleCamera(false)} draft={draft} />}
   </section>;
-}
+});

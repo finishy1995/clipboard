@@ -13,10 +13,13 @@
 - 输入区可写文字，添加、粘贴或拖入文件，点“存入 Memory”或 Ctrl／⌘＋回车保存。
 - 图片（JPEG、PNG、WebP、HEIC、AVIF，不含 GIF）默认在浏览器里压缩为最长边 1280 px 的 JPEG（质量 0.72），
   压缩会丢失 EXIF（拍摄时间、位置等）；压缩后反而更大或浏览器无法解码时保留原图。每张图片在“移除”左侧有“原图”勾选框，勾选后该图不做处理。
-- 图片走原有的本地存储，按 1 MiB 分片上传，文件分片超时后可重试。启用 OSS 后，网页、PWA 和脚本的新非图片附件直传私有桶，
+- 图片保存在本地。网页只带一张新图片、实际上传大小不超过 1 MiB、正文没有换行时，一次请求提交图片和文字。
+  多行正文保留原始换行，已有上传会话可续传。这些情况及更大的图片走 1 MiB 分片上传，分片超时后可重试。
+  多附件最多同时上传两个文件，单个文件的分片顺序和记录内的附件顺序保持不变。启用 OSS 后，网页、PWA 和脚本的新非图片附件直传私有桶，
   应用用 HEAD 确认上传后只保存路径和元数据。OSS 上传显示进度，重试前先确认对象，未传完的文件从头上传。
 - 草稿（文字、文件、上传进度、幂等 key）保存在浏览器 IndexedDB，刷新页面或 PWA 被系统关闭后会恢复，
   再点保存从服务器已收到的位置续传；超过 20 小时的上传进度会丢弃并重新上传（服务端 24 小时清理）。
+  连续输入只保留排队中最新的草稿快照。上传会话和文件确认后及时保存，提交前写入幂等键，收到服务端的记录和版本 ID 后才清空草稿。
 - 应用默认打开「记录」。桌面从页头切换「回忆｜记录｜目标｜设置」，手机和独立运行的 PWA 使用底部导航。
   浏览器前进和后退可切换页面，搜索、目标周、草稿和答题进度在本次打开期间保留。
 - 「记录」的「日记模板」使用 `frontend/src/dates.js` 中的模板，自动填入日期、星期并定位光标。
@@ -33,7 +36,9 @@
   小时按 24 小时制选择整点。默认从原目标与当前时间中较晚的一方往后推一个单位，可手动改选。
   成功后留在当前周，已加载的周历和日期标记同步更新。延期只调整当前版本的目标时间，保留原文、附件、置顶和版本历史，
   不会改动 Google 日历中的日程。
-- 「回忆」默认只读取置顶，首次切换到「全部」再读取全部记录的首屏。两个视图分别缓存已加载的页和翻页位置。
+- 「回忆」默认只读取置顶，首次切换到「全部」再读取全部记录的首屏。两个视图分别保留翻页位置。
+  普通列表和当前搜索结果在页面内存中各保留最近加载的 6 页，清除搜索可直接恢复已缓存的普通列表。
+  保存、编辑、恢复版本、置顶和手动刷新都会让旧缓存失效。其他设备上的改动可通过页头刷新读取。
   两种视图都按最后修改时间倒序分页（未编辑过的就是记录时间）。搜索覆盖正文、文件名和当前版本的整理结果。
   多个关键词须全部命中，页面会高亮可见的命中词。
 - 「回忆」和「目标」使用相同的卡片，支持复制文字、置顶和编辑。首次编辑生成新版本后即显示「历史版本」。
@@ -93,7 +98,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 - 编辑顺序：插入 `pending` 新版本 → 旧版本改为 `superseded` → 新版本改为 `active`。不依赖事务；进程中途退出留下的
   `pending` 会在启动时和该记录下次编辑前补完。切换的几毫秒内这条记录可能暂时查不到。
 - 列表、搜索、时间线、详情都只查 `status: 'active'`，排序用的 `active_timeline`、`active_captured` 是只含当前版本的部分索引，
-  `active_revised` 支持按修改时间分页。历史版本再多也不影响这些查询。
+  `active_revised` 支持按修改时间分页。历史版本不进入这些索引。
 - 启动时自动给没有版本字段的旧文档补上 `rootId=_id`、`version=1`、`revisedAt=capturedAt`，并删除旧索引
   `timeline_pinned`、`captured_at`。
 
@@ -105,6 +110,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | 方法与路径 | 作用 |
 | --- | --- |
 | `POST /api/ingest` | 记录一条。JSON `{content, fileIds, capturedAt?}` 或 multipart `content` + `files`。OSS 启用后 multipart 只接受图片 |
+| `POST /api/ingest?receipt=true` | 网页保存使用简短回执 `{document: {id, versionId}}`，省去正文和附件回传。首次写入为 201，同一幂等键重放为 200。省略参数仍返回完整记录 |
 | `POST /api/uploads` | 创建上传会话 `{filename, size, mimeType}`，根据配置和文件类型返回本地分片参数或 OSS 签名 |
 | `HEAD /api/uploads/{id}` | 通过 `Upload-Offset` 查询本地分片偏移或 OSS 已确认的字节数 |
 | `PATCH /api/uploads/{id}` | 追加分片，需要 `Upload-Offset` 请求头 |
@@ -116,6 +122,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/documents?section=pinned&order=revised&q=&before=` | 置顶记录，按修改时间倒序分页，返回 `{documents, nextCursor}` |
 | `GET /api/documents?section=latest&q=&limit=20&before=` | 未置顶记录按最后修改时间倒序分页，返回 `{documents, nextCursor}`；把 `nextCursor` 作为 `before` 取下一页，为 `null` 时没有更多 |
 | `GET /api/documents?section=all&q=&limit=20&before=` | 置顶和未置顶一起按修改时间倒序分页，每条额外返回 `analyzed`、`targetTimeAnalyzed` 和 `targetTime`。每页最多 100 条，可继续翻页 |
+| `GET /api/documents?section=all&view=card&q=&limit=20&before=` | 网页卡片省略上述三个整理状态和目标时间字段，保留正文、附件、搜索摘录及分页游标 |
 | `GET /api/documents?section=all&pinned_page=true&q=&limit=20` | 一次读取全部与置顶首屏，额外的 `pinnedPage` 含 `documents` 和 `nextCursor`，可用置顶分页接口续读 |
 | `GET /api/documents/{id}` | 单条记录的当前版本 |
 | `GET /api/documents/{id}/analysis` | 返回当前 `versionId` 和 `analysis`，尚未整理时后者为 `null` |
@@ -175,6 +182,9 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
 记录对外的 `id` 始终是 `rootId`，编辑后不变；每个版本另有 `versionId`、`version`，编辑过的记录带 `editedAt`。
 
 网页的「全部」和「置顶」各用 20 条的 `(revisedAt, _id)` 键集分页。搜索结果有命中的整理字段时，附带 `searchMatches` 摘录。
+「全部」搜索先按当前分页顺序检查最近一批记录。若不足一页，取最长关键词在整理字段中命中的版本 ID，
+与正文和文件名候选合并，再按当前版本逐词核对。候选 ID 超出上限时回到完整关联查询，不截断搜索结果。
+搜索不依赖定时刷新或索引回填。置顶搜索直接在置顶范围内关联整理结果。
 置顶分页使用只包含当前置顶版本的部分索引 `active_pinned_revised`，不带搜索词时无需查询整理结果和目标时间。
 按周接口与按日接口共用 `document_target_times` 上的 `target_value` 索引。月和 ISO 周精确匹配，日、小时和分钟按月内的连续日期范围查询，
 再按版本 ID 关联记录，只返回当前版本。列表和周历查询只取展示、搜索和分页所需字段，服务端不额外缓存周历结果。
@@ -201,7 +211,9 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
   会显示进程内存里的全部故障告警。
 
 错误统一返回 `{"error": "..."}`；数据库不可用返回 503，磁盘写满返回 507，不会返回假成功。
-重试时带同一个 `Idempotency-Key` 只会产生一条记录。
+重试时带同一个 `Idempotency-Key` 只会产生一条记录。纯文字新建直接插入，遇到唯一索引冲突才查询原记录。
+相同键提交不同正文或附件返回 409，multipart 重放还会核对文件名、类型、内容摘要和顺序。
+启动时清理过期上传，之后创建会话时最多每分钟扫描一次。每次读写仍单独校验会话是否过期。
 
 ## Dot 整理
 
@@ -501,7 +513,7 @@ TEST_MONGO_URI="$ISOLATED_TEST_MONGO_URI" .venv/bin/pytest -m integration tests/
 ```sh
 npm --prefix frontend ci
 npm --prefix frontend run build
-node --test tests/goal_time_test.cjs  # 延期日期换算和周历缓存
+node --test tests/goal_time_test.cjs tests/composer_draft_test.cjs  # 周历、草稿和保存重试
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/pytest                    # 单元测试，mongomock，无需数据库
 .venv/bin/pytest --cov              # 覆盖率
@@ -540,7 +552,7 @@ BASE_URL=http://127.0.0.1:18349 MEMORY_SMOKE_FIXTURE_DIR=/path/to/fixture \
 ```
 
 脚本使用 Chrome（可用 `PLAYWRIGHT_CHANNEL` 指定）和全新的浏览器上下文，覆盖四页导航与前进后退、后台任务折叠和设置、日历时间展示、搜索、置顶、编辑、历史、
-本地多附件与压缩、虚拟摄像头、断点续传、题目上下文和分页、键盘、周历跳转、目标延期、离线启动和旧版草稿升级。
+单图回执丢失后的重放、并行上传中断和恢复、压缩、虚拟摄像头、断点续传、题目上下文和分页、键盘、周历跳转、目标延期、离线启动和旧版草稿升级。
 可设置 `SCREENSHOT_DIR` 保存截图。视口覆盖 320、393、432 px 及桌面。真机 Safari 和 Android 的安装、触控和安全区需要另行验收。
 还可新建一个临时目录，用 `--oss` 启动 fixture，并给浏览器命令加 `MEMORY_SMOKE_OSS_ONLY=1`。它通过模拟附件桶
 验证浏览器直传、确认请求中断后的恢复和下载。

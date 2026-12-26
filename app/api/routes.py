@@ -9,7 +9,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.datastructures import UploadFile
 
-from ..core import ApiError, check_idempotency_key, require
+from ..core import ApiError, require
 from .deps import require_analysis_token, require_assistant, require_reader, require_token
 
 router = APIRouter(prefix='/api', dependencies=[Depends(require_token)])
@@ -77,8 +77,18 @@ async def calendar_configure(request: Request):
 
 # ===== 记录 =====
 
+def _write_response(state, write, *args, receipt: bool = False, **kwargs) -> JSONResponse:
+    # Keep the write, any attachment reads and JSON encoding in the same worker.
+    doc, created = write(*args, **kwargs)
+    if receipt:
+        result = {'id': doc['rootId'], 'versionId': doc['_id']}
+    else:
+        result = state.documents.public([doc])[0]
+    return JSONResponse({'document': result}, status_code=201 if created else 200)
+
+
 @router.post('/ingest', summary='记录一条：文字和/或文件', status_code=201)
-async def ingest(request: Request):
+async def ingest(request: Request, receipt: bool = False):
     state = request.app.state
     key = request.headers.get('idempotency-key')
     content_type = request.headers.get('content-type', '')
@@ -92,20 +102,18 @@ async def ingest(request: Request):
             content = form.get('content')
             require(content is None or isinstance(content, str), 'content 必须是文本字段')
             uploads = [f for f in form.getlist('files') if isinstance(f, UploadFile)]
-            require(len(uploads) <= settings.max_files_per_entry,
-                    f'每条记录最多 {settings.max_files_per_entry} 个文件', 413)
-            doc, created = await run_in_threadpool(
-                _ingest_multipart, state, content, uploads, form.get('capturedAt'), key)
+            return await run_in_threadpool(
+                _write_response, state, state.ingest.ingest, content, [],
+                parts=[(f.file, f.filename, f.content_type) for f in uploads],
+                captured_at=form.get('capturedAt'), key=key, receipt=receipt,
+                channel=_channel(request, {}), kind=_kind(request))
         finally:
             await form.close()
-    else:
-        payload = await read_json(request)
-        doc, created = await run_in_threadpool(
-            state.ingest.ingest, payload.get('content'), payload.get('fileIds'),
-            captured_at=payload.get('capturedAt'), key=key,
-            channel=_channel(request, payload), kind=_kind(request))
-    body = {'document': state.documents.public([doc])[0]}
-    return JSONResponse(body, status_code=201 if created else 200)
+    payload = await read_json(request)
+    return await run_in_threadpool(
+        _write_response, state, state.ingest.ingest, payload.get('content'), payload.get('fileIds'),
+        captured_at=payload.get('capturedAt'), key=key, receipt=receipt,
+        channel=_channel(request, payload), kind=_kind(request))
 
 
 def _channel(request: Request, payload: dict) -> str:
@@ -115,17 +123,6 @@ def _channel(request: Request, payload: dict) -> str:
 
 def _kind(request: Request) -> str:
     return 'manual' if request.headers.get('x-memory-client') == 'web' else 'api'
-
-
-def _ingest_multipart(state, content, uploads, captured_at, key):
-    service = state.ingest
-    key = check_idempotency_key(key)
-    for upload in uploads:
-        state.uploads.check_multipart(upload.filename, upload.content_type)
-    if (found := service.existing(key)) is not None:
-        return found, False
-    file_ids = [service.store_stream(f.file, f.filename, f.content_type) for f in uploads]
-    return service.ingest(content, file_ids, captured_at=captured_at, key=key, channel='api', kind='api')
 
 
 # ===== 分片上传 =====
@@ -182,10 +179,12 @@ def cancel_upload(upload_id: str, request: Request):
 
 @reader_router.get('/documents', summary='记录列表与搜索')
 def list_documents(request: Request, q: str = '', limit: int | None = None,
-                   section: str = '', before: str | None = None, order: str = '', pinned_page: bool = False):
+                   section: str = '', before: str | None = None, order: str = '', pinned_page: bool = False,
+                   view: str = ''):
     # The service already converts dates and attachments to JSON values. Serialize large
     # pages in the worker thread without another recursive conversion on the event loop.
     documents = request.app.state.documents
+    require(view in ('', 'card'), 'view 只能是 card 或留空')
     if section == 'pinned':
         if order == 'revised':
             page = documents.latest_page(q, limit, before, pinned_only=True)
@@ -194,7 +193,7 @@ def list_documents(request: Request, q: str = '', limit: int | None = None,
     elif section == 'latest':
         page = documents.latest_page(q, limit, before)
     elif section == 'all':
-        page = documents.latest_page(q, limit, before, include_pinned=True)
+        page = documents.latest_page(q, limit, before, include_pinned=True, include_status=view != 'card')
         if pinned_page and not before:
             page['pinnedPage'] = documents.latest_page(q, limit, pinned_only=True)
     else:
@@ -205,7 +204,7 @@ def list_documents(request: Request, q: str = '', limit: int | None = None,
 
 @reader_router.get('/documents/{doc_id}', summary='单条记录')
 def get_document(doc_id: str, request: Request):
-    return {'document': request.app.state.documents.get(doc_id)}
+    return JSONResponse({'document': request.app.state.documents.get(doc_id)})
 
 
 @reader_router.get('/target-timeline', summary='按目标时间查看某一天的记录')
@@ -315,17 +314,16 @@ def assistant_profile(request: Request, before: str | None = None):
 
 @router.get('/documents/{doc_id}/versions', summary='历史版本，最新在前')
 def list_versions(doc_id: str, request: Request):
-    return {'versions': request.app.state.documents.versions(doc_id)}
+    return JSONResponse({'versions': request.app.state.documents.versions(doc_id)})
 
 
 @router.post('/documents/{doc_id}/versions', summary='编辑：用新文字生成新版本，旧版本保留', status_code=201)
 async def revise_document(doc_id: str, request: Request):
     state = request.app.state
     payload = await read_json(request)
-    doc, created = await run_in_threadpool(
-        state.ingest.revise, doc_id, payload.get('content'), payload.get('baseVersionId'),
+    return await run_in_threadpool(
+        _write_response, state, state.ingest.revise, doc_id, payload.get('content'), payload.get('baseVersionId'),
         key=request.headers.get('idempotency-key'), channel=_channel(request, payload), kind=_kind(request))
-    return JSONResponse({'document': state.documents.public([doc])[0]}, status_code=201 if created else 200)
 
 
 @router.post('/documents/{doc_id}/versions/{version_id}/restore', summary='回滚：用旧版本的文字生成新版本',
@@ -333,10 +331,9 @@ async def revise_document(doc_id: str, request: Request):
 async def restore_version(doc_id: str, version_id: str, request: Request):
     state = request.app.state
     payload = await read_json(request)
-    doc, created = await run_in_threadpool(
-        state.ingest.restore, doc_id, version_id, payload.get('baseVersionId'),
+    return await run_in_threadpool(
+        _write_response, state, state.ingest.restore, doc_id, version_id, payload.get('baseVersionId'),
         key=request.headers.get('idempotency-key'), channel=_channel(request, payload), kind=_kind(request))
-    return JSONResponse({'document': state.documents.public([doc])[0]}, status_code=201 if created else 200)
 
 
 @router.patch('/documents/{doc_id}/pin', summary='置顶或取消置顶')
@@ -348,7 +345,7 @@ async def pin_document(doc_id: str, request: Request):
 
 @router.get('/timeline', summary='某一天的记录')
 def timeline(request: Request, date: str):
-    return {'documents': request.app.state.documents.timeline(date)}
+    return JSONResponse({'documents': request.app.state.documents.timeline(date)})
 
 
 @router.get('/status', summary='系统状态与告警（数据库、文件存储、异地备份）')

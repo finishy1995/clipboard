@@ -2,10 +2,11 @@ import { api, request } from './api.js';
 import { draftStore } from './draft.js';
 import { byteLength, PREVIEW_TYPES, randomKey } from './format.js';
 import { compressImage } from './images.js';
-import { fileOf, uploadFile } from './uploads.js';
+import { fileOf, uploadFiles } from './uploads.js';
 
 export const MAX_TEXT_BYTES = 200 * 1024;
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
+const INLINE_IMAGE_BYTES = 1024 * 1024;
 const MAX_FILES = 20;
 const DRAFT_UPLOAD_MAX_AGE_MS = 20 * 60 * 60 * 1000;
 const COMPRESSIBLE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif', 'image/avif']);
@@ -23,11 +24,24 @@ function asFile(blob, name, type) {
   return blob instanceof File ? blob : new File([blob], name, { type });
 }
 
+function singleImage(text, files) {
+  // FormData normalizes line endings. Keep multiline text and existing sessions
+  // on the JSON path, and reserve single-request uploads for one small image.
+  if (files.length !== 1 || files[0].uploadId || files[0].fileId || /[\r\n]/.test(text)) return null;
+  const file = fileOf(files[0]);
+  if (!file.type.startsWith('image/') || file.size > INLINE_IMAGE_BYTES) return null;
+  const body = new FormData();
+  body.append('content', text);
+  body.append('files', file);
+  return body;
+}
+
 export function createComposerDraft(notify, onSave) {
   let state = { ready: false, text: '', files: [], saving: false, label: '记录' };
   let pendingSave = null;
   let retryWhenOnline = false;
   let writes = Promise.resolve();
+  let queuedMeta = null;
   let compression = Promise.resolve();
   let warned = false;
   const listeners = new Set();
@@ -38,6 +52,8 @@ export function createComposerDraft(notify, onSave) {
   }
 
   function queue(write) {
+    // Never move a metadata snapshot across a blob write, removal or clear.
+    queuedMeta = null;
     writes = writes.then(write).catch(() => {
       if (!warned) notify('无法在此设备保存草稿，刷新前请先提交', true);
       warned = true;
@@ -50,11 +66,23 @@ export function createComposerDraft(notify, onSave) {
       text: state.text, pendingSave,
       files: state.files.map(item => ({
         key: item.key, name: item.source.name, type: item.source.type, variant: item.variant,
+        compressedName: item.compressed?.name,
         compressible: item.compressible, original: item.original, uploadId: item.uploadId,
         fileId: item.fileId, chunkSize: item.chunkSize, sent: item.sent, uploadCreatedAt: item.uploadCreatedAt,
       })),
     };
-    return queue(() => draftStore.put('meta', meta));
+    // While IndexedDB is busy only the newest consecutive snapshot needs to run.
+    if (queuedMeta) {
+      queuedMeta.value = meta;
+      return writes;
+    }
+    const snapshot = { value: meta };
+    queue(() => {
+      if (queuedMeta === snapshot) queuedMeta = null;
+      return draftStore.put('meta', snapshot.value);
+    });
+    queuedMeta = snapshot;
+    return writes;
   }
 
   function persistFile(item) {
@@ -80,11 +108,14 @@ export function createComposerDraft(notify, onSave) {
       const meta = await draftStore.get('meta');
       if (!meta) return;
       const files = [];
-      for (const saved of (meta.files || []).slice(0, MAX_FILES)) {
-        const blobs = await draftStore.get(`file:${saved.key}`);
+      const savedFiles = (meta.files || []).slice(0, MAX_FILES);
+      const stored = await Promise.all(savedFiles.map(saved => draftStore.get(`file:${saved.key}`)));
+      for (const [index, saved] of savedFiles.entries()) {
+        const blobs = stored[index];
         if (!blobs?.source) continue;
         const fresh = saved.uploadCreatedAt && Date.now() - saved.uploadCreatedAt < DRAFT_UPLOAD_MAX_AGE_MS;
-        const compressed = blobs.compressed ? asFile(blobs.compressed, saved.name, 'image/jpeg') : blobs.compressed;
+        const compressed = blobs.compressed
+          ? asFile(blobs.compressed, saved.compressedName || saved.name, 'image/jpeg') : blobs.compressed;
         files.push(draftFile(asFile(blobs.source, saved.name, saved.type), {
           key: saved.key, compressed, compressible: Boolean(saved.compressible), original: Boolean(saved.original),
           variant: saved.variant === 'compressed' && !compressed ? null : saved.variant,
@@ -168,39 +199,52 @@ export function createComposerDraft(notify, onSave) {
       return false;
     }
     retryWhenOnline = false;
-    update({ saving: true, label: files.some(item => !item.variant) ? '正在压缩图片…' : '正在保存…' });
+    const compressing = files.some(item =>
+      item.compressible && !item.original && !item.variant && item.compressed === undefined);
+    update({ saving: true, label: compressing ? '正在压缩图片…' : files.length ? '正在上传…' : '正在保存…' });
     try {
       for (const item of files) {
         if (item.variant) continue;
         if (!item.original) await compress(item);
         item.variant = !item.original && item.compressed ? 'compressed' : 'source';
       }
-      await persistMeta();
-      const total = files.reduce((sum, item) => sum + fileOf(item).size, 0) || 1;
-      for (const item of files) {
-        if (item.fileId) continue;
-        await uploadFile(item, sent => {
+      const body = singleImage(text, files);
+      if (body) update({ label: '正在上传…' });
+      if (files.length && !body) {
+        const total = files.reduce((sum, item) => sum + fileOf(item).size, 0) || 1;
+        let lastSnapshot = 0;
+        await uploadFiles(files, (item, sent, checkpoint) => {
           item.sent = sent;
           const done = files.reduce((sum, file) => sum + (file.fileId ? fileOf(file).size : file.sent), 0);
           update({ label: `正在上传 ${Math.min(100, Math.round(done / total * 100))}%` });
+          // Resume always reads the server offset. Persist session IDs and completion
+          // immediately, without writing the whole draft on every progress event.
+          if (!checkpoint && Date.now() - lastSnapshot < 500) return;
+          lastSnapshot = Date.now();
           return persistMeta();
         });
       }
       const fileIds = files.map(item => item.fileId);
-      const signature = JSON.stringify([text, fileIds]);
+      const signature = body ? JSON.stringify([text, 'image', files[0].key, files[0].variant])
+        : JSON.stringify([text, fileIds]);
       // A retried request with a lost response must reuse the same key.
       if (pendingSave?.signature !== signature) pendingSave = { signature, key: randomKey() };
       await persistMeta();
-      update({ label: '正在保存…' });
-      await api('/api/ingest', {
-        method: 'POST', headers: { 'Idempotency-Key': pendingSave.key }, json: { content: text, fileIds },
+      if (files.length && !body) update({ label: '正在保存…' });
+      const { document } = await api('/api/ingest?receipt=true', {
+        method: 'POST', headers: { 'Idempotency-Key': pendingSave.key },
+        ...(body ? { body } : { json: { content: text, fileIds } }),
       });
+      if (!document?.id || !document.versionId) {
+        notify('未收到保存确认，草稿已保留，请重试', true);
+        return false;
+      }
       pendingSave = null;
       for (const item of files) if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       await queue(() => draftStore.clear());
       update({ text: '', files: [] });
       onSave();
-      notify(fileIds.length ? `已存入 Memory（${fileIds.length} 个文件）` : '记忆已存入 Memory');
+      notify(files.length ? `已存入 Memory（${files.length} 个文件）` : '记忆已存入 Memory');
       return true;
     } catch (error) {
       if (error.data?.code === 'attachment_expired') {

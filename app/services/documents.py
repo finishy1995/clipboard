@@ -22,22 +22,25 @@ SORT = [('pinnedAt', DESCENDING), ('revisedAt', DESCENDING), ('_id', DESCENDING)
 LATEST_SORT = [('revisedAt', DESCENDING), ('_id', DESCENDING)]
 PAGE_SIZE = 20
 PINNED_LIMIT = 500
-SEARCH_FIELDS = ('content', 'fileNames', '_analysis.tags', '_analysis.aliases', '_analysis.description',
-                 '_analysis.images.ocrText', '_analysis.images.description')
+ANALYSIS_FIELDS = ('tags', 'aliases', 'description', 'images.ocrText', 'images.description')
+SEARCH_FIELDS = ('content', 'fileNames', *(f'_analysis.{field}' for field in ANALYSIS_FIELDS))
+SEARCH_WINDOW = 96
+MAX_ANALYSIS_IDS = 128
 TARGET_ORDER = {'month': 0, 'week': 1, 'day': 2, 'hour': 3, 'minute': 3}
 # Skip internal fields and duplicate file names when reading lists and calendars.
 PUBLIC_FIELDS = {'_id': 1, 'rootId': 1, 'version': 1, 'content': 1, 'fileIds': 1, 'capturedAt': 1,
                  'createdAt': 1, 'pinnedAt': 1, 'source.kind': 1, 'source.channel': 1}
 PAGE_FIELDS = PUBLIC_FIELDS | {'revisedAt': 1}
+SEARCH_PROJECTION = PAGE_FIELDS | {f'_analysis.{field}': 1 for field in ANALYSIS_FIELDS}
 FILE_FIELDS = {'originalName': 1, 'mimeType': 1, 'size': 1, 'sha256': 1, 'storageTier': 1}
 
 
-def analysis_matches(analysis: dict, query: str) -> list[str]:
+def analysis_matches(analysis: dict, words: list[str]) -> list[str]:
     fields = [*analysis.get('tags', []), *analysis.get('aliases', []), analysis.get('description', '')]
     for image in analysis.get('images', []):
         fields.extend((image.get('ocrText', ''), image.get('description', '')))
     excerpts = {}
-    for term in query.split():
+    for term in words:
         pattern = re.compile(re.escape(term), re.IGNORECASE)
         for field in fields:
             if field and (match := pattern.search(field)):
@@ -66,7 +69,7 @@ class DocumentService:
         self.target_times = db.document_target_times
 
     def public(self, docs: list[dict]) -> list[dict]:
-        ids = [fid for d in docs for fid in d.get('fileIds', [])]
+        ids = list(dict.fromkeys(fid for d in docs for fid in d.get('fileIds', [])))
         files = {f['_id']: f for f in self.files.find({'_id': {'$in': ids}}, FILE_FIELDS)} if ids else {}
         zone = ZoneInfo(self.settings.timezone)
         result = []
@@ -91,7 +94,7 @@ class DocumentService:
         return result
 
     def _active(self, doc_id: str) -> dict:
-        doc = self.documents.find_one({'rootId': doc_id, 'status': 'active'})
+        doc = self.documents.find_one({'rootId': doc_id, 'status': 'active'}, PUBLIC_FIELDS)
         require(doc is not None, '这条记录不存在', 404)
         return doc
 
@@ -100,7 +103,8 @@ class DocumentService:
 
     def versions(self, doc_id: str) -> list[dict]:
         """Every version of a record, newest first. Superseded versions are only ever exposed here."""
-        docs = list(self.documents.find({'rootId': doc_id, 'status': {'$in': ['active', 'superseded']}})
+        fields = PUBLIC_FIELDS | {'status': 1, 'restoredFromVersionId': 1}
+        docs = list(self.documents.find({'rootId': doc_id, 'status': {'$in': ['active', 'superseded']}}, fields)
                     .sort('version', DESCENDING))
         require(docs, '这条记录不存在', 404)
         numbers = {d['_id']: d.get('version') for d in docs}
@@ -110,51 +114,82 @@ class DocumentService:
                                   'restoredFromVersion': numbers.get(doc.get('restoredFromVersionId'))})
         return result
 
-    def _find(self, query: str, filters: list[dict], sort: list[tuple[str, int]], limit: int) -> list[dict]:
+    def _find(self, query: str, filters: list[dict], sort: list[tuple[str, int]], limit: int,
+              *, pinned_only: bool = False) -> list[dict]:
         query = query.strip()
         require(len(query) <= 200, '搜索关键词不能超过 200 个字符')
         active = {'$and': [{'status': 'active'}, *filters]}
         if not query:
             return list(self.documents.find(active, PAGE_FIELDS).sort(sort).limit(limit))
 
-        terms = []
-        for term in query.split():
-            regex = {'$regex': re.escape(term), '$options': 'i'}
-            terms.append({'$or': [{field: regex} for field in SEARCH_FIELDS]})
-        pipeline = [
-            {'$match': active},
-            {'$sort': dict(sort)},
+        words = list(dict.fromkeys(query.split()))
+        patterns = {word: {'$regex': re.escape(word), '$options': 'i'} for word in words}
+        terms = [{'$or': [{field: pattern} for field in SEARCH_FIELDS]} for pattern in patterns.values()]
+        match = [
             {'$lookup': {'from': self.analysis.name, 'localField': '_id',
                          'foreignField': '_id', 'as': '_analysis'}},
             {'$match': {'$and': terms}},
-            {'$project': PAGE_FIELDS | {'_analysis': 1}},
+            {'$project': SEARCH_PROJECTION},
         ]
-        docs = []
-        for doc in self.documents.aggregate(pipeline, batchSize=limit):
-            analysis = doc.pop('_analysis')
-            # Legacy calendar text can match hidden metadata. Filter before counting a page.
-            if doc.get('source', {}).get('kind') == 'google_calendar':
-                visible = document_content(doc).casefold()
-                if not all(term.casefold() in visible or (analysis and analysis_matches(analysis[0], term))
-                           for term in query.split()):
-                    continue
-            elif analysis:
-                doc['searchMatches'] = analysis_matches(analysis[0], query)
-            docs.append(doc)
+        ordered = [{'$match': active}, {'$sort': dict(sort)}]
+        if not pinned_only:
+            # Common terms can fill the page directly from the ordered index. A rare
+            # term should not force a lookup on every single version in the library.
+            recent = ordered + [{'$limit': max(SEARCH_WINDOW, limit)}] + match
+            docs = self._search_page(recent, words, limit, probe=True)
             if len(docs) == limit:
-                break
+                return docs
+
+            # Every hit must contain the longest term somewhere. Bound the ID list
+            # and fall back to the full join if the analysis alone is too broad.
+            pattern = patterns[max(words, key=len)]
+            meta = {'$or': [{field: pattern} for field in ANALYSIS_FIELDS]}
+            ids = [row['_id'] for row in self.analysis.find(meta, {'_id': 1}, limit=MAX_ANALYSIS_IDS + 1,
+                                                            batch_size=MAX_ANALYSIS_IDS + 1)]
+            if len(ids) <= MAX_ANALYSIS_IDS:
+                candidates = [{'content': pattern}, {'fileNames': pattern}]
+                if ids:
+                    candidates.append({'_id': {'$in': ids}})
+                ordered = [{'$match': active | {'$or': candidates}}, {'$sort': dict(sort)}]
+        # Re-evaluate the entire requested range, including the probe, for a single
+        # consistent ordering. Always check every term against the joined version.
+        return self._search_page(ordered + match, words, limit)
+
+    def _search_page(self, pipeline: list[dict], words: list[str], limit: int, *, probe: bool = False) -> list[dict]:
+        docs = []
+        # Let MongoDB exhaust the bounded probe in the first batch, avoiding a
+        # second round trip to close its cursor. The full search must allow for
+        # hidden calendar matches and can continue fetching until the page fills.
+        if probe:
+            pipeline = pipeline + [{'$limit': limit}]
+        batch_size = limit + 1 if probe else limit
+        with self.documents.aggregate(pipeline, batchSize=batch_size) as rows:
+            for doc in rows:
+                analysis = doc.pop('_analysis')
+                doc['analyzed'] = bool(analysis)
+                # Legacy calendar text can match hidden metadata. Filter before counting a page.
+                if doc.get('source', {}).get('kind') == 'google_calendar':
+                    visible = document_content(doc).casefold()
+                    if not all(term.casefold() in visible or (analysis and analysis_matches(analysis[0], [term]))
+                               for term in words):
+                        continue
+                elif analysis:
+                    doc['searchMatches'] = analysis_matches(analysis[0], words)
+                docs.append(doc)
+                if len(docs) == limit:
+                    break
         return docs
 
     def list(self, query: str = '', limit: int | None = None) -> list[dict]:
-        limit = abs(min(limit or self.settings.list_limit, 500))
+        limit = min(abs(limit or self.settings.list_limit), 500)
         return self.public(self._find(query, [], SORT, limit))
 
     def pinned_list(self, query: str = '') -> list[dict]:
         return self.public(self._find(query, [{'pinnedAt': {'$type': 'date'}}],
-                                      [('pinnedAt', DESCENDING), ('_id', DESCENDING)], PINNED_LIMIT))
+                                      [('pinnedAt', DESCENDING), ('_id', DESCENDING)], PINNED_LIMIT, pinned_only=True))
 
     def latest_page(self, query: str = '', limit: int | None = None, before: str | None = None,
-                    *, include_pinned: bool = False, pinned_only: bool = False) -> dict:
+                    *, include_pinned: bool = False, pinned_only: bool = False, include_status: bool = True) -> dict:
         """Keyset pagination by revision time."""
         limit = min(limit or PAGE_SIZE, 100)
         require(limit > 0, '每页条数必须大于 0')
@@ -163,15 +198,19 @@ class DocumentService:
             revised, doc_id = parse_cursor(before)
             filters.append({'$or': [{'revisedAt': {'$lt': revised}},
                                     {'revisedAt': revised, '_id': {'$lt': doc_id}}]})
-        docs = self._find(query, filters, LATEST_SORT, limit + 1)
+        docs = self._find(query, filters, LATEST_SORT, limit + 1, pinned_only=pinned_only)
         has_next = len(docs) > limit
         docs = docs[:limit]
         cursor = f"{iso(docs[-1]['revisedAt'])}|{docs[-1]['_id']}" if has_next else None
         result = self.public(docs)
-        if include_pinned and result:
+        if include_pinned and include_status and result:
             version_ids = [item['versionId'] for item in result]
-            analyzed = {row['_id'] for row in self.analysis.find({'_id': {'$in': version_ids}}, {'_id': 1})}
-            targets = {row['_id']: row['targetTime'] for row in self.target_times.find({'_id': {'$in': version_ids}})}
+            if query.strip():
+                analyzed = {doc['_id'] for doc in docs if doc['analyzed']}
+            else:
+                analyzed = {row['_id'] for row in self.analysis.find({'_id': {'$in': version_ids}}, {'_id': 1})}
+            targets = {row['_id']: row['targetTime'] for row in self.target_times.find(
+                {'_id': {'$in': version_ids}}, {'targetTime': 1})}
             for item in result:
                 version_id = item['versionId']
                 item['analyzed'] = version_id in analyzed
@@ -190,7 +229,7 @@ class DocumentService:
         zone = ZoneInfo(self.settings.timezone)
         start = datetime.combine(parsed, time.min, zone)
         end = start + timedelta(days=1)
-        docs = self.documents.find({'status': 'active', 'capturedAt': {'$gte': start, '$lt': end}})
+        docs = self.documents.find({'status': 'active', 'capturedAt': {'$gte': start, '$lt': end}}, PUBLIC_FIELDS)
         return self.public(list(docs.sort([('capturedAt', DESCENDING), ('_id', DESCENDING)])))
 
     def _target_date(self, day: str | None) -> tuple[date, date]:
@@ -253,6 +292,6 @@ class DocumentService:
         doc = self.documents.find_one_and_update(
             {'_id': current['_id'], 'status': 'active'},
             {'$set': {'pinnedAt': utcnow() if pinned else None, 'updatedAt': utcnow()}},
-            return_document=ReturnDocument.AFTER)
+            projection=PUBLIC_FIELDS, return_document=ReturnDocument.AFTER)
         require(doc is not None, '这条记忆已在别处修改，请刷新后重试', 409)
         return self.public([doc])[0]

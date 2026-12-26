@@ -22,6 +22,51 @@ def test_text_only(client, state):
     assert stored['derived']['understandingStatus'] == 'disabled'
 
 
+def test_new_text_needs_only_insert_and_receipt_does_not_echo_content(client, state, monkeypatch):
+    def unexpected(*args, **kwargs):
+        raise AssertionError('首次纯文字写入不应预读幂等键或访问文件')
+
+    headers = {'Idempotency-Key': 'web-test-receipt'}
+    body = {'content': '正文' * 10000}
+    with monkeypatch.context() as patch:
+        patch.setattr(state.ingest, 'existing', unexpected)
+        patch.setattr(state.db.files, 'find', unexpected)
+        patch.setattr(state.db.files, 'update_many', unexpected)
+        patch.setattr(state.documents, 'public', unexpected)
+        created = client.post('/api/ingest?receipt=true', json=body, headers=headers)
+    assert created.status_code == 201
+    doc_id = created.json()['document']['id']
+    assert created.json() == {'document': {'id': doc_id, 'versionId': doc_id}}
+    assert client.get(f'/api/documents/{doc_id}').json()['document']['content'] == body['content']
+    replay = client.post('/api/ingest?receipt=true', json=body, headers=headers)
+    assert replay.status_code == 200 and replay.json() == created.json()
+    assert ingest(client, headers, content='另一条').status_code == 409
+    assert state.db.documents.count_documents({}) == 1
+
+
+def test_text_insert_response_lost_replays_original_and_rejects_edit_key(client, state, monkeypatch):
+    original = state.ingest.documents.insert_one
+
+    def lost_response(doc):
+        original(doc)
+        raise ServerSelectionTimeoutError('response lost')
+
+    headers = {'Idempotency-Key': 'web-lost-response'}
+    with monkeypatch.context() as patch:
+        patch.setattr(state.ingest.documents, 'insert_one', lost_response)
+        assert ingest(client, headers, content='原文').status_code == 503
+    replay = ingest(client, headers, content='原文')
+    assert replay.status_code == 200 and state.db.documents.count_documents({}) == 1
+    root = replay.json()['document']['id']
+    edit_key = {'Idempotency-Key': 'edit-cross-operation'}
+    edit = client.post(f'/api/documents/{root}/versions', headers=edit_key,
+                       json={'baseVersionId': root, 'content': '新版本'})
+    assert edit.status_code == 201
+    assert ingest(client, edit_key, content='新版本').status_code == 409
+    assert ingest(client, headers, content='原文').status_code == 200
+    assert state.db.documents.count_documents({'status': 'active'}) == 1
+
+
 def test_files_only(client, state):
     file = upload(client, b'pdf-bytes', name='a.pdf', mime='application/pdf')
     doc = ingest(client, fileIds=[file['id']]).json()['document']
@@ -170,6 +215,45 @@ def test_multipart_idempotent(client, state):
     second = client.post('/api/ingest', data={'content': 'x'}, files={'files': ('a', b'1')}, headers=headers)
     assert (first.status_code, second.status_code) == (201, 200)
     assert state.db.files.count_documents({}) == 1
+
+
+def test_multipart_replay_checks_order_and_accepts_identical_attachments(client, state):
+    headers = {'Idempotency-Key': 'multipart-order-check'}
+    one = ('files', ('one.png', b'a', 'image/png'))
+    two = ('files', ('two.png', b'b', 'image/png'))
+    first = client.post('/api/ingest', files=[one, two, one], headers=headers)
+    replay = client.post('/api/ingest', files=[one, two, one], headers=headers)
+    assert first.status_code == 201 and replay.status_code == 200 and first.json() == replay.json()
+    assert client.post('/api/ingest', files=[one, one, two], headers=headers).status_code == 409
+    assert state.db.files.count_documents({}) == 3
+
+
+def test_multipart_reuses_claim_after_failure_and_checks_retried_image(client, state, monkeypatch):
+    headers = {'Idempotency-Key': 'web-photo-retry', 'X-Memory-Client': 'web'}
+
+    def send(content='一张图', data=b'picture', name='photo.png'):
+        return client.post('/api/ingest?receipt=true', data={'content': content},
+                           files={'files': (name, data, 'image/png')}, headers=headers)
+
+    def fail(doc):
+        raise ServerSelectionTimeoutError('not committed')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state.ingest.documents, 'insert_one', fail)
+        assert send().status_code == 503
+    file_id = state.db.files.find_one()['_id']
+    saved = send()
+    assert saved.status_code == 201
+    replay = send()
+    assert replay.status_code == 200 and replay.json() == saved.json()
+    assert send(content='改了说明').status_code == 409
+    assert send(data=b'changed').status_code == 409
+    assert send(name='other.png').status_code == 409
+    assert state.db.files.count_documents({}) == state.db.documents.count_documents({}) == 1
+    doc = client.get('/api/documents/' + saved.json()['document']['id']).json()['document']
+    assert doc['source'] == {'kind': 'manual', 'channel': 'web'}
+    assert doc['files'][0]['id'] == file_id and doc['content'] == '一张图'
+    assert client.get(f'/api/files/{file_id}/content').content == b'picture'
 
 
 def test_web_client_marks_source(client, state):

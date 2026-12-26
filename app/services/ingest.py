@@ -5,6 +5,8 @@ Versions are append-only: an edit inserts a new version and only flips the old o
 from __future__ import annotations
 
 import hashlib
+import threading
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import BinaryIO
 
@@ -16,6 +18,9 @@ from ..core import ApiError, check_idempotency_key, new_id, require, utcnow
 from ..filestore import FileStore
 from .google_calendar import document_content
 from .uploads import UploadService, attachment_mime_type, clean_filename
+
+MultipartFile = tuple[BinaryIO, str | None, str | None]
+
 
 def _doc_id_for(key: str | None) -> str:
     # Deterministic per key, so a retry after an ambiguous failure claims the same files.
@@ -46,47 +51,75 @@ class IngestService:
     def __init__(self, db: Database, store: FileStore, uploads: UploadService, settings: Settings):
         self.documents, self.files = db.documents, db.files
         self.store, self.uploads, self.settings = store, uploads, settings
+        # Bound lock memory and serialize retries before allocating or claiming attachments.
+        self._create_locks = [threading.Lock() for _ in range(64)]
 
     def existing(self, key: str | None) -> dict | None:
         return self.documents.find_one({'source.clientRequestId': key}) if key else None
 
-    def ingest(self, content: object, file_ids: object, *, captured_at: object = None,
+    def ingest(self, content: object, file_ids: object, *, parts: list[MultipartFile] | None = None,
+               captured_at: object = None,
                key: str | None = None, channel: str = 'api', kind: str = 'api') -> tuple[dict, bool]:
         """Returns (document, created)."""
         content = self._check_content(content)
         file_ids = [] if file_ids is None else file_ids
         require(isinstance(file_ids, list) and all(isinstance(i, str) for i in file_ids), 'fileIds 必须是字符串列表')
         require(len(set(file_ids)) == len(file_ids), 'fileIds 不能重复')
-        require(len(file_ids) <= self.settings.max_files_per_entry,
+        require(not (file_ids and parts), '不能同时提交文件和 fileIds')
+        require(len(parts or file_ids) <= self.settings.max_files_per_entry,
                 f'每条记录最多 {self.settings.max_files_per_entry} 个文件', 413)
-        require(content.strip() or file_ids, '文字和文件不能同时为空')
+        require(content.strip() or file_ids or parts, '文字和文件不能同时为空')
         captured = parse_captured_at(captured_at)
         key = check_idempotency_key(key)
+        for _, name, mime in parts or []:
+            self.uploads.check_multipart(name, mime)
+        lock = self._create_locks[hash(key) % len(self._create_locks)] if key else nullcontext()
+        with lock:
+            # Text has no side effects before insert. Rely on the unique indexes
+            # and read the original only if MongoDB reports a duplicate.
+            found = self.existing(key) if file_ids or parts else None
+            if parts:
+                file_ids = self._multipart_ids(parts, key, found)
+            if found:
+                return self._replay_ingest(found, content, file_ids), False
+            return self._create(content, file_ids, captured, key, channel, kind)
 
-        if (found := self.existing(key)) is not None:
-            require(found.get('content') == content and found.get('fileIds') == file_ids,
-                    '该 Idempotency-Key 已用于不同的内容', 409)
-            return found, False
+    def _multipart_ids(self, parts: list[MultipartFile], key: str | None, found: dict | None) -> list[str]:
+        # An ambiguous insert failure may have left claimed files but no document.
+        claimed = []
+        if key:
+            doc_id = found['_id'] if found else _doc_id_for(key)
+            claimed = list(self.files.find({'docId': doc_id, 'state': 'committed'},
+                                           {'originalName': 1, 'mimeType': 1, 'sha256': 1}))
+        if not found and not claimed:
+            return [self.store_stream(*part) for part in parts]
 
+        conflict = '该 Idempotency-Key 已用于不同的内容'
+        require(len(parts) == len(claimed), conflict, 409)
+        if found:
+            # Preserve order even if two attachments are byte-for-byte identical.
+            order = {fid: index for index, fid in enumerate(found.get('fileIds', []))}
+            claimed.sort(key=lambda row: order.get(row['_id'], len(order)))
+        ids = []
+        for stream, filename, raw_type in parts:
+            name = clean_filename(filename)
+            mime = attachment_mime_type(name, raw_type)
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            row = next((r for r in claimed if r['originalName'] == name and r['mimeType'] == mime
+                        and r.get('sha256') == digest), None)
+            require(row is not None, conflict, 409)
+            claimed.remove(row)
+            ids.append(row['_id'])
+        return ids
+
+    def _create(self, content: str, file_ids: list[str], captured: datetime | None, key: str | None,
+                channel: str, kind: str) -> tuple[dict, bool]:
         doc_id = _doc_id_for(key)
-        rows = {r['_id']: r for r in self.files.find({'_id': {'$in': file_ids}})}
-        for fid in file_ids:
-            row = rows.get(fid)
-            if row is None:
-                raise ApiError(409, '文件不存在或已过期，请重新上传', code='attachment_expired', fileId=fid)
-            require(row['state'] == 'committed', '文件尚未上传完成', 409)
-            require(row['docId'] in (None, doc_id), '文件已属于其他记录', 409)
-        # Claim files first: a claimed file is never expired, even if the document insert below fails.
-        claimed = self.files.update_many({'_id': {'$in': file_ids}, 'docId': {'$in': [None, doc_id]},
-                                          'state': 'committed'}, {'$set': {'docId': doc_id}})
-        if claimed.matched_count != len(file_ids):
-            self.files.update_many({'_id': {'$in': file_ids}, 'docId': doc_id}, {'$set': {'docId': None}})
-            raise ApiError(409, '文件状态已变化，请重试')
-
+        names = self._claim_files(doc_id, file_ids) if file_ids else []
         now = utcnow()
         doc = dict(
             _id=doc_id, title=None, contentType='text/plain', content=content, fileIds=file_ids,
-            fileNames=[rows[f]['originalName'] for f in file_ids],
+            fileNames=names,
             capturedAt=captured or now, createdAt=now, updatedAt=now, lastAccessedAt=None,
             pinnedAt=None, status='active', rootId=doc_id, version=1, previousVersionId=None,
             revisedAt=captured or now,
@@ -96,11 +129,38 @@ class IngestService:
             self.documents.insert_one(doc)
         except DuplicateKeyError:
             if (found := self.existing(key)) is not None:
-                require(found.get('content') == content and found.get('fileIds') == file_ids,
-                        '该 Idempotency-Key 已用于不同的内容', 409)
-                return found, False
+                return self._replay_ingest(found, content, file_ids), False
             raise
         return doc, True
+
+    @staticmethod
+    def _replay_ingest(found: dict, content: str, file_ids: list[str]) -> dict:
+        require(found.get('version', 1) == 1 and found.get('content') == content and found.get('fileIds') == file_ids,
+                '该 Idempotency-Key 已用于不同的内容', 409)
+        return found
+
+    def _claim_files(self, doc_id: str, file_ids: list[str]) -> list[str]:
+        available = {'docId': {'$in': [None, doc_id]}, 'state': 'committed'}
+        if len(file_ids) == 1:
+            row = self.files.find_one_and_update(
+                {'_id': file_ids[0], **available}, {'$set': {'docId': doc_id}}, projection={'originalName': 1})
+            if row:
+                return [row['originalName']]
+            # On a miss use the same detailed errors as a multi-file claim.
+        rows = {r['_id']: r for r in self.files.find({'_id': {'$in': file_ids}},
+                                                     {'state': 1, 'docId': 1, 'originalName': 1})}
+        for fid in file_ids:
+            row = rows.get(fid)
+            if row is None:
+                raise ApiError(409, '文件不存在或已过期，请重新上传', code='attachment_expired', fileId=fid)
+            require(row['state'] == 'committed', '文件尚未上传完成', 409)
+            require(row['docId'] in (None, doc_id), '文件已属于其他记录', 409)
+        # A claimed file is never expired, even if the document insert below fails.
+        claimed = self.files.update_many({'_id': {'$in': file_ids}, **available}, {'$set': {'docId': doc_id}})
+        if claimed.matched_count != len(file_ids):
+            self.files.update_many({'_id': {'$in': file_ids}, 'docId': doc_id}, {'$set': {'docId': None}})
+            raise ApiError(409, '文件状态已变化，请重试')
+        return [rows[fid]['originalName'] for fid in file_ids]
 
     def revise(self, root_id: str, content: object, base_version_id: object, *, key: str | None = None,
                channel: str = 'api', kind: str = 'api', restored_from: str | None = None) -> tuple[dict, bool]:
