@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createComposerDraft } from './composer-draft.js';
 import { Composer } from './composer.jsx';
@@ -50,14 +50,18 @@ function App() {
     timer.current = setTimeout(() => setNotice(null), error ? 6500 : 3600);
   }, []);
   const goalWeeks = useGoalWeeks(page === 'record');
-  const actions = useDocumentActions({ notify, onEditing: setEditing, onEditDirty: setEditDirty, changed: doc => {
-    goalWeeks.updateDocument(doc);
-    changed();
-  } });
+  const { actions, dialogs } = useDocumentActions({
+    notify, onEditing: setEditing, onEditDirty: setEditDirty, changed, goalWeeks,
+  });
+  const workspace = useMemo(() => ({ notify, setImage }), [notify]);
   const [draft] = useState(() => createComposerDraft(notify, changed));
-  const state = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
+  // Only the composer needs to render individual keystrokes and upload progress.
+  const draftBusy = useSyncExternalStore(draft.subscribe, () => {
+    const state = draft.getSnapshot();
+    return state.saving ? 'saving' : !state.ready || state.text || state.files.length ? 'pending' : '';
+  });
   const install = useInstall();
-  const updates = useShellUpdates(!state.ready || state.saving || Boolean(state.text || state.files.length ||
+  const updates = useShellUpdates(Boolean(draftBusy ||
     questionDirty || settingsDirty || editing || camera || statusOpen || installHelp || image));
 
   useEffect(() => {
@@ -73,11 +77,11 @@ function App() {
   }, [draft]);
 
   useEffect(() => {
-    if (!settingsDirty && !questionDirty && !editDirty && !state.saving) return;
+    if (!settingsDirty && !questionDirty && !editDirty && draftBusy !== 'saving') return;
     const warn = event => { event.preventDefault(); event.returnValue = true; };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [settingsDirty, editDirty, questionDirty, state.saving]);
+  }, [settingsDirty, editDirty, questionDirty, draftBusy]);
 
   function navigate(event, next) {
     if (event.button !== 0 || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -104,7 +108,7 @@ function App() {
     }
   }
 
-  return <Workspace.Provider value={{ notify, setImage }}>
+  return <Workspace.Provider value={workspace}>
     <header className="site-header">
       <div className="site-bar">
         <a className="brand" href={pageUrl('record')} onClick={event => navigate(event, 'record')}>
@@ -140,7 +144,7 @@ function App() {
       {notice && <div className={`toast${notice.error ? ' toast-error' : ''}`}>{notice.message}</div>}
       {updates.available && <div className="toast">应用已更新，提交或清空当前输入后将自动刷新</div>}
     </div>
-    {actions.dialogs}
+    {dialogs}
     {image && <ImageViewer src={image} close={() => setImage(null)} />}
     {installHelp && <Modal title="安装 Memory" onClose={() => setInstallHelp(false)}>
       <p>在 iPhone 或 iPad 上打开 Safari 的分享菜单，选择「添加到主屏幕」。在 Chrome 中，打开浏览器菜单并选择「安装应用」。</p>

@@ -272,7 +272,7 @@ def test_target_week_crosses_year_and_reads_only_active_targets(secured, monkeyp
     assert response.status_code == 200, response.text
     week = response.json()
     assert {key: value for key, value in week.items() if key != 'documents'} == {
-        'weekStart': '2025-12-29', 'weekEnd': '2026-01-04', 'today': '2026-01-01'}
+        'weekStart': '2025-12-29', 'weekEnd': '2026-01-04', 'today': '2026-01-01', 'timezone': 'Asia/Shanghai'}
     assert [(doc['targetTime']['precision'], doc['targetTime']['value']) for doc in week['documents']] == fixtures
     assert secured.get(url, params={'date': '2026-01-04'}, headers=ASSISTANT).json() == week
     day = secured.get('/api/target-timeline', params={'date': '2026-01-04'}).json()
@@ -308,10 +308,12 @@ def test_target_week_uses_configured_timezone_and_starts_on_monday(make_client, 
     monkeypatch.setattr('app.services.documents.utcnow', lambda: datetime(2026, 1, 5, 2, tzinfo=timezone.utc))
     western = make_client(timezone='America/Los_Angeles')
     assert western.get('/api/target-timeline/week').json() == {
-        'weekStart': '2025-12-29', 'weekEnd': '2026-01-04', 'today': '2026-01-04', 'documents': []}
+        'weekStart': '2025-12-29', 'weekEnd': '2026-01-04', 'today': '2026-01-04',
+        'timezone': 'America/Los_Angeles', 'documents': []}
     tokyo = make_client(timezone='Asia/Tokyo')
     assert tokyo.get('/api/target-timeline/week').json() == {
-        'weekStart': '2026-01-05', 'weekEnd': '2026-01-11', 'today': '2026-01-05', 'documents': []}
+        'weekStart': '2026-01-05', 'weekEnd': '2026-01-11', 'today': '2026-01-05',
+        'timezone': 'Asia/Tokyo', 'documents': []}
 
 
 def test_target_week_includes_both_months_in_the_same_year(secured):
@@ -323,3 +325,81 @@ def test_target_week_includes_both_months_in_the_same_year(secured):
     result = secured.get('/api/target-timeline/week?date=2026-04-01').json()
     assert (result['weekStart'], result['weekEnd']) == ('2026-03-30', '2026-04-05')
     assert [doc['targetTime']['value'] for doc in result['documents']] == ['2026-03', '2026-04']
+
+
+def test_postpone_preserves_record_and_moves_only_current_target(secured, db, monkeypatch):
+    monkeypatch.setattr('app.services.target_time.utcnow', lambda: datetime(2025, 12, 28, 14, tzinfo=timezone.utc))
+    doc = create(secured, '原始日程')
+    path = f"/api/documents/{doc['id']}"
+    doc = secured.post(f'{path}/versions', json={'content': '更新日程', 'baseVersionId': doc['versionId']}
+                       ).json()['document']
+    assert secured.patch(f'{path}/pin', json={'pinned': True}).status_code == 200
+    before = list(db.documents.find({'rootId': doc['id']}))
+    url = f'{path}/target-time'
+    base = {'precision': 'minute', 'value': '2025-12-28T22:45'}
+    pending = {'versionId': doc['versionId'], 'targetTime': base, 'onlyIfPending': True}
+    assert secured.put(url, headers=ASSISTANT, json=pending).status_code == 200
+    for precision, value, day in [
+        ('hour', '2025-12-28T23', '2025-12-28'),
+        ('week', '2026-W01', '2025-12-29'),
+        ('day', '2026-01-04', '2026-01-04'),
+        ('month', '2026-02', '2026-02-28'),
+    ]:
+        target = {'precision': precision, 'value': value}
+        payload = {'versionId': doc['versionId'], 'baseTargetTime': base, 'targetTime': target}
+        response = secured.patch(url, json=payload)
+        assert response.status_code == 200, response.text
+        assert response.json() == {'versionId': doc['versionId'], 'targetTimeAnalyzed': True, 'targetTime': target}
+        assert secured.put(url, headers=ASSISTANT, json=pending).json()['targetTime'] == target
+        [shown] = secured.get('/api/target-timeline', params={'date': day}).json()['documents']
+        assert shown['targetTime'] == target and shown['versionId'] == doc['versionId']
+        assert shown['pinned'] and shown['content'] == '更新日程'
+        base = target
+    assert secured.get('/api/target-timeline/week?date=2026-01-04').json()['documents'] == []
+    assert list(db.documents.find({'rootId': doc['id']})) == before
+
+
+def test_postpone_rejects_missing_or_stale_targets_and_unauthorized_writes(secured, client, monkeypatch):
+    monkeypatch.setattr('app.services.target_time.utcnow', lambda: datetime(2026, 1, 1, tzinfo=timezone.utc))
+    doc = create(secured, '一个目标')
+    path = f"/api/documents/{doc['id']}"
+    url = f'{path}/target-time'
+    base = {'precision': 'day', 'value': '2026-01-02'}
+    payload = {'versionId': doc['versionId'], 'baseTargetTime': base,
+               'targetTime': {'precision': 'day', 'value': '2026-01-03'}}
+    assert secured.patch(url, json=payload).status_code == 409
+    assert secured.get(url).json()['targetTimeAnalyzed'] is False
+    assert secured.put(url, json={'versionId': doc['versionId'], 'targetTime': base}).status_code == 200
+    assert client.patch(url, json=payload).status_code == 403
+    assert secured.patch(url, headers=ASSISTANT, json=payload).status_code == 403
+    assert secured.patch(url, headers={'Authorization': ''}, json=payload).status_code == 401
+    assert secured.patch(url, json=payload).status_code == 200
+    assert secured.patch(url, json=dict(payload, targetTime={'precision': 'month', 'value': '2026-03'})
+                         ).status_code == 409
+    assert secured.get(url).json()['targetTime'] == payload['targetTime']
+    assert secured.post(f'{path}/versions', json={'baseVersionId': doc['versionId'], 'content': '新目标'}
+                        ).status_code == 201
+    assert secured.patch(url, json=payload).status_code == 409
+    assert secured.get(url).json()['targetTimeAnalyzed'] is False
+
+
+def test_postpone_requires_later_period_in_calendar_timezone(secured, monkeypatch):
+    # 2026-01-01 00:30 in Shanghai. An overdue goal can still be moved to today.
+    monkeypatch.setattr('app.services.target_time.utcnow', lambda: datetime(2025, 12, 31, 16, 30, tzinfo=timezone.utc))
+    doc = create(secured, '待延期')
+    url = f"/api/documents/{doc['id']}/target-time"
+    base = {'precision': 'day', 'value': '2025-10-10'}
+    payload = {'versionId': doc['versionId'], 'baseTargetTime': base}
+    secured.put(url, json={'versionId': doc['versionId'], 'targetTime': base})
+    for precision, value in [('month', '2025-12'), ('week', '2025-W52'), ('week', '2025-W53'),
+                             ('day', '2025-12-31'), ('day', '2026-02-29'), ('hour', '2026-01-01T00'),
+                             ('hour', '2026-01-01T24'), ('minute', '2026-01-01T09:35')]:
+        target = {'precision': precision, 'value': value}
+        assert secured.patch(url, json=dict(payload, targetTime=target)).status_code == 400
+    assert secured.patch(url, json=dict(payload, targetTime=None)).status_code == 400
+    assert secured.get(url).json()['targetTime'] == base
+    today = {'precision': 'day', 'value': '2026-01-01'}
+    assert secured.patch(url, json=dict(payload, targetTime=today)).status_code == 200
+    for target in [today, {'precision': 'week', 'value': '2026-W01'}, {'precision': 'month', 'value': '2026-01'}]:
+        assert secured.patch(url, json=dict(payload, baseTargetTime=today, targetTime=target)).status_code == 400
+    assert secured.get(url).json()['targetTime'] == today

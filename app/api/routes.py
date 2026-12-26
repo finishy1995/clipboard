@@ -183,20 +183,24 @@ def cancel_upload(upload_id: str, request: Request):
 @reader_router.get('/documents', summary='记录列表与搜索')
 def list_documents(request: Request, q: str = '', limit: int | None = None,
                    section: str = '', before: str | None = None, order: str = '', pinned_page: bool = False):
+    # The service already converts dates and attachments to JSON values. Serialize large
+    # pages in the worker thread without another recursive conversion on the event loop.
     documents = request.app.state.documents
     if section == 'pinned':
         if order == 'revised':
-            return documents.latest_page(q, limit, before, pinned_only=True)
-        return {'documents': documents.pinned_list(q)}
-    if section == 'latest':
-        return documents.latest_page(q, limit, before)
-    if section == 'all':
+            page = documents.latest_page(q, limit, before, pinned_only=True)
+        else:
+            page = {'documents': documents.pinned_list(q)}
+    elif section == 'latest':
+        page = documents.latest_page(q, limit, before)
+    elif section == 'all':
         page = documents.latest_page(q, limit, before, include_pinned=True)
         if pinned_page and not before:
             page['pinnedPage'] = documents.latest_page(q, limit, pinned_only=True)
-        return page
-    require(section == '', 'section 只能是 pinned、latest 或 all')
-    return {'documents': documents.list(q, limit)}
+    else:
+        require(section == '', 'section 只能是 pinned、latest 或 all')
+        page = {'documents': documents.list(q, limit)}
+    return JSONResponse(page)
 
 
 @reader_router.get('/documents/{doc_id}', summary='单条记录')
@@ -206,12 +210,12 @@ def get_document(doc_id: str, request: Request):
 
 @reader_router.get('/target-timeline', summary='按目标时间查看某一天的记录')
 def target_timeline(request: Request, date: str | None = None):
-    return request.app.state.documents.target_timeline(date)
+    return JSONResponse(request.app.state.documents.target_timeline(date))
 
 
 @reader_router.get('/target-timeline/week', summary='按目标时间查看一周的记录')
 def target_week(request: Request, date: str | None = None):
-    return request.app.state.documents.target_week(date)
+    return JSONResponse(request.app.state.documents.target_week(date))
 
 
 # ===== 整理 =====
@@ -237,6 +241,14 @@ def get_target_time(doc_id: str, request: Request):
 async def put_target_time(doc_id: str, request: Request):
     payload = await read_json(request)
     return await run_in_threadpool(request.app.state.analysis.put_target_time, doc_id, payload)
+
+
+@router.patch('/documents/{doc_id}/target-time', summary='延期当前版本的目标')
+async def postpone_target_time(doc_id: str, request: Request):
+    state = request.app.state
+    require(state.settings.api_token_hashes, '请先配置 API_TOKENS', 403)
+    payload = await read_json(request)
+    return await run_in_threadpool(state.analysis.postpone_target_time, doc_id, payload, state.settings.timezone)
 
 
 @analysis_router.get('/documents/{doc_id}/analysis/notes', summary='分页读取当前版本的整理思考')

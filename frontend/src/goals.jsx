@@ -1,21 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, request } from './api.js';
 import { DocumentCard } from './document-card.jsx';
 import { moveDay, shortDay, WEEKDAYS } from './dates.js';
+import { updateWeek } from './goal-week.js';
 import { Arrow, ReadState } from './shared.jsx';
-
-function updateWeek(week, changes) {
-  return {
-    ...week,
-    documents: week.documents.flatMap(doc => {
-      const changed = changes.get(doc.id);
-      if (!changed || changed.version < doc.version) return [doc];
-      // Target-time analysis belongs to the version it was written for.
-      if (changed.version > doc.version) return [];
-      return [{ ...doc, pinned: changed.pinned, pinnedAt: changed.pinnedAt }];
-    }),
-  };
-}
 
 const WEEK_PATH = '/api/target-timeline/week';
 
@@ -39,7 +27,7 @@ export function useGoalWeeks(onRecordPage) {
 
   const load = useCallback(key => {
     if (pending.current.has(key)) return;
-    const changes = new Map();
+    const changes = [];
     pending.current.set(key, changes);
     setWeeks(previous => previous[key]?.error ? { ...previous, [key]: {} } : previous);
     const suffix = key === 'current' ? '' : `?date=${encodeURIComponent(key)}`;
@@ -50,7 +38,7 @@ export function useGoalWeeks(onRecordPage) {
       : api(WEEK_PATH + suffix);
     read.then(data => {
       if (pending.current.get(key) !== changes) return;
-      const entry = { data: updateWeek(data, changes) };
+      const entry = { data: changes.reduce(updateWeek, data) };
       setWeeks(previous => ({ ...previous, [key]: entry, [data.weekStart]: entry }));
     }).catch(error => {
       if (pending.current.get(key) === changes) setWeeks(previous => ({ ...previous, [key]: { error } }));
@@ -67,17 +55,26 @@ export function useGoalWeeks(onRecordPage) {
 
   const updateDocument = useCallback(doc => {
     preview.current = null;
-    for (const changes of pending.current.values()) changes.set(doc.id, doc);
-    const changes = new Map([[doc.id, doc]]);
-    setWeeks(previous => Object.fromEntries(Object.entries(previous).map(([key, entry]) => [
-      key, entry.data ? { data: updateWeek(entry.data, changes) } : entry,
-    ])));
+    // A prefetch started before a write can still finish after it. Replay changes in order.
+    for (const changes of pending.current.values()) changes.push(doc);
+    setWeeks(previous => {
+      let next = previous;
+      for (const [key, entry] of Object.entries(previous)) {
+        if (!entry.data || (key !== 'current' && entry === previous.current)) continue;
+        const data = updateWeek(entry.data, doc);
+        if (data === entry.data) continue;
+        if (next === previous) next = { ...previous };
+        next[key] = { data };
+        if (key === 'current') next[data.weekStart] = next[key];
+      }
+      return next;
+    });
   }, []);
 
-  return { weeks, load, refresh, updateDocument };
+  return useMemo(() => ({ weeks, load, refresh, updateDocument }), [weeks, load, refresh, updateDocument]);
 }
 
-export function Goals({ active, goalWeeks, actions }) {
+export const Goals = memo(function Goals({ active, goalWeeks, actions }) {
   const { weeks, load } = goalWeeks;
   const [selectedWeek, setSelectedWeek] = useState(null);
   const jump = useRef(null);
@@ -116,7 +113,7 @@ export function Goals({ active, goalWeeks, actions }) {
   }, [active, load, next, selectedWeek, weeks]);
 
   function entries(documents) {
-    return documents.map(doc => <DocumentCard key={doc.id} doc={doc} actions={actions} target />);
+    return documents.map(doc => <DocumentCard key={doc.id} doc={doc} actions={actions} targetZone={data.timezone} />);
   }
 
   function goTo(day) {
@@ -193,4 +190,4 @@ export function Goals({ active, goalWeeks, actions }) {
       </section>;
     })}
   </section>;
-}
+});

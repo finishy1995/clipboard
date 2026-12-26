@@ -274,6 +274,91 @@ async function attachmentsAndMemory(page, context) {
   return docId;
 }
 
+function isoWeek(monday) {
+  const thursday = new Date(monday + 'T12:00:00Z');
+  thursday.setUTCDate(thursday.getUTCDate() + 3);
+  const year = thursday.getUTCFullYear();
+  const number = Math.ceil(((thursday - new Date(Date.UTC(year, 0, 1, 12))) / 86400000 + 1) / 7);
+  return `${year}-W${String(number).padStart(2, '0')}`;
+}
+
+async function postponeGoals(page, context, nextMonday) {
+  const date = offset => {
+    const day = new Date(nextMonday + 'T12:00:00Z');
+    day.setUTCDate(day.getUTCDate() + offset);
+    return day.toISOString().slice(0, 10);
+  };
+  const daily = page.locator('.goal-entry', { hasText: '每日项目' });
+  const meeting = page.locator('.goal-entry', { hasText: '日历会议' });
+  const dialog = page.getByRole('dialog', { name: '目标延期' });
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: 700 });
+  const pathFor = async card => `/api/documents/${await card.getAttribute('data-entry-id')}/target-time`;
+  const meetingPath = await pathFor(meeting);
+  const original = await api(context, meetingPath);
+  const buttons = page.locator('.goal-entry', { hasText: '整周项目' }).locator('footer button');
+  const rows = await buttons.evaluateAll(items => new Set(items.map(item => item.offsetTop)).size);
+  assert.equal(rows, 1, 'all goal actions fit on one row on a narrow phone');
+  await button(meeting, '延期').click();
+  assert.equal(await button(dialog, '小时').getAttribute('aria-pressed'), 'true');
+  await button(dialog, '天').click();
+  await dialog.locator('input[type=date]').fill(original.targetTime.value.slice(0, 10));
+  assert.equal(await button(dialog, '确认延期').isDisabled(), true);
+  await dialog.locator('input[type=date]').fill(date(1));
+  await page.route(BASE + meetingPath, route => route.fulfill({
+    status: 503, json: { error: '数据库暂时无法连接，请稍后重试' },
+  }), { times: 1 });
+  await button(dialog, '确认延期').click();
+  await dialog.getByRole('alert').filter({ hasText: '数据库暂时无法连接' }).waitFor();
+  assert.equal(await dialog.locator('input[type=date]').inputValue(), date(1));
+  await button(dialog, '取消').click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(await api(context, meetingPath), original);
+
+  async function move(card, unit, input, targetTime) {
+    const path = await pathFor(card);
+    const { versionId, targetTime: baseTargetTime } = await api(context, path);
+    await button(card, '延期').click();
+    await button(dialog, unit).click();
+    await dialog.locator(unit === '月' ? 'input[type=month]' : 'input[type=date]').fill(input);
+    if (unit === '小时') {
+      await dialog.locator('select').selectOption('15');
+      await shot(page, 'mobile-postpone.png');
+    }
+    assert.ok(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), unit);
+    const saved = page.waitForResponse(r => r.url() === BASE + path && r.request().method() === 'PATCH');
+    await button(dialog, '确认延期').click();
+    const response = await saved;
+    assert.equal(response.status(), 200, await response.text());
+    assert.deepEqual(response.request().postDataJSON(), { versionId, baseTargetTime, targetTime });
+    await dialog.waitFor({ state: 'hidden' });
+    await page.locator('.toast', { hasText: '已延期到' }).waitFor();
+    assert.deepEqual(await api(context, path), { versionId, targetTimeAnalyzed: true, targetTime });
+  }
+
+  await move(daily, '周', date(4), { precision: 'week', value: isoWeek(nextMonday) });
+  await daily.waitFor({ state: 'detached' });
+  await move(meeting, '天', date(1), { precision: 'day', value: date(1) });
+  await meeting.waitFor({ state: 'detached' });
+  await button(page, '下一周').click();
+  await heading(page, '整周目标').locator('..').getByText('每日项目', { exact: true }).waitFor();
+  const agenda = day => page.locator(`#agenda-${day}`).locator('..');
+  await agenda(date(1)).getByText('日历会议', { exact: true }).waitFor();
+  assert.equal(await meeting.locator('.hour').count(), 0);
+  await move(meeting, '小时', date(2), { precision: 'hour', value: date(2) + 'T15' });
+  await agenda(date(2)).getByText('15:00', { exact: true }).waitFor();
+  assert.equal(await page.locator('.calendar-day .has-goal').count(), 1);
+  await button(page, date(2) + '，有目标').waitFor();
+  const month = date(40).slice(0, 7);
+  await move(meeting, '月', month, { precision: 'month', value: month });
+  await meeting.waitFor({ state: 'detached' });
+  assert.equal(await page.locator('.calendar-day .has-goal').count(), 0);
+  await button(page, '回到今天').click();
+  await page.locator('.calendar-day[aria-current="date"]').waitFor();
+  assert.equal(await daily.count() + await meeting.count(), 0);
+  await page.setViewportSize(viewport);
+}
+
 async function questionsAndGoals(page, context, entryId) {
   const report = (await api(context, `/api/documents/${entryId}`)).document;
   const old = await api(context, '/api/assistant/questions', { method: 'POST', assistant: true, data: {
@@ -355,13 +440,8 @@ async function questionsAndGoals(page, context, entryId) {
 
   const wk = await api(context, '/api/target-timeline/week');
   const otherDay = wk.weekStart === wk.today ? wk.weekEnd : wk.weekStart;
-  const weekDate = new Date(wk.weekStart + 'T12:00:00Z');
-  weekDate.setUTCDate(weekDate.getUTCDate() + 3);
-  const year = weekDate.getUTCFullYear();
-  const number = Math.ceil(((weekDate - new Date(Date.UTC(year, 0, 1, 12))) / 86400000 + 1) / 7);
-  const weekKey = `${year}-W${String(number).padStart(2, '0')}`;
   const goals = [
-    ['整月项目', 'month', wk.today.slice(0, 7)], ['整周项目', 'week', weekKey],
+    ['整月项目', 'month', wk.today.slice(0, 7)], ['整周项目', 'week', isoWeek(wk.weekStart)],
     ['日历会议', 'minute', otherDay + 'T09:35'],
     ['每日项目', 'day', otherDay], ['晚间目标', 'hour', otherDay + 'T18'], ['早间目标', 'hour', otherDay + 'T08'],
   ];
@@ -444,12 +524,24 @@ async function questionsAndGoals(page, context, entryId) {
   await dates.getByRole('button', { name: new RegExp(nextWeek) }).waitFor();
   assert.equal(reads.length, 3, 'returning to cached weeks, including empty weeks, does not read again');
   await button(page, '回到今天').click();
+  await postponeGoals(page, context, reads[1]);
+  assert.equal(reads.length, 3, 'postponement updates both cached weeks without reloading either');
   await weekGoal.getByRole('button', { name: '编辑', exact: true }).click();
   await page.getByRole('textbox', { name: '记忆文字' }).fill('目标页修改的版本');
   await button(page, '保存修改').click();
   await weekGoal.waitFor({ state: 'detached' });
   assert.equal(reads.length, 3, 'document actions update the goal cache locally');
   page.off('request', countWeeks);
+  const stale = page.locator('.goal-entry', { hasText: '早间目标' });
+  const path = `/api/documents/${await stale.getAttribute('data-entry-id')}/target-time`;
+  await button(stale, '延期').click();
+  const { versionId } = await api(context, path);
+  const targetTime = { precision: 'hour', value: otherDay + 'T11' };
+  await api(context, path, { method: 'PUT', data: { versionId, targetTime } });
+  await button(page.getByRole('dialog', { name: '目标延期' }), '确认延期').click();
+  await page.locator('.toast-error', { hasText: '目标已在别处更改' }).waitFor();
+  await stale.getByText('11:00', { exact: true }).waitFor();
+  assert.deepEqual((await api(context, path)).targetTime, targetTime);
   await clickMemory(page, '目标页修改的版本');
   assert.equal(await entry(page, '目标页修改的版本').getByRole('button', { name: '取消置顶这条记忆' }).count(), 1);
 }

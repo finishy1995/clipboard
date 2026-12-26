@@ -25,6 +25,11 @@ PINNED_LIMIT = 500
 SEARCH_FIELDS = ('content', 'fileNames', '_analysis.tags', '_analysis.aliases', '_analysis.description',
                  '_analysis.images.ocrText', '_analysis.images.description')
 TARGET_ORDER = {'month': 0, 'week': 1, 'day': 2, 'hour': 3, 'minute': 3}
+# Skip internal fields and duplicate file names when reading lists and calendars.
+PUBLIC_FIELDS = {'_id': 1, 'rootId': 1, 'version': 1, 'content': 1, 'fileIds': 1, 'capturedAt': 1,
+                 'createdAt': 1, 'pinnedAt': 1, 'source.kind': 1, 'source.channel': 1}
+PAGE_FIELDS = PUBLIC_FIELDS | {'revisedAt': 1}
+FILE_FIELDS = {'originalName': 1, 'mimeType': 1, 'size': 1, 'sha256': 1, 'storageTier': 1}
 
 
 def analysis_matches(analysis: dict, query: str) -> list[str]:
@@ -62,7 +67,7 @@ class DocumentService:
 
     def public(self, docs: list[dict]) -> list[dict]:
         ids = [fid for d in docs for fid in d.get('fileIds', [])]
-        files = {f['_id']: f for f in self.files.find({'_id': {'$in': ids}})} if ids else {}
+        files = {f['_id']: f for f in self.files.find({'_id': {'$in': ids}}, FILE_FIELDS)} if ids else {}
         zone = ZoneInfo(self.settings.timezone)
         result = []
         for d in docs:
@@ -110,7 +115,7 @@ class DocumentService:
         require(len(query) <= 200, '搜索关键词不能超过 200 个字符')
         active = {'$and': [{'status': 'active'}, *filters]}
         if not query:
-            return list(self.documents.find(active).sort(sort).limit(limit))
+            return list(self.documents.find(active, PAGE_FIELDS).sort(sort).limit(limit))
 
         terms = []
         for term in query.split():
@@ -122,6 +127,7 @@ class DocumentService:
             {'$lookup': {'from': self.analysis.name, 'localField': '_id',
                          'foreignField': '_id', 'as': '_analysis'}},
             {'$match': {'$and': terms}},
+            {'$project': PAGE_FIELDS | {'_analysis': 1}},
         ]
         docs = []
         for doc in self.documents.aggregate(pipeline, batchSize=limit):
@@ -213,6 +219,7 @@ class DocumentService:
             # _id matches at most one version. Filtering first keeps the indexed equality lookup on MongoDB 8.
             {'$match': {'document.status': 'active'}},
             {'$unwind': '$document'},
+            {'$project': {'targetTime': 1, **{f'document.{key}': 1 for key in PUBLIC_FIELDS}}},
         ])
         # Stable sorts keep the newest record first for equal targets without a blocking sort after lookup.
         ordered = sorted(rows, key=lambda row: (row['document']['capturedAt'], row['_id']), reverse=True)
@@ -235,7 +242,8 @@ class DocumentService:
         except OverflowError:
             raise ApiError(400, '日期所在周超出支持范围')
         return {'weekStart': start.isoformat(), 'weekEnd': days[-1].isoformat(),
-                'today': today.isoformat(), 'documents': self._target_documents(days)}
+                'today': today.isoformat(), 'timezone': self.settings.timezone,
+                'documents': self._target_documents(days)}
 
     def pin(self, doc_id: str, pinned: object) -> dict:
         require(type(pinned) is bool, '置顶状态必须为布尔值')

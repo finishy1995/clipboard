@@ -29,6 +29,10 @@
   页头的「刷新」可重新读取。点日期可跳到对应目标，支持切换前后周和回到今天。
   整周目标排在最前，本周的每日目标从今天开始，之后补列本周较早的日期。其他周从周一开始。
   小时目标按时间排序，整月目标列于日程末尾。目标时间沿用夜间整理，整理以原记录当天为基准换算相对日期。
+- 在「目标」卡片点「延期」，可选月、周、天或小时。选周时点该周任意一天，确认前会显示周一至周日的范围。
+  小时按 24 小时制选择整点。默认从原目标与当前时间中较晚的一方往后推一个单位，可手动改选。
+  成功后留在当前周，已加载的周历和日期标记同步更新。延期只调整当前版本的目标时间，保留原文、附件、置顶和版本历史，
+  不会改动 Google 日历中的日程。
 - 「回忆」默认只读取置顶，首次切换到「全部」再读取全部记录的首屏。两个视图分别缓存已加载的页和翻页位置。
   两种视图都按最后修改时间倒序分页（未编辑过的就是记录时间）。搜索覆盖正文、文件名和当前版本的整理结果。
   多个关键词须全部命中，页面会高亮可见的命中词。
@@ -118,6 +122,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `PUT /api/documents/{id}/analysis` | 按 `versionId` 替换该版本的可搜索整理字段 |
 | `GET /api/documents/{id}/target-time` | 读取当前版本的目标时间，返回 `{versionId, targetTimeAnalyzed, targetTime}` |
 | `PUT /api/documents/{id}/target-time` | 通过 `{versionId, targetTime, onlyIfPending?}` 设置或清除当前版本的目标时间 |
+| `PATCH /api/documents/{id}/target-time` | 所有者通过 `{versionId, baseTargetTime, targetTime}` 延期已有目标，返回 `{versionId, targetTimeAnalyzed, targetTime}` |
 | `GET /api/documents/{id}/analysis/notes?before=` | 当前版本的思考，返回 `{versionId, notes, nextCursor}`，每页最多 100 条 |
 | `POST /api/documents/{id}/analysis/notes` | 追加思考，可引用同一版本的父思考，要求 `Idempotency-Key` |
 | `GET /api/questions?before=` | 网页待回答的问题，返回 `{questions, nextCursor}` |
@@ -133,7 +138,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `PATCH /api/documents/{id}/pin` | `{pinned: true/false}`，置顶状态跟随记录，编辑后保留 |
 | `GET /api/timeline?date=YYYY-MM-DD` | 按记录时间查询某一天（按 `TIMEZONE`）的记录 |
 | `GET /api/target-timeline?date=YYYY-MM-DD` | 按目标时间查询某一天，省略 `date` 时取 `TIMEZONE` 的今天，返回 `{date, today, documents}` |
-| `GET /api/target-timeline/week?date=YYYY-MM-DD` | 查询指定日期所在的周，省略 `date` 时取 `TIMEZONE` 的今天，返回 `{weekStart, weekEnd, today, documents}`，首尾日期均包含在内 |
+| `GET /api/target-timeline/week?date=YYYY-MM-DD` | 查询指定日期所在的周，省略 `date` 时取 `TIMEZONE` 的今天，返回 `{weekStart, weekEnd, today, timezone, documents}`，首尾日期均包含在内 |
 | `GET /api/files/{id}/content[?download=1]` | 读取文件，支持 Range |
 | `GET /api/tasks` | 所有者读取 `backup`、`analysis`、`calendar` 的设置，需配置 API_TOKENS |
 | `PATCH /api/tasks/{task}` | 所有者修改单项设置。均支持 `schedule`（24 小时制 HH:MM），备份支持 `checkFrequency`（daily、weekly、monthly）、`checkWeekday`（周一到周日为 0 到 6），日历支持 `paused`、`excludePatterns` |
@@ -172,7 +177,12 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
 网页的「全部」和「置顶」各用 20 条的 `(revisedAt, _id)` 键集分页。搜索结果有命中的整理字段时，附带 `searchMatches` 摘录。
 置顶分页使用只包含当前置顶版本的部分索引 `active_pinned_revised`，不带搜索词时无需查询整理结果和目标时间。
 按周接口与按日接口共用 `document_target_times` 上的 `target_value` 索引。月和 ISO 周精确匹配，日、小时和分钟按月内的连续日期范围查询，
-再按版本 ID 关联记录，只返回当前版本。服务端不额外缓存周历结果。
+再按版本 ID 关联记录，只返回当前版本。列表和周历查询只取展示、搜索和分页所需字段，服务端不额外缓存周历结果。
+
+手动延期需配置并使用所有者 `API_TOKENS`。把卡片原来的 `targetTime` 原样作为 `baseTargetTime`，即使原目标精确到分钟也要保留分钟。
+新目标支持 `month`、`week`、`day` 和 `hour`。按周历的 `timezone` 比较各时段的起点，新目标必须晚于原目标。
+已过期的目标可移到尚未结束的本月、本周或今天，整点必须在未来。版本或原目标已变化时返回 409，网页会重新读取周历。
+后续自动整理使用 `onlyIfPending: true` 时会保留该调整。编辑或恢复生成的新版本仍会单独整理。
 
 `GET /api/status` 始终返回 200，返回 `{checkedAt, version, checks, alerts}`：
 
@@ -456,6 +466,7 @@ OSS 对象字节由独立的跨区域副本保管。本地备份恢复时也需�
 ```sh
 npm --prefix frontend ci
 npm --prefix frontend run build
+node --test tests/goal_time_test.cjs  # 延期日期换算和周历缓存
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/pytest                    # 单元测试，mongomock，无需数据库
 .venv/bin/pytest --cov              # 覆盖率
@@ -494,7 +505,7 @@ BASE_URL=http://127.0.0.1:18349 MEMORY_SMOKE_FIXTURE_DIR=/path/to/fixture \
 ```
 
 脚本使用 Chrome（可用 `PLAYWRIGHT_CHANNEL` 指定）和全新的浏览器上下文，覆盖四页导航与前进后退、后台任务折叠和设置、日历时间展示、搜索、置顶、编辑、历史、
-本地多附件与压缩、虚拟摄像头、断点续传、题目上下文和分页、键盘、周历跳转、离线启动和旧版草稿升级。
+本地多附件与压缩、虚拟摄像头、断点续传、题目上下文和分页、键盘、周历跳转、目标延期、离线启动和旧版草稿升级。
 可设置 `SCREENSHOT_DIR` 保存截图。视口覆盖 320、393、432 px 及桌面。真机 Safari 和 Android 的安装、触控和安全区需要另行验收。
 还可新建一个临时目录，用 `--oss` 启动 fixture，并给浏览器命令加 `MEMORY_SMOKE_OSS_ONLY=1`。它通过模拟附件桶
 验证浏览器直传、确认请求中断后的恢复和下载。

@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { api } from './api.js';
 import { DocumentCard } from './document-card.jsx';
 import { Arrow, Icon, ReadState } from './shared.jsx';
 
-export function Memory({ active, revision, actions }) {
+export const Memory = memo(function Memory({ active, revision, actions }) {
   const [section, setSection] = useState('pinned');
   const [input, setInput] = useState('');
   const [composing, setComposing] = useState(false);
@@ -92,4 +92,4 @@ export function Memory({ active, revision, actions }) {
         onClick={() => changePage([...pageStack, current.nextCursor])} />
     </nav>}
   </section>;
-}
+});

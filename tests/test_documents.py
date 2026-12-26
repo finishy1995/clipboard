@@ -137,6 +137,33 @@ def test_get_document(client):
     assert client.get('/api/documents/doc_missing').status_code == 404
 
 
+def test_bulk_reads_project_internal_fields_and_preserve_card_details(client, state, monkeypatch):
+    file = upload(client, b'example', name='附件.txt', mime='text/plain')
+    doc = add(client, '原文', [file['id']])
+    path = f"/api/documents/{doc['id']}"
+    edit = client.post(f'{path}/versions', json={'baseVersionId': doc['versionId'], 'content': '修改后'})
+    assert edit.status_code == 201
+    current = client.patch(f'{path}/pin', json={'pinned': True}).json()['document']
+    assert current['files'] == [file]
+    target = {'precision': 'hour', 'value': '2026-12-21T09'}
+    state.analysis.put_target_time(doc['id'], {'versionId': current['versionId'], 'targetTime': target})
+
+    public = state.documents.public
+
+    def check_rows(rows):
+        for row in rows:
+            assert 'derived' not in row and 'fileNames' not in row
+            assert 'clientRequestId' not in row['source']
+        return public(rows)
+
+    monkeypatch.setattr(state.documents, 'public', check_rows)
+    for url in ('/api/documents?section=pinned&order=revised', '/api/documents?q=附件'):
+        assert client.get(url).json()['documents'] == [current]
+    for url in ('/api/target-timeline', '/api/target-timeline/week'):
+        rows = client.get(url, params={'date': '2026-12-21'}).json()['documents']
+        assert rows == [current | {'targetTime': target}]
+
+
 def test_file_content_inline_download_and_range(client):
     data = bytes(range(256)) * 10
     image = upload(client, data, name='照片.png', mime='image/png')

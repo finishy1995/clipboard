@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, documentPath } from './api.js';
 import { byteLength, formatShortTime, formatTime, randomKey } from './format.js';
 import { MAX_TEXT_BYTES } from './composer-draft.js';
+import { Postpone } from './postpone.jsx';
 import { DocumentContent, Highlight, Icon, Modal, ReadState, useWorkspace } from './shared.jsx';
 
 async function copyText(text) {
@@ -129,8 +130,9 @@ function Edit({ edit, setEdit, close, changed }) {
   </Modal>;
 }
 
-export function DocumentCard({ doc, query, actions, target = false }) {
+export const DocumentCard = memo(function DocumentCard({ doc, query, actions, targetZone }) {
   const { notify } = useWorkspace();
+  const target = Boolean(targetZone);
   const { edit, history, pinning, togglePin } = actions;
   return <article className={`card entry${target ? ' goal-entry' : ''}${doc.pinned ? ' pinned' : ''}`} data-entry-id={doc.id}>
     <header className="entry-meta">
@@ -145,6 +147,8 @@ export function DocumentCard({ doc, query, actions, target = false }) {
       <strong>整理结果</strong> <Highlight text={doc.searchMatches.join(' · ')} query={query} />
     </p>}
     <footer className="actions entry-actions">
+      {target && <button type="button" disabled={Boolean(pinning)} onClick={() => actions.postpone({ doc, timezone: targetZone })}>
+        <Icon name="postpone" />延期</button>}
       {doc.content && <button type="button" onClick={async () => {
         try { await copyText(doc.content); notify('已复制文字'); }
         catch (error) { notify(error.message, true); }
@@ -155,18 +159,26 @@ export function DocumentCard({ doc, query, actions, target = false }) {
         disabled={Boolean(pinning)} onClick={() => togglePin(doc)}><Icon name="pin" />{doc.pinned ? '取消置顶' : '置顶'}</button>
     </footer>
   </article>;
-}
+});
 
-export function useDocumentActions({ changed, notify, onEditing, onEditDirty }) {
+export function useDocumentActions({ changed: invalidateMemory, notify, onEditing, onEditDirty, goalWeeks }) {
   const [editing, setEditing] = useState(null);
+  const [postponing, setPostponing] = useState(null);
   const [history, setHistory] = useState(null);
   const [pinning, setPinning] = useState(null);
-  useEffect(() => { onEditing(Boolean(editing || history || pinning)); }, [editing, history, pinning, onEditing]);
+  const { updateDocument, refresh } = goalWeeks;
+  const changed = useCallback(doc => {
+    updateDocument(doc);
+    invalidateMemory();
+  }, [updateDocument, invalidateMemory]);
+  useEffect(() => {
+    onEditing(Boolean(editing || history || pinning || postponing));
+  }, [editing, history, pinning, postponing, onEditing]);
   useEffect(() => {
     onEditDirty(Boolean(editing && editing.text !== editing.doc.content));
   }, [editing, onEditDirty]);
 
-  async function togglePin(doc) {
+  const togglePin = useCallback(async doc => {
     if (pinning) return;
     setPinning(doc.id);
     try {
@@ -178,14 +190,20 @@ export function useDocumentActions({ changed, notify, onEditing, onEditDirty }) 
     } finally {
       setPinning(null);
     }
-  }
+  }, [pinning, changed, notify]);
 
-  return {
+  const actions = useMemo(() => ({
     edit: doc => setEditing({ doc, text: doc.content }),
+    postpone: setPostponing,
     history: setHistory,
     pinning,
     togglePin,
+  }), [pinning, togglePin]);
+  return {
+    actions,
     dialogs: <>
+      {postponing && <Postpone {...postponing} close={() => setPostponing(null)}
+        updateDocument={updateDocument} refresh={refresh} />}
       {editing && <Edit edit={editing} setEdit={setEditing} close={() => setEditing(null)} changed={changed} />}
       {history && <History doc={history} close={() => setHistory(null)} changed={changed} />}
     </>,

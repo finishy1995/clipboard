@@ -6,7 +6,7 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from ..core import ApiError, check_idempotency_key, iso, new_id, require, text_field, text_terms, utcnow
-from .target_time import parse_target_time
+from .target_time import parse_target_time, validate_postponement
 
 IMAGE_TYPES = {'image/jpeg', 'image/png', 'image/webp'}
 NOTE_PAGE_SIZE = 100
@@ -29,7 +29,7 @@ class AnalysisService:
         self.target_times = db.document_target_times
 
     def _current(self, doc_id: str) -> dict:
-        current = self.documents.find_one({'rootId': doc_id, 'status': 'active'})
+        current = self.documents.find_one({'rootId': doc_id, 'status': 'active'}, {'_id': 1, 'fileIds': 1})
         if current is not None:
             return current
         require(self.documents.find_one({'_id': doc_id, 'rootId': doc_id}, {'_id': 1}) is None,
@@ -69,6 +69,19 @@ class AnalysisService:
                 raise
             row = self.target_times.find_one({'_id': version_id})
         return {'versionId': version_id, 'targetTimeAnalyzed': True, 'targetTime': row['targetTime']}
+
+    def postpone_target_time(self, doc_id: str, payload: dict, timezone: str) -> dict:
+        version_id = self.target(doc_id, payload.get('versionId'))['_id']
+        base = parse_target_time(payload.get('baseTargetTime'))
+        target = parse_target_time(payload.get('targetTime'))
+        require(base and target, '请提交原目标时间和延期时间')
+        validate_postponement(base, target, timezone)
+        # A second tab may have rescheduled the same version since the week was loaded.
+        result = self.target_times.update_one(
+            {'_id': version_id, 'targetTime.precision': base['precision'], 'targetTime.value': base['value']},
+            {'$set': {'targetTime': target}})
+        require(result.matched_count, '目标时间已变化，请刷新后重试', 409)
+        return {'versionId': version_id, 'targetTimeAnalyzed': True, 'targetTime': target}
 
     def put(self, doc_id: str, payload: dict) -> dict:
         current = self.target(doc_id, payload.get('versionId'))

@@ -238,7 +238,7 @@ fieldset { padding: 0; margin: 0; border: 0; min-inline-size: 0; }
 }
 .entry-actions button svg { width: 16px; height: 16px; }
 .entry-actions button:hover:enabled { border-color: transparent; background: var(--hover); color: var(--ink); }
-.entry-actions button.active { color: var(--accent); }
+.entry-actions button.active, .goal-entry .entry-actions button:first-child { color: var(--accent); }
 .search-matches {
   margin-top: 10px; padding: 8px 12px; border-radius: 10px; background: var(--wash);
   color: var(--ink-soft); font-size: .86rem; overflow-wrap: anywhere;
@@ -322,6 +322,25 @@ dialog h3 { margin: 20px 0 8px; color: var(--muted); font-size: .78rem; font-wei
 dialog .dialog-header + h3 { margin-top: 0; }
 dialog .card { padding: 14px 16px; border-color: var(--line-soft); background: var(--wash); box-shadow: none; }
 dialog .card + .card { margin-top: 10px; }
+.postpone { width: min(420px, calc(100% - 24px)); }
+.postpone .segments { margin: 16px 0; }
+.postpone .segments button { flex: 1; min-width: 0; min-height: 40px; padding-inline: 4px; }
+.postpone-inputs { display: flex; align-items: end; gap: 10px; }
+.postpone-inputs label { min-width: 0; color: var(--ink-soft); font-size: .85rem; }
+.postpone-inputs label:first-child { flex: 1; }
+.postpone-inputs input, .postpone-inputs select {
+  display: block; margin-top: 6px; width: 100%; min-width: 0; height: 44px; padding: 6px 8px;
+  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--paper);
+  color: var(--ink); font: inherit; font-size: 16px; font-variant-numeric: tabular-nums;
+}
+.postpone-inputs select { width: 90px; }
+.postpone-preview {
+  margin: 16px 0 6px; padding: 10px 12px; border-radius: var(--radius-sm);
+  color: var(--accent-strong); background: var(--accent-soft); font-size: .9rem;
+}
+.postpone-preview strong { display: inline-block; }
+.postpone .actions button { min-height: 42px; }
+.postpone .error { margin-top: 8px; font-size: .9rem; }
 .version > button { margin-top: 10px; }
 #camera-preview { width: 100%; max-height: 62vh; background: #0f1218; border-radius: 12px; }
 #camera-preview + p { margin-top: 10px; color: var(--muted); font-size: .9rem; }
@@ -397,8 +416,17 @@ dialog .card + .card { margin-top: 10px; }
   .agenda-date { scroll-margin-top: calc(68px + env(safe-area-inset-top)); }
   .announcer { bottom: calc(76px + env(safe-area-inset-bottom)); }
 }
+@media (max-width: 470px) {
+  .goal-entry .entry-actions { margin-inline: -8px; gap: 0; }
+  .goal-entry .entry-actions button {
+    flex: 1 1 0; flex-direction: column; gap: 3px; min-height: 46px; padding-inline: 0; font-size: .76rem;
+  }
+}
 @media (max-width: 360px) {
   .site-tools { gap: 0; }
+  .postpone { padding-inline: 14px; }
+  .postpone-inputs input, .postpone-inputs select { padding-inline: 4px; }
+  .postpone-inputs select { width: 80px; }
   .composer-tools button { padding-inline: 6px; font-size: .86rem; }
 }
 @media (prefers-reduced-motion: reduce) {
