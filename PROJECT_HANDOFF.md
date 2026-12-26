@@ -146,6 +146,21 @@ LaunchAgent 每次启动时读取脚本，沿用原有计划，无需重启应�
 已验证压缩包完整性、文件摘要以及热层备份内的健康归档。应用回退时保留当前私有配置中的 Garmin 密钥隔离，
 执行 `docker tag memory:v0.12.1 memory:latest` 和 `docker compose up -d --no-deps --no-build --pull never clipboard`。
 
+### v0.13.1 记录写入和回忆搜索
+
+2026-12-26 主应用已上线 `8ac525a`。233 项单元测试、11 项独立 MongoDB 8 集成测试、6 项 Node 测试以及
+Chrome 常规与模拟 OSS 冒烟测试均通过。用 Node.js 22 从提交按锁文件重新构建，产物与浏览器测试版本一致。
+基于 `memory:v0.13.0` 离线打包，核对镜像内程序和静态文件摘要后只重建主应用，已标记 `memory:v0.13.1`。
+
+程序快照及构建配方保存在 `.deploy-backups/v0.13.1-20261226-221804.5SgsY5CX/`，配套备份位于
+`backups/predeploy-v0.13.1-20261226-221804.5SgsY5CX/20261226-221944/`。数据库与文件归档的 SHA-256 和 gzip 完整性均已验证，
+同时核对了热层内的健康归档。宿主机只读检查通过，首页、manifest、Service Worker、存储和新接口参数均符合预期。
+部署前后均为 294 条有效记录、318 个版本、48 条文件元数据，无待切换版本。MongoDB、备份和 Garmin 容器未重启。
+公网与实际使用验收由用户负责。
+
+本次无数据或索引迁移。回退时执行 `docker tag memory:v0.13.0 memory:latest` 和
+`docker compose up -d --no-deps --no-build --pull never clipboard`，沿用现有生产配置和数据卷。
+
 ### Garmin 独立采集器
 
 2026-12-26 已在生产 Mac 启用 `memory-garmin`。健康数据与普通记录分开存放。历史数据仅从用户提供的
