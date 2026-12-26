@@ -1,0 +1,31 @@
+name: memory-garmin
+services:
+  garmin:
+    image: memory-garmin:local
+    build:
+      context: .
+      dockerfile: garmin/Dockerfile
+    container_name: memory-garmin
+    restart: unless-stopped
+    init: true
+    read_only: true
+    environment:
+      GARMIN_API_KEY: ${GARMIN_API_KEY:?请在私有配置中设置 Garmin 密钥}
+      MONGO_URI: ${MONGO_URI:?请在私有配置中设置数据库连接}
+      HOT_ROOT: /data/hot/files
+    networks: [database]
+    volumes:
+      - clipboard-data:/data
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+volumes:
+  clipboard-data:
+    external: true
+    name: lan-clipboard-8016-data
+
+networks:
+  database:
+    external: true
+    name: mongodb-shared

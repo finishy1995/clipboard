@@ -50,3 +50,7 @@
 !tests/*.py
 !tests/*.cjs
 **/__pycache__/
+!compose.garmin.yaml
+!garmin/
+!garmin/Dockerfile
+!garmin/Dockerfile.dockerignore

@@ -459,6 +459,41 @@ OSS 对象字节由独立的跨区域副本保管。本地备份恢复时也需�
 - 导入正文未变化则跳过，变化时对同一记录追加版本，包含本地编辑在内的旧版本仍可查看。
   收到取消通知时只为已导入的事件追加取消版本，新版本目标为 `null`。不向 Google 写入任何内容。
 
+## Garmin 健康数据增量采集
+
+`compose.garmin.yaml` 单独运行一个后台采集器，适用于一个 Garmin 中国区账号。手表先同步到 Garmin Connect，
+采集器通过 [Personal API](https://developer.garmin.com/gc-developer-program/personal/swagger-docs/) 读取云端已有数据。
+没有新增网页、HTTP 接口或模型调用。健康数据与普通记录、附件、搜索、目标和夜间整理分开。
+
+- 首次启动只取上海当天。此后每天北京时间 02:00 核对含当天的最近 3 天，周日扩大到 30 天。
+  停机时漏掉的日期和周日检查会在恢复后补跑。在线请求最早到首次启用日，历史导出包单独处理。
+- 采集每日概况、全天及静息心率、夜间 HRV、睡眠时段与分期、血氧、身体电量、呼吸、压力、步数、距离、
+  热量和可用的最大摄氧量。运动按日分页获取列表与详情，有原始文件时保留 Garmin 提供的 ZIP（可能含 FIT）。
+  数据取决于设备设置、佩戴与手机同步。缺测不补零，血氧单次读数与小时均值分开保存。
+- 时间点使用 UTC，日期按 Garmin 来源日归档。保留原始本地时刻和可识别的时差，跨夜 HRV 按对应睡眠日归档。
+  新数据补充已有字段，同一指标同一时刻按最新响应更新，已有的其他时间点保留。
+- 配置使用私有 `.secrets/memory.env` 中的 `GARMIN_API_KEY` 和 `MONGO_URI`。令牌只驻留内存，
+  只向 `personal.connectapi.garmin.cn` 发请求，每秒最多一次。授权失败会尝试重新换取令牌。
+  请求失败的日期留在队列，通常 15 分钟后重试，服务端要求等待更久时遵从其退避时间。
+  密钥到期需要更换同一账号的密钥并重建采集容器，详见 `PROJECT_HANDOFF.md`。
+
+| 集合 | 内容与约束 |
+| --- | --- |
+| `health_raw` | 原始 JSON 只追加，按来源、日期、类型、分页位置或运动编号和内容 SHA-256 去重。导出数据关联原始归档 |
+| `health_daily` | 每个来源、日期一条汇总，`rawIds` 指向来源，保留实际收到的字段 |
+| `health_metrics` | 每个来源、日期、指标一条，`samples` 包含时间和数值，按 UTC 升序排列。用普通集合保存时间序列，便于唯一索引去重并兼容现有逐集合备份 |
+| `health_files` | 归档标识、热层路径、长度、摘要和提交状态。字节通过 `FileStore` 落盘，单个压缩包上限 100 MiB，不进入数据库 |
+| `health_sync` | 首次启用日期、已排程日期、待办日期、最近尝试与成功时间、重试时间及脱敏错误 |
+
+`app/services/garmin_api.py` 负责授权与只读请求，`garmin_metrics.py` 负责标准化，`garmin_store.py` 负责持久化，
+`garmin_sync.py` 负责排程与补采。`scripts/garmin_worker.py` 是容器入口，在共享热层目录上加独占锁。
+隔离测试使用虚构的 API 响应、临时目录和 mongomock。真实数据库测试只对独立测试库运行。
+
+```sh
+.venv/bin/pytest tests/test_garmin*.py
+TEST_MONGO_URI="$ISOLATED_TEST_MONGO_URI" .venv/bin/pytest -m integration tests/test_garmin_sync.py
+```
+
 ## 测试与验证
 
 本地使用 Node.js 22 和锁文件构建，再运行 Python 测试。Docker 构建在 Node 阶段生成同一产物，运行镜像只包含静态文件和 Python 应用。

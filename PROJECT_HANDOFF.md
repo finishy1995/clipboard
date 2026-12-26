@@ -134,6 +134,44 @@ Service Worker 接管页面后刷新，记录草稿沿用同一个 IndexedDB。
 2026-12-16，本机 `memory-analysis` 脚本将批量整理和处理回答的模型固定为 `gpt-6.3-astra`，推理强度为中（`medium`）。
 LaunchAgent 每次启动时读取脚本，沿用原有计划，无需重启应用。
 
+### Garmin 独立采集器
+
+2026-12-26 已在生产 Mac 启用 `memory-garmin`。健康数据与普通记录分开存放。历史数据仅从用户提供的
+Garmin 导出包一次性提取，过滤账号资料、头像和设备设置等内容。健康归档通过热层保存，按原始日界处理
+每日统计，按睡眠窗口归属夜间 HRV。FIT 使用 Garmin 官方 SDK 离线解析，常驻服务不依赖 FIT SDK。
+上线时核对了账号匹配、原始文件摘要、采样去重和引用完整性。首次在线采集成功，起点为启用日。
+应用、数据库、备份容器及它们的配置保持不变。上线前程序快照在 `.deploy-backups/garmin-20261226-203544/`，
+不停机导出的本地备份在 `backups/predeploy-garmin-20261226-203544/`。
+程序快照内的 `offline/rebuild.py` 仅用于这次导出格式。使用 Python 3.12 和同目录的 `requirements.txt`，
+传入恢复出的健康 ZIP 路径可在内存中复算历史汇总和序列。脚本只打印数量，不连接数据库。
+这批数据的离线重算已与导入前的投影逐项比对，在线增量另由 `health_raw` 保留。
+
+采集器使用独立 Compose 项目，无监听端口。首次部署前需要本机已有 `memory:latest` 镜像、数据库网络和热层卷。
+在权限为 0600 的 `.secrets/memory.env` 中配置同一账号的 `GARMIN_API_KEY` 与现有 `MONGO_URI`。
+主应用也读取该文件，生产私有 `compose.override.yaml` 在 `services.clipboard.environment` 中将
+`GARMIN_API_KEY` 设为空字符串，避免重建网页服务时将密钥传给它。独立的 Garmin 项目只加载自己的编排文件。
+确保 shell 没有同名变量覆盖。不要打印 Compose 展开结果、容器环境或原始数据。
+在仓库根目录执行以下命令，只更新采集器。更换密钥时跳过构建，重新执行启动命令。
+
+```sh
+docker build --network=none --pull=false -f garmin/Dockerfile -t memory-garmin:local .
+docker compose -f compose.garmin.yaml --env-file .secrets/memory.env up -d --no-deps --no-build --pull never garmin
+```
+
+宿主机只读检查可用以下命令。确认 `lastSuccess` 时间与计划相符、`pending` 为空、`error` 为空。
+`scheduledThrough` 只代表日期已经入队。失败时先看阶段和 HTTP 状态，再查授权、网络或存储。
+
+```sh
+docker logs --tail 10 memory-garmin
+docker exec memory-garmin python -c "import os; from app.db import connect; print(connect(os.environ['MONGO_URI']).health_sync.find_one({'_id':'garmin'}, {'lastSuccess':1,'pending':1,'retryAt':1,'error':1}))"
+```
+
+暂停或撤回本次接入只需 `docker stop memory-garmin`。恢复用 `docker start memory-garmin`。
+更新前给现有镜像另打标签，版本回退时将旧镜像重新标记为 `memory-garmin:local` 再执行上面的启动命令。
+保留健康集合、队列和热层文件。整库恢复时先停采集器，恢复后再启用。
+现有异地备份覆盖普通集合和热层，附件计数只核对普通记录引用。恢复时另按 `health_files` 中已提交文件的
+路径、长度和 SHA-256 核对健康归档，并检查 `health_daily`、`health_metrics` 到原始记录的引用。
+
 ## 回滚
 
 1. 查看 `docker compose ps` 和 `docker compose logs clipboard`。
