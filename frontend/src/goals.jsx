@@ -113,7 +113,14 @@ export const Goals = memo(function Goals({ active, goalWeeks, actions }) {
   }, [active, load, next, selectedWeek, weeks]);
 
   function entries(documents) {
-    return documents.map(doc => <DocumentCard key={doc.id} doc={doc} actions={actions} targetZone={data.timezone} />);
+    return documents.map(doc => {
+      const key = doc.id + (doc.eventKind || '');
+      const card = <DocumentCard key={key} doc={doc} actions={actions} targetZone={data.timezone} />;
+      if (doc.eventKind !== 'original') return card;
+      return <details className="previous-ticket" key={key}>
+        <summary>已改签 · 展开原票 {doc.targetTime.value.slice(11)}</summary>{card}
+      </details>;
+    });
   }
 
   function goTo(day) {

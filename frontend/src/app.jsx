@@ -5,19 +5,23 @@ import { Composer } from './composer.jsx';
 import { useDocumentActions } from './document-card.jsx';
 import { Goals, useGoalWeeks } from './goals.jsx';
 import { Memory } from './memory.jsx';
+import { Review } from './review.jsx';
+import { Learning } from './learning.jsx';
 import { Questions } from './questions.jsx';
 import { useInstall, useShellUpdates } from './pwa.js';
 import { Icon, ImageViewer, Modal, Workspace } from './shared.jsx';
 import { Settings, TASKS } from './settings.jsx';
 import { SystemStatus } from './status.jsx';
 import './style.css';
+import './insights.css';
 
-const PAGES = [['memory', '回忆'], ['record', '记录'], ['target', '目标'], ['settings', '设置']];
+const PAGES = [['memory', '回忆'], ['record', '记录'], ['target', '目标'], ['review', '回顾'], ['settings', '设置']];
+const personal = page => page === 'profile' || page === 'events';
 const taskFor = page => TASKS.find(task => page === 'settings-' + task.key);
 
 function currentPage() {
   const page = new URL(location.href).searchParams.get('page');
-  return PAGES.some(([key]) => key === page) || taskFor(page) ? page : 'record';
+  return PAGES.some(([key]) => key === page) || taskFor(page) || personal(page) ? page : 'record';
 }
 
 function pageUrl(page) {
@@ -53,7 +57,9 @@ function App() {
   const { actions, dialogs } = useDocumentActions({
     notify, onEditing: setEditing, onEditDirty: setEditDirty, changed, goalWeeks,
   });
-  const workspace = useMemo(() => ({ notify, setImage }), [notify]);
+  const [formOpen, setFormOpen] = useState(false);
+  const formGuard = useRef(null);
+  const workspace = useMemo(() => ({ notify, setImage, setFormOpen, formGuard }), [notify]);
   const [draft] = useState(() => createComposerDraft(notify, changed));
   // Only the composer needs to render individual keystrokes and upload progress.
   const draftBusy = useSyncExternalStore(draft.subscribe, () => {
@@ -62,12 +68,20 @@ function App() {
   });
   const install = useInstall();
   const updates = useShellUpdates(Boolean(draftBusy ||
-    questionDirty || settingsDirty || editing || camera || statusOpen || installHelp || image));
+    questionDirty || settingsDirty || editing || camera || statusOpen || installHelp || image || formOpen));
 
   useEffect(() => {
     draft.restore();
     const online = () => draft.retry();
-    const pop = () => { setPage(currentPage()); setImage(null); };
+    const pop = () => {
+      const form = formGuard.current;
+      if (form && !form.close()) {
+        history.pushState(null, '', form.url);
+        return;
+      }
+      setPage(currentPage());
+      setImage(null);
+    };
     window.addEventListener('online', online);
     window.addEventListener('popstate', pop);
     return () => {
@@ -77,11 +91,11 @@ function App() {
   }, [draft]);
 
   useEffect(() => {
-    if (!settingsDirty && !questionDirty && !editDirty && draftBusy !== 'saving') return;
+    if (!formOpen && !settingsDirty && !questionDirty && !editDirty && draftBusy !== 'saving') return;
     const warn = event => { event.preventDefault(); event.returnValue = true; };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [settingsDirty, editDirty, questionDirty, draftBusy]);
+  }, [settingsDirty, editDirty, questionDirty, draftBusy, formOpen]);
 
   function navigate(event, next) {
     if (event.button !== 0 || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -116,7 +130,7 @@ function App() {
         </a>
         <nav className="site-nav" aria-label="主导航">
           {PAGES.map(([key, label]) => <a key={key} href={pageUrl(key)}
-            aria-current={(task ? 'settings' : page) === key ? 'page' : undefined} onClick={event => navigate(event, key)}>
+            aria-current={(task || personal(page) ? 'settings' : page) === key ? 'page' : undefined} onClick={event => navigate(event, key)}>
             <Icon name={key} /><span>{label}</span></a>)}
         </nav>
         <div className="site-tools">
@@ -137,6 +151,9 @@ function App() {
         <Questions active={page === 'record'} onDirty={setQuestionDirty} />
       </div>
       <div hidden={page !== 'target'}><Goals active={page === 'target'} goalWeeks={goalWeeks} actions={actions} /></div>
+      {page === 'review' && <Review revision={revision} changed={changed} />}
+      {personal(page) && <Learning key={page} page={page} revision={revision} changed={changed}
+        refreshGoals={goalWeeks.refresh} back={{ href: pageUrl('settings'), onClick: event => navigate(event, 'settings') }} />}
       {(task || page === 'settings') && <Settings key={settingsRevision} task={task} navigate={navigate}
         pageUrl={pageUrl} onDirty={setSettingsDirty} />}
     </main>

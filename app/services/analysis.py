@@ -6,6 +6,8 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from ..core import ApiError, check_idempotency_key, iso, new_id, require, text_field, text_terms, utcnow
+from . import events
+from .google_calendar import calendar_event_time
 from .target_time import parse_target_time, validate_postponement
 
 IMAGE_TYPES = {'image/jpeg', 'image/png', 'image/webp'}
@@ -53,6 +55,12 @@ class AnalysisService:
         return {'versionId': version_id, 'targetTimeAnalyzed': row is not None,
                 'targetTime': row['targetTime'] if row else None}
 
+    def event_preview(self, before: str | None) -> dict:
+        return events.event_preview(self.documents.database, before)
+
+    def apply_events(self, payload: dict) -> dict:
+        return events.apply_events(self.documents.database, payload)
+
     def put_target_time(self, doc_id: str, payload: dict) -> dict:
         version_id = self.target(doc_id, payload.get('versionId'))['_id']
         require('targetTime' in payload, '请提交目标时间或 null')
@@ -60,9 +68,17 @@ class AnalysisService:
         only_if_pending = payload.get('onlyIfPending', False)
         require(type(only_if_pending) is bool, 'onlyIfPending 必须为布尔值')
         fields = {'targetTime': target_time}
-        operator = '$setOnInsert' if only_if_pending else '$set'
+        if only_if_pending:
+            doc = self.documents.find_one({'_id': version_id, 'status': 'active'}, {'content': 1, 'source.kind': 1})
+            require(doc is not None, '记录版本已变化，请刷新后重试', 409)
+            evidence = self.analysis.find_one({'_id': version_id}, events.EVIDENCE_FIELDS) or {}
+            fields = events.derived_event(doc, target_time, evidence, automatic=True) or fields
+            update = {'$setOnInsert': fields}
+        else:
+            # An explicit correction invalidates the previous version-specific projection.
+            update = {'$set': fields, '$unset': {'event': '', 'planTime': ''}}
         try:
-            row = self.target_times.find_one_and_update({'_id': version_id}, {operator: fields},
+            row = self.target_times.find_one_and_update({'_id': version_id}, update,
                                                         upsert=True, return_document=ReturnDocument.AFTER)
         except DuplicateKeyError:
             if not only_if_pending:
@@ -76,10 +92,17 @@ class AnalysisService:
         target = parse_target_time(payload.get('targetTime'))
         require(base and target, '请提交原目标时间和延期时间')
         validate_postponement(base, target, timezone)
+        changes = {'targetTime': target, 'postponed': True}
+        calendar = self.documents.find_one(
+            {'_id': version_id, 'status': 'active', 'source.kind': 'google_calendar'},
+            {'content': 1, 'source.kind': 1})
+        if calendar:
+            previous = self.target_times.find_one({'_id': version_id}, {'eventTime': 1}) or {}
+            changes['eventTime'] = previous.get('eventTime') or calendar_event_time(calendar) or base
         # A second tab may have rescheduled the same version since the week was loaded.
         result = self.target_times.update_one(
             {'_id': version_id, 'targetTime.precision': base['precision'], 'targetTime.value': base['value']},
-            {'$set': {'targetTime': target}})
+            {'$set': changes, '$unset': {'event': '', 'planTime': ''}})
         require(result.matched_count, '目标时间已变化，请刷新后重试', 409)
         return {'versionId': version_id, 'targetTimeAnalyzed': True, 'targetTime': target}
 

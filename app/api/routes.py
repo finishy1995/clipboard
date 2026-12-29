@@ -10,9 +10,10 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.datastructures import UploadFile
 
 from ..core import ApiError, require
-from .deps import require_analysis_token, require_assistant, require_reader, require_token
+from .deps import require_analysis_token, require_assistant, require_owner, require_reader, require_token
 
 router = APIRouter(prefix='/api', dependencies=[Depends(require_token)])
+owner_router = APIRouter(prefix='/api', dependencies=[Depends(require_owner)])
 reader_router = APIRouter(prefix='/api', dependencies=[Depends(require_reader)])
 analysis_router = APIRouter(prefix='/api', dependencies=[Depends(require_analysis_token)])
 assistant_router = APIRouter(prefix='/api/assistant', dependencies=[Depends(require_assistant)])
@@ -44,6 +45,72 @@ async def read_json(request: Request) -> dict:
         raise ApiError(400, '请求格式无效')
     require(isinstance(payload, dict), '请求格式无效')
     return payload
+
+
+@owner_router.get('/events/preview', summary='预览车票时间和日记计划')
+def event_preview(request: Request, before: str | None = None):
+    return feedback_response(request.app.state.analysis.event_preview(before))
+
+
+@owner_router.post('/events/apply', summary='确认选中的时间调整')
+async def apply_events(request: Request):
+    return feedback_response(await run_in_threadpool(request.app.state.analysis.apply_events, await read_json(request)))
+
+
+@owner_router.get('/reviews', summary='按周或月回顾记录、日程和项目')
+def review(request: Request, period: str = 'week', date: str | None = None):
+    return feedback_response(request.app.state.reviews.report(period, date))
+
+
+@owner_router.get('/projects', summary='查看跟踪项目')
+def projects(request: Request):
+    return feedback_response(request.app.state.reviews.list_projects())
+
+
+@owner_router.post('/projects', summary='创建跟踪项目')
+async def new_project(request: Request):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.reviews.create_project, await read_json(request), request.headers.get('idempotency-key')))
+
+
+@owner_router.get('/projects/{project_id}', summary='查看项目时间线和相关记录')
+def project(request: Request, project_id: str, before: str | None = None):
+    return feedback_response(request.app.state.reviews.project(project_id, before))
+
+
+@owner_router.post('/projects/{project_id}/entries', summary='追加项目标记和依据')
+async def add_entry(request: Request, project_id: str):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.reviews.add_entry, project_id, await read_json(request), request.headers.get('idempotency-key')))
+
+
+@owner_router.get('/profile', summary='查看私人学习记录')
+def profile(request: Request, before: str | None = None):
+    return feedback_response(request.app.state.feedback.learning.list(before))
+
+
+@owner_router.post('/profile', summary='添加私人学习记录')
+async def add_profile_item(request: Request):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.feedback.learning.create, await read_json(request), request.headers.get('idempotency-key')))
+
+
+@owner_router.patch('/profile/{item_id}', summary='纠正、确认或停用私人学习记录')
+async def edit_profile_item(request: Request, item_id: str):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.feedback.learning.edit, item_id, await read_json(request)))
+
+
+@owner_router.post('/profile/{item_id}/preview', summary='预览适用的历史记录')
+async def preview_alias(request: Request, item_id: str):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.feedback.learning.preview, item_id, await read_json(request)))
+
+
+@owner_router.post('/profile/{item_id}/apply', summary='仅对选中版本补充检索别名')
+async def apply_alias(request: Request, item_id: str):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.feedback.learning.apply, item_id, await read_json(request)))
 
 
 @router.get('/tasks', summary='查看后台任务设置')

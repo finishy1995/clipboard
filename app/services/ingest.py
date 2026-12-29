@@ -176,8 +176,14 @@ class IngestService:
 
         self.finish_pending(root_id)
         current = self.documents.find_one({'rootId': root_id, 'status': 'active'})
-        require(current is not None, '这条记录不存在', 404)
-        require(current['_id'] == base_version_id, '这条记忆已在别处修改，请刷新后重试', 409)
+        if current is None or current['_id'] != base_version_id:
+            # A concurrent activation can briefly leave no active version after finish_pending.
+            if (found := self.existing(key)) is not None:
+                return self._replay(found, root_id, content, base_version_id), False
+            if current is None:
+                root = self.documents.find_one({'_id': root_id, 'rootId': root_id}, {'_id': 1})
+                require(root is not None, '这条记录不存在', 404)
+            raise ApiError(409, '这条记忆已在别处修改，请刷新后重试')
         if current.get('content') == content or document_content(current) == content:
             return current, False
         require(content.strip() or current.get('fileIds'), '文字和文件不能同时为空')

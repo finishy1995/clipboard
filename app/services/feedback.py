@@ -8,9 +8,9 @@ from pymongo.database import Database
 
 from ..core import iso, new_id, require, text_field, text_terms, utcnow
 from .analysis import AnalysisService
+from .learning import LearningService
 
 PAGE_SIZE = 20
-PROFILE_PAGE_SIZE = 100
 
 
 def _public(row: dict) -> dict:
@@ -22,6 +22,7 @@ class FeedbackService:
     def __init__(self, db: Database, analysis: AnalysisService):
         self.questions = db.assistant_questions
         self.analysis = analysis
+        self.learning = LearningService(db)
 
     def _page(self, filters: dict, before: str | None, *, size: int = PAGE_SIZE) -> tuple[list, str | None]:
         if before:
@@ -73,12 +74,7 @@ class FeedbackService:
                 'nextCursor': cursor}
 
     def profile(self, before: str | None) -> dict:
-        rows, cursor = self._page({'processedAt': {'$exists': True},
-                                   'result.observations.0': {'$exists': True}}, before,
-                                  size=PROFILE_PAGE_SIZE)
-        return {'evidence': [{'questionId': row['_id'], 'learnedAt': iso(row['processedAt']),
-                              'observations': row['result']['observations']} for row in rows],
-                'nextCursor': cursor}
+        return self.learning.evidence(before)
 
     def process(self, question_id: str, payload: dict) -> dict:
         row = self.questions.find_one({'_id': question_id})

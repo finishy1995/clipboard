@@ -42,6 +42,8 @@ def ensure_indexes(db: Database) -> None:
     _index(documents, 'active_captured', [('capturedAt', DESCENDING)], partialFilterExpression=ACTIVE)
     _index(db.calendar_events, 'calendar_series', [('series', ASCENDING)], sparse=True)
     _index(db.document_target_times, 'target_value', [('targetTime.value', ASCENDING)], sparse=True)
+    _index(db.document_target_times, 'plan_value', [('planTime.value', ASCENDING)], sparse=True)
+    _index(db.document_target_times, 'calendar_event_time', [('eventTime.value', ASCENDING)], sparse=True)
     _index(documents, 'active_revised', [('revisedAt', DESCENDING), ('_id', DESCENDING)],
            partialFilterExpression=ACTIVE)
     _index(documents, 'active_pinned_revised', [('revisedAt', DESCENDING), ('_id', DESCENDING)],
@@ -60,5 +62,11 @@ def ensure_indexes(db: Database) -> None:
     _index(db.document_analysis_notes, 'analysis_notes_version', [('versionId', ASCENDING), ('_id', DESCENDING)])
     _index(db.assistant_questions, 'question_version', [('versionId', ASCENDING)], unique=True)
     _index(db.assistant_questions, 'question_status', [('status', ASCENDING), ('_id', DESCENDING)])
+    _index(db.profile_items, 'profile_request_id', [('requestId', ASCENDING)], unique=True, sparse=True)
+    _index(db.review_projects, 'project_request_id', [('idempotencyKey', ASCENDING)], unique=True)
+    _index(db.project_entries, 'entry_request_id', [('idempotencyKey', ASCENDING)], unique=True)
+    _index(db.project_entries, 'project_timeline', [('projectId', ASCENDING), ('createdAt', DESCENDING)])
+    _index(db.project_entries, 'review_timeline', [('createdAt', DESCENDING)])
+    _index(db.project_entries, 'entry_source', [('versionId', ASCENDING), ('projectId', ASCENDING)])
     _index(db.analysis_runs, 'analysis_run_time', [('finishedAt', DESCENDING)])
     _index(db.analysis_runs, 'successful_analysis_run_time', [('ok', ASCENDING), ('finishedAt', DESCENDING)])

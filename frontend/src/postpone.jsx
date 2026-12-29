@@ -1,31 +1,32 @@
 import { useState } from 'react';
 import { api, documentPath } from './api.js';
-import { isoWeek, localHour, periodOptions, targetLabel } from './goal-time.js';
+import { isoWeek, localMinute, periodOptions, targetLabel } from './goal-time.js';
 import { Modal, useWorkspace } from './shared.jsx';
 
-const PERIODS = [['month', '月'], ['week', '周'], ['day', '天'], ['hour', '小时']];
+const PERIODS = [['month', '月'], ['week', '周'], ['day', '天'], ['hour', '小时'], ['minute', '分钟']];
 const HOURS = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0'));
 
 export function Postpone({ doc, timezone, close, updateDocument, refresh }) {
   const { notify } = useWorkspace();
   const base = doc.targetTime;
-  const [now] = useState(() => localHour(timezone));
-  const [precision, setPrecision] = useState(base.precision === 'minute' ? 'hour' : base.precision);
+  const [now] = useState(() => localMinute(timezone));
+  const [precision, setPrecision] = useState(base.precision);
   const [inputs, setInputs] = useState({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const { suggestion, min } = periodOptions(precision, base, now);
   const month = precision === 'month';
   const hourly = precision === 'hour';
+  const precise = precision === 'minute';
   const day = inputs[precision]?.day ?? suggestion?.slice(0, 10) ?? '';
-  const hour = inputs.hour?.hour ?? suggestion?.slice(11) ?? '';
+  const hour = inputs[precision]?.hour ?? suggestion?.slice(11) ?? '';
   const valid = month ? /^\d{4}-(0[1-9]|1[0-2])$/.test(day) : /^\d{4}-\d\d-\d\d$/.test(day);
-  const value = hourly ? day + 'T' + hour : precision === 'week' && valid ? isoWeek(day) : day;
+  const value = hourly || precise ? day + 'T' + hour : precision === 'week' && valid ? isoWeek(day) : day;
   const target = { precision, value };
-  const allowed = valid && min && (hourly ? value : day) >= min;
+  const allowed = valid && min && (!precise || /^\d\d:\d\d$/.test(hour)) && (hourly || precise ? value : day) >= min;
 
   function change(day, hour) {
-    if (hourly && day === min?.slice(0, 10) && hour < min.slice(11)) hour = min.slice(11);
+    if ((hourly || precise) && day === min?.slice(0, 10) && hour && hour < min.slice(11)) hour = min.slice(11);
     setInputs({ ...inputs, [precision]: { day, hour } });
     setError('');
   }
@@ -42,7 +43,8 @@ export function Postpone({ doc, timezone, close, updateDocument, refresh }) {
       if (result.versionId !== doc.versionId || result.targetTime?.precision !== precision || result.targetTime.value !== value) {
         throw new Error('未能确认延期结果，请刷新周历后重试');
       }
-      updateDocument({ ...doc, targetTime: result.targetTime });
+      if (doc.eventKind) refresh();
+      else updateDocument({ ...doc, targetTime: result.targetTime });
       close();
       notify('已延期到' + targetLabel(result.targetTime));
     } catch (error) {
@@ -71,6 +73,10 @@ export function Postpone({ doc, timezone, close, updateDocument, refresh }) {
               max={month ? '9999-12' : '9999-12-31'} placeholder={month ? 'YYYY-MM' : 'YYYY-MM-DD'}
               onChange={event => change(event.target.value, hour)} />
           </label>
+          {precise && <label>时间
+            <input type="time" value={hour} required min={day === min?.slice(0, 10) ? min.slice(11) : undefined}
+              onChange={event => change(day, event.target.value)} />
+          </label>}
           {hourly && <label>整点
             <select value={hour} onChange={event => change(day, event.target.value)}>
               {HOURS.map(h => <option key={h} value={h} disabled={day + 'T' + h < min}>{h}:00</option>)}

@@ -3,6 +3,7 @@ import { api, documentPath } from './api.js';
 import { byteLength, formatShortTime, formatTime, randomKey } from './format.js';
 import { MAX_TEXT_BYTES } from './composer-draft.js';
 import { Postpone } from './postpone.jsx';
+import { ProjectEditor } from './projects.jsx';
 import { DocumentContent, Highlight, Icon, Modal, ReadState, useWorkspace } from './shared.jsx';
 
 async function copyText(text) {
@@ -142,18 +143,23 @@ export const DocumentCard = memo(function DocumentCard({ doc, query, actions, ta
       {doc.editedAt && <span title={formatTime(doc.editedAt)}>编辑于 {formatShortTime(doc.editedAt)}</span>}
       {doc.pinned && <span className="pin-badge"><Icon name="pin" />已置顶</span>}
     </header>
-    <DocumentContent doc={doc} query={query} />
+    {target && doc.eventText && <p className="event-hint">{doc.eventText}</p>}
+    {target && doc.eventKind === 'plan' ? <details><summary>查看原日记</summary><DocumentContent doc={doc} /></details> :
+      <DocumentContent doc={doc} query={query} />}
     {!!doc.searchMatches?.length && <p className="search-matches">
       <strong>整理结果</strong> <Highlight text={doc.searchMatches.join(' · ')} query={query} />
     </p>}
     <footer className="actions entry-actions">
-      {target && <button type="button" disabled={Boolean(pinning)} onClick={() => actions.postpone({ doc, timezone: targetZone })}>
+      {target && !['diary', 'plan', 'original'].includes(doc.eventKind) &&
+        <button type="button" disabled={Boolean(pinning)} onClick={() => actions.postpone({ doc, timezone: targetZone })}>
         <Icon name="postpone" />延期</button>}
       {doc.content && <button type="button" onClick={async () => {
         try { await copyText(doc.content); notify('已复制文字'); }
         catch (error) { notify(error.message, true); }
       }}><Icon name="copy" />复制</button>}
       <button type="button" onClick={() => edit(doc)}><Icon name="edit" />编辑</button>
+      {!target && <button type="button" onClick={() => actions.mark({ documentId: doc.id, versionId: doc.versionId,
+        excerpt: doc.content.slice(0, 140) })}><Icon name="project" />加入项目</button>}
       {doc.version > 1 && <button type="button" onClick={() => history(doc)}><Icon name="history" />历史版本</button>}
       <button type="button" className={doc.pinned ? 'active' : ''} aria-label={doc.pinned ? '取消置顶这条记忆' : '置顶这条记忆'}
         disabled={Boolean(pinning)} onClick={() => togglePin(doc)}><Icon name="pin" />{doc.pinned ? '取消置顶' : '置顶'}</button>
@@ -166,11 +172,15 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
   const [postponing, setPostponing] = useState(null);
   const [history, setHistory] = useState(null);
   const [pinning, setPinning] = useState(null);
+  const [mark, setMark] = useState(null);
   const { updateDocument, refresh } = goalWeeks;
   const changed = useCallback(doc => {
-    updateDocument(doc);
+    // Editing either side of a rebooking can change a different card's event state.
+    if (Object.values(goalWeeks.weeks).some(w => w.data?.documents.some(row =>
+      row.eventRelatedId === doc.id && row.versionId !== doc.versionId))) refresh();
+    else updateDocument(doc);
     invalidateMemory();
-  }, [updateDocument, invalidateMemory]);
+  }, [goalWeeks.weeks, refresh, updateDocument, invalidateMemory]);
   useEffect(() => {
     onEditing(Boolean(editing || history || pinning || postponing));
   }, [editing, history, pinning, postponing, onEditing]);
@@ -183,18 +193,20 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
     setPinning(doc.id);
     try {
       const { document } = await api(`${documentPath(doc.id)}/pin`, { method: 'PATCH', json: { pinned: !doc.pinned } });
-      changed(document);
+      updateDocument(document);
+      invalidateMemory();
       notify(doc.pinned ? '已取消置顶' : '记忆已置顶');
     } catch (error) {
       notify(error.message, true);
     } finally {
       setPinning(null);
     }
-  }, [pinning, changed, notify]);
+  }, [pinning, updateDocument, invalidateMemory, notify]);
 
   const actions = useMemo(() => ({
     edit: doc => setEditing({ doc, text: doc.content }),
     postpone: setPostponing,
+    mark: setMark,
     history: setHistory,
     pinning,
     togglePin,
@@ -202,6 +214,8 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
   return {
     actions,
     dialogs: <>
+      {mark && <ProjectEditor record={mark} close={() => setMark(null)}
+        saved={(id, keepOpen) => { if (!keepOpen) setMark(null); }} />}
       {postponing && <Postpone {...postponing} close={() => setPostponing(null)}
         updateDocument={updateDocument} refresh={refresh} />}
       {editing && <Edit edit={editing} setEdit={setEditing} close={() => setEditing(null)} changed={changed} />}

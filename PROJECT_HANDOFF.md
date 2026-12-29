@@ -161,6 +161,19 @@ Chrome 常规与模拟 OSS 冒烟测试均通过。用 Node.js 22 从提交按�
 本次无数据或索引迁移。回退时执行 `docker tag memory:v0.13.0 memory:latest` 和
 `docker compose up -d --no-deps --no-build --pull never clipboard`，沿用现有生产配置和数据卷。
 
+### v0.14.0 回顾、项目和个人画像（待发布）
+
+此版本只在隔离环境验证。发布前照常备份应用、数据库、文件和现用的整理脚本。先更新主应用，再同步
+`skills/memory-analysis` 到定时任务使用的本机目录，以便新整理保留明确的分钟。无需调整生产配置、日历和 Garmin 任务。
+
+启动会为 `profile_items`、`review_projects`、`project_entries` 建索引，为 `document_target_times` 增加
+`plan_value` 和 `calendar_event_time` 稀疏索引。报告随页面读取生成，无新增定时任务。所有者接口需要配置
+`API_TOKENS`，整理助手继续使用独立凭据。历史记录没有启动迁移，所有者可在设置里分别预览并确认别名和时间调整。
+已有的手动延期和日历原时间无法一概从旧数据判断，缺乏依据时保留现有值。
+
+回退到上版前暂停整理任务。旧服务读取原始回答时不会使用新版画像的纠正和停用状态，恢复整理前需核对这部分差异。
+保留新增集合、索引及目标整理字段。旧版无法展示新关联，原文、附件和版本仍可用。
+
 ### Garmin 独立采集器
 
 2026-12-26 已在生产 Mac 启用 `memory-garmin`。健康数据与普通记录分开存放。历史数据仅从用户提供的

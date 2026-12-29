@@ -22,6 +22,13 @@ export function updateWeek(week, change) {
   const index = items.findIndex(doc => doc.id === change.id);
   const old = items[index];
   if (old && old.version > change.version) return week;
+  if (old && !change.targetTime) {
+    // A diary and its plan can be on the same page. Both refer to one version.
+    const documents = change.version > old.version
+      ? items.filter(doc => doc.id !== change.id)
+      : items.map(doc => doc.id === change.id ? { ...doc, pinned: change.pinned, pinnedAt: change.pinnedAt } : doc);
+    return { ...week, documents };
+  }
   if (change.targetTime && contains(week, change.targetTime)) {
     const documents = items.slice();
     if (old) documents.splice(index, 1);
@@ -31,8 +38,6 @@ export function updateWeek(week, change) {
   }
   if (!old) return week;
   const documents = items.slice();
-  // A new version has no target yet. A moved target may belong to another week.
-  if (change.version > old.version || change.targetTime) documents.splice(index, 1);
-  else documents[index] = { ...old, pinned: change.pinned, pinnedAt: change.pinnedAt };
+  documents.splice(index, 1);
   return { ...week, documents };
 }

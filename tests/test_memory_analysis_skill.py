@@ -222,3 +222,13 @@ def test_scheduled_launch_waits_for_server(tmp_path, monkeypatch):
         request.return_value = {'due': True}
         assert skill.main() == 0
         run.assert_called_once()
+
+
+def test_model_keeps_exact_departure_minute_without_overriding_existing_targets():
+    assert 'minute' in skill.TARGET_TIME['anyOf'][0]['properties']['precision']['enum']
+    ticket = doc(1)
+    api = FakeMemory({None: ([ticket], None)})
+    result = model_response([ticket])['results'][0]
+    result['targetTime'] = {'precision': 'minute', 'value': '2026-12-10T11:43'}
+    api.save(ticket, skill.checked_result(ticket, result))
+    assert api.targets[1] == result['targetTime']

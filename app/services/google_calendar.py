@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Iterator
 from urllib.parse import quote
@@ -105,3 +105,22 @@ def legacy_record(doc: dict) -> tuple[str, dict] | None:
 def document_content(doc: dict) -> str:
     legacy = legacy_record(doc)
     return legacy[0] if legacy else doc.get('content') or ''
+
+
+def calendar_event_time(doc: dict) -> dict | None:
+    """Read the worker's original local start, independent of any personal reminder."""
+    if doc.get('source', {}).get('kind') != 'google_calendar':
+        return None
+    values = re.findall(r'^开始：([^\n]+)$', document_content(doc), re.MULTILINE)
+    if len(values) != 1:
+        return None
+    value = values[0]
+    try:
+        if len(value) == 10:
+            return {'precision': 'day', 'value': date.fromisoformat(value).isoformat()}
+        if re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}', value):
+            start = datetime.fromisoformat(value)
+            return {'precision': 'minute', 'value': start.isoformat(timespec='minutes')[:16]}
+    except ValueError:
+        return None
+    return None

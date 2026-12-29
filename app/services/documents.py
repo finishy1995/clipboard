@@ -14,7 +14,9 @@ from pymongo.database import Database
 
 from ..config import Settings
 from ..core import ApiError, iso, require, utcnow
+from .events import event_details, plan_excerpt
 from .google_calendar import document_content
+from .learning import published_aliases
 from .uploads import public_file
 
 SORT = [('pinnedAt', DESCENDING), ('revisedAt', DESCENDING), ('_id', DESCENDING)]
@@ -124,7 +126,15 @@ class DocumentService:
 
         words = list(dict.fromkeys(query.split()))
         patterns = {word: {'$regex': re.escape(word), '$options': 'i'} for word in words}
-        terms = [{'$or': [{field: pattern} for field in SEARCH_FIELDS]} for pattern in patterns.values()]
+        aliases = published_aliases(self.analysis.database, words)
+        terms, alias_ids = [], {}
+        for word, pattern in patterns.items():
+            options = [{field: pattern} for field in SEARCH_FIELDS]
+            ids = [vid for vid, values in aliases.items() if any(word.casefold() in v.casefold() for v in values)]
+            if ids:
+                options.append({'_id': {'$in': ids}})
+            alias_ids[word] = ids
+            terms.append({'$or': options})
         match = [
             {'$lookup': {'from': self.analysis.name, 'localField': '_id',
                          'foreignField': '_id', 'as': '_analysis'}},
@@ -136,16 +146,18 @@ class DocumentService:
             # Common terms can fill the page directly from the ordered index. A rare
             # term should not force a lookup on every single version in the library.
             recent = ordered + [{'$limit': max(SEARCH_WINDOW, limit)}] + match
-            docs = self._search_page(recent, words, limit, probe=True)
+            docs = self._search_page(recent, words, limit, aliases, probe=True)
             if len(docs) == limit:
                 return docs
 
             # Every hit must contain the longest term somewhere. Bound the ID list
             # and fall back to the full join if the analysis alone is too broad.
-            pattern = patterns[max(words, key=len)]
+            longest = max(words, key=len)
+            pattern = patterns[longest]
             meta = {'$or': [{field: pattern} for field in ANALYSIS_FIELDS]}
             ids = [row['_id'] for row in self.analysis.find(meta, {'_id': 1}, limit=MAX_ANALYSIS_IDS + 1,
                                                             batch_size=MAX_ANALYSIS_IDS + 1)]
+            ids.extend(alias_ids[longest])
             if len(ids) <= MAX_ANALYSIS_IDS:
                 candidates = [{'content': pattern}, {'fileNames': pattern}]
                 if ids:
@@ -153,9 +165,10 @@ class DocumentService:
                 ordered = [{'$match': active | {'$or': candidates}}, {'$sort': dict(sort)}]
         # Re-evaluate the entire requested range, including the probe, for a single
         # consistent ordering. Always check every term against the joined version.
-        return self._search_page(ordered + match, words, limit)
+        return self._search_page(ordered + match, words, limit, aliases)
 
-    def _search_page(self, pipeline: list[dict], words: list[str], limit: int, *, probe: bool = False) -> list[dict]:
+    def _search_page(self, pipeline: list[dict], words: list[str], limit: int,
+                     aliases: dict[str, list[str]], *, probe: bool = False) -> list[dict]:
         docs = []
         # Let MongoDB exhaust the bounded probe in the first batch, avoiding a
         # second round trip to close its cursor. The full search must allow for
@@ -167,6 +180,11 @@ class DocumentService:
             for doc in rows:
                 analysis = doc.pop('_analysis')
                 doc['analyzed'] = bool(analysis)
+                # An explicit alias does not mark the record as processed by the daily worker.
+                if values := aliases.get(doc['_id']):
+                    if not analysis:
+                        analysis = [{}]
+                    analysis[0].setdefault('aliases', []).extend(values)
                 # Legacy calendar text can match hidden metadata. Filter before counting a page.
                 if doc.get('source', {}).get('kind') == 'google_calendar':
                     visible = document_content(doc).casefold()
@@ -251,21 +269,33 @@ class DocumentService:
         for month, dates in groupby((day.isoformat() for day in days), key=lambda value: value[:7]):
             targets.append(month)
             values = list(dates)
-            ranges.append({'targetTime.value': {'$gte': values[0], '$lte': values[-1] + 'T23:59'}})
-        rows = self.target_times.aggregate([
+            for field in ('targetTime.value', 'planTime.value'):
+                ranges.append({field: {'$gte': values[0], '$lte': values[-1] + 'T23:59'}})
+        rows = list(self.target_times.aggregate([
             {'$match': {'$or': [{'targetTime.value': {'$in': targets}}, *ranges]}},
             {'$lookup': {'from': self.documents.name, 'localField': '_id', 'foreignField': '_id', 'as': 'document'}},
             # _id matches at most one version. Filtering first keeps the indexed equality lookup on MongoDB 8.
             {'$match': {'document.status': 'active'}},
             {'$unwind': '$document'},
-            {'$project': {'targetTime': 1, **{f'document.{key}': 1 for key in PUBLIC_FIELDS}}},
-        ])
+            {'$project': {'targetTime': 1, 'event': 1, 'planTime': 1,
+                          **{f'document.{key}': 1 for key in PUBLIC_FIELDS}}},
+        ]))
+        details = event_details(rows)
+        dates = {day.isoformat() for day in days}
+        entries = []
+        for row in rows:
+            value = row['targetTime']['value']
+            if value in targets or value[:10] in dates:
+                entries.append(row | details.get(row['_id'], {}))
+            if row.get('planTime') and row['planTime']['value'][:10] in dates:
+                entries.append(row | {'targetTime': row['planTime'], 'eventKind': 'plan',
+                                      'eventText': plan_excerpt(row['document']['content'])})
         # Stable sorts keep the newest record first for equal targets without a blocking sort after lookup.
-        ordered = sorted(rows, key=lambda row: (row['document']['capturedAt'], row['_id']), reverse=True)
+        ordered = sorted(entries, key=lambda row: (row['document']['capturedAt'], row['_id']), reverse=True)
         ordered.sort(key=lambda row: (TARGET_ORDER[row['targetTime']['precision']], row['targetTime']['value']))
         docs = self.public([row['document'] for row in ordered])
         for doc, row in zip(docs, ordered):
-            doc['targetTime'] = row['targetTime']
+            doc.update({k: row[k] for k in ('targetTime', 'eventKind', 'eventText', 'eventRelatedId') if k in row})
         return docs
 
     def target_timeline(self, day: str | None) -> dict:

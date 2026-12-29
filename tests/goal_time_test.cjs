@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { isoWeek, localHour, periodOptions, targetDay, targetLabel } = require('../frontend/src/goal-time.js');
+const { isoWeek, localHour, localMinute, periodOptions, targetDay, targetLabel } = require('../frontend/src/goal-time.js');
 const { updateWeek } = require('../frontend/src/goal-week.js');
 
 test('week selection and display agree across ISO year boundaries', () => {
@@ -34,6 +34,22 @@ test('defaults use calendar time and roll over at midnight, leap day and month e
 function goal(id, precision, value) {
   return { id, version: 1, versionId: id, capturedAt: '2026-12-01T00:00:00.000Z', targetTime: { precision, value } };
 }
+
+test('minute options preserve minutes and carry across dates in the server zone', () => {
+  const now = localMinute('Asia/Shanghai', new Date('2026-12-31T15:59:44Z'));
+  assert.equal(now, '2026-12-31T23:59');
+  assert.equal(periodOptions('minute', goal('a', 'hour', '2026-12-31T12').targetTime, now).min, '2027-01-01T00:00');
+  const base = { precision: 'minute', value: '2027-01-01T12:05' };
+  assert.equal(periodOptions('minute', base, now).suggestion, '2027-01-01T12:06');
+  assert.equal(periodOptions('hour', base, now).suggestion, '2027-01-01T13');
+});
+
+test('pin and edit update both instances of a diary', () => {
+  const diary = goal('a', 'day', '2026-12-01');
+  const week = { documents: [diary, { ...diary, eventKind: 'plan' }] };
+  assert.ok(updateWeek(week, { id: 'a', version: 1, pinned: true }).documents.every(d => d.pinned));
+  assert.deepEqual(updateWeek(week, { id: 'a', version: 2 }).documents, []);
+});
 
 test('moves update every affected week and preserve references to unaffected weeks and cards', () => {
   const original = goal('a', 'month', '2026-12');

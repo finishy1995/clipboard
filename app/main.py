@@ -13,7 +13,7 @@ from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from . import __version__
-from .api.routes import analysis_router, assistant_router, reader_router, router
+from .api.routes import analysis_router, assistant_router, owner_router, reader_router, router
 from .config import Settings
 from .core import ApiError
 from .db import connect, ensure_indexes
@@ -24,6 +24,7 @@ from .services.calendar_worker import CalendarWorker
 from .services.documents import DocumentService
 from .services.feedback import FeedbackService
 from .services.ingest import IngestService
+from .services.reviews import ReviewService
 from .services.status import StatusService
 from .services.tasks import TaskSettings
 from .services.uploads import UploadService
@@ -71,6 +72,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         state.documents = DocumentService(state.db, settings)
         state.analysis = AnalysisService(state.db)
         state.feedback = FeedbackService(state.db, state.analysis)
+        state.reviews = ReviewService(state.db, settings)
         state.calendar = CalendarWorker(state.db, settings, state.ingest, state.analysis)
         state.tasks = TaskSettings(state.db, state.calendar, settings)
         state.status = StatusService(state.db, state.store, settings, state.calendar)
@@ -110,6 +112,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         return error(503, '文件存储暂时不可用，请稍后重试')
 
     app.include_router(router)
+    app.include_router(owner_router)
     app.include_router(reader_router)
     app.include_router(analysis_router)
     app.include_router(assistant_router)

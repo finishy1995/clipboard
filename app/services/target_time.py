@@ -47,7 +47,6 @@ def _start(target: dict[str, str]) -> datetime:
 
 def validate_postponement(base: dict[str, str], target: dict[str, str], timezone: str) -> None:
     precision = target['precision']
-    require(precision in ('month', 'week', 'day', 'hour'), '请选择月、周、天或小时')
     start = _start(target)
     require(start > _start(base), '延期时间须晚于原目标时间')
     now = utcnow().astimezone(ZoneInfo(timezone)).replace(tzinfo=None)
@@ -58,5 +57,7 @@ def validate_postponement(base: dict[str, str], target: dict[str, str], timezone
         require(start.date() >= today - timedelta(days=today.weekday()), '请选择本周或之后的周')
     elif precision == 'day':
         require(start.date() >= today, '请选择今天或之后的日期')
-    else:
+    elif precision == 'hour':
         require(start > now, '请选择未来的整点')
+    else:
+        require(start > now, '请选择未来的分钟')

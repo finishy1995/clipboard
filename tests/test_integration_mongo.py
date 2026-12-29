@@ -31,6 +31,40 @@ def test_partial_unique_indexes_allow_many_unkeyed_documents(live, real_db):
     assert real_db.documents.count_documents({}) == 4
 
 
+def test_selected_alias_and_ocr_event_preserve_original_analysis(settings, real_db):
+    config = replace(settings, api_token_hashes=_token_hashes('test-owner'))
+    with TestClient(create_app(config, real_db)) as client:
+        client.headers.update({'Authorization': 'Bearer test-owner'})
+        image = upload(client, b'example', name='ticket.webp', mime='image/webp')
+        doc = client.post('/api/ingest', json={'content': 'QZM 联调', 'fileIds': [image['id']]}).json()['document']
+        path = f"/api/documents/{doc['id']}"
+        version = doc['versionId']
+        ocr = '2026-12-07 G1234，10:36 从甲城东出发，11:43 到达乙城南。'
+        assert client.put(path + '/analysis', json={'versionId': version, 'images': [
+            {'fileId': image['id'], 'ocrText': ocr, 'description': '车票'}]}).status_code == 200
+        before = real_db.document_analysis.find_one({'_id': version})
+        assert client.put(path + '/target-time', json={
+            'versionId': version, 'targetTime': {'precision': 'hour', 'value': '2026-12-07T10'}}).status_code == 200
+        changes = client.get('/api/events/preview').json()['changes']
+        assert len(changes) == 1 and changes[0]['targetTime']['value'] == '2026-12-07T10:36'
+        assert client.post('/api/events/apply', json={'changes': changes}).json()['applied'] == 1
+        goals = client.get('/api/target-timeline/week?date=2026-12-07').json()['documents']
+        assert goals[0]['eventKind'] == 'ticket' and goals[0]['targetTime'] == changes[0]['targetTime']
+
+        item = client.post('/api/profile', json={'kind': 'term', 'context': '软件', 'value': '私有依据',
+                                                'term': 'QZM', 'alias': '示例工具'}).json()['item']
+        profile = '/api/profile/' + item['id']
+        revision = {'revision': item['revision']}
+        candidates = client.post(profile + '/preview', json=revision).json()['candidates']
+        assert [row['versionId'] for row in candidates] == [version]
+        assert client.post(profile + '/apply', json=revision | {'versionIds': [version]}).json()['applied'] == 1
+        query = {'q': '示例工具 联调 G1234', 'section': 'all'}
+        assert client.get('/api/documents', params=query).json()['documents'][0]['versionId'] == version
+        assert client.patch(profile, json=revision | {'status': 'disabled'}).status_code == 200
+        assert not client.get('/api/documents', params=query).json()['documents']
+        assert real_db.document_analysis.find_one({'_id': version}) == before
+
+
 @pytest.mark.parametrize('with_image', [False, True])
 def test_concurrent_create_retries_share_one_record_and_attachment(live, real_db, with_image):
     headers = {'Idempotency-Key': 'integration-web-retries'}

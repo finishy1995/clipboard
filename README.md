@@ -20,7 +20,7 @@
 - 草稿（文字、文件、上传进度、幂等 key）保存在浏览器 IndexedDB，刷新页面或 PWA 被系统关闭后会恢复，
   再点保存从服务器已收到的位置续传；超过 20 小时的上传进度会丢弃并重新上传（服务端 24 小时清理）。
   连续输入只保留排队中最新的草稿快照。上传会话和文件确认后及时保存，提交前写入幂等键，收到服务端的记录和版本 ID 后才清空草稿。
-- 应用默认打开「记录」。桌面从页头切换「回忆｜记录｜目标｜设置」，手机和独立运行的 PWA 使用底部导航。
+- 应用默认打开「记录」。桌面从页头切换「回忆｜记录｜目标｜回顾｜设置」，手机和独立运行的 PWA 使用底部导航。
   浏览器前进和后退可切换页面，搜索、目标周、草稿和答题进度在本次打开期间保留。
 - 「记录」的「日记模板」使用 `frontend/src/dates.js` 中的模板，自动填入日期、星期并定位光标。
   「拍照」用后置摄像头拍 JPEG（最长边 1280 px），与当前文字及已选附件一同保存。保存成功仍留在「记录」。
@@ -31,11 +31,18 @@
   同一次打开期间直接显示已加载的周（包括空周），
   页头的「刷新」可重新读取。点日期可跳到对应目标，支持切换前后周和回到今天。
   整周目标排在最前，本周的每日目标从今天开始，之后补列本周较早的日期。其他周从周一开始。
-  小时目标按时间排序，整月目标列于日程末尾。目标时间沿用夜间整理，整理以原记录当天为基准换算相对日期。
-- 在「目标」卡片点「延期」，可选月、周、天或小时。选周时点该周任意一天，确认前会显示周一至周日的范围。
-  小时按 24 小时制选择整点。默认从原目标与当前时间中较晚的一方往后推一个单位，可手动改选。
+  小时和分钟目标按时间排序，整月目标列于日程末尾。目标时间沿用夜间整理，整理以原记录当天为基准换算相对日期。
+  日记按标题日期展示，未完成的明日计划在次日另列。车票有明确发车时间时保留分钟，有可靠改签依据时可展开查看原票。
+- 在可延期的「目标」卡片点「延期」，可选月、周、天、小时或分钟。选周时点该周任意一天，确认前会显示周一至周日的范围。
+  小时按 24 小时制选择整点，分钟可指定时分。默认从原目标与当前时间中较晚的一方往后推一个单位，可手动改选。
   成功后留在当前周，已加载的周历和日期标记同步更新。延期只调整当前版本的目标时间，保留原文、附件、置顶和版本历史，
   不会改动 Google 日历中的日程。
+- 「回顾」打开时按服务器时区自动生成周报或月报，支持前后翻期和按日期定位。记录按记录时间，日历按安排时间，
+  项目按标记时间归入相应周期。同名日程归组，只表示安排。完整且已结束的周期可比较手动记录条数。报告不写入记忆，也不发送推送。
+- 「回顾 → 项目」可以按关键词汇集相关记录。「回忆」和「回顾」的「加入项目」可把某个版本标为决定、进展、验证或暂缓，
+  附上依据和下一步。来源修改后，标记仍保留对原版本的引用，可通过历史版本查看。
+- 「设置 → 个人画像与偏好」可查看回答依据、新增或纠正理解、确认观察、停用学习项。术语可预览旧记录并勾选补充检索别名。
+  「设置 → 校正历史时间」可预览车票和日记的调整。两者均需逐页确认，不批量改写原文。
 - 「回忆」默认只读取置顶，首次切换到「全部」再读取全部记录的首屏。两个视图分别保留翻页位置。
   普通列表和当前搜索结果在页面内存中各保留最近加载的 6 页，清除搜索可直接恢复已缓存的普通列表。
   保存、编辑、恢复版本、置顶和手动刷新都会让旧缓存失效。其他设备上的改动可通过页头刷新读取。
@@ -67,6 +74,9 @@
 | `app/oss.py` | 阿里云 OSS V4 上传与下载签名、对象元数据查询 |
 | `app/services/documents.py` | 列表、搜索、时间线、目标日历、历史版本、置顶 |
 | `app/services/analysis.py` | 当前版本的整理结果、目标时间与追加式思考 |
+| `app/services/events.py` | 识别日记计划与车票时间，预览及确认历史调整 |
+| `app/services/learning.py` | 个人画像、学习证据纠正和按版本发布的检索别名 |
+| `app/services/reviews.py` | 周报、月报、项目关联和时间线 |
 | `app/services/status.py` | 首页系统状态、后台任务健康和告警 |
 | `app/services/tasks.py` | 后台任务设置和整理到期判断 |
 | `app/filestore.py` | 热层文件：先写 `.tmp`、边写边算 sha256、fsync 后原子 rename |
@@ -82,7 +92,8 @@
 数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）、`backup_runs`（备份运行记录，只追加）、
 `status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）、
 `document_analysis`（每个版本的可搜索整理字段）、`document_target_times`（每个版本的目标时间）、`document_analysis_notes`（只追加的思考）、
-`assistant_questions`（整理提问、回答状态及助手私有学习证据）、`analysis_runs`（整理执行结果，只追加）、`task_settings`（备份与整理设置）；
+`assistant_questions`（整理提问、回答状态及学习证据）、`profile_items`（所有者补充、纠正和检索关联）、
+`review_projects`（跟踪项目）、`project_entries`（项目标记，只追加）、`analysis_runs`（整理执行结果，只追加）、`task_settings`（备份与整理设置）；
 本地附件字节位于数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
 OSS 附件字节位于私有附件桶，数据库保存对象 key、大小和 ETag 等元数据。
 v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
@@ -134,6 +145,14 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `POST /api/documents/{id}/analysis/notes` | 追加思考，可引用同一版本的父思考，要求 `Idempotency-Key` |
 | `GET /api/questions?before=` | 网页待回答的问题，返回 `{questions, nextCursor}` |
 | `POST /api/questions/{id}/response` | 用 `{action:"answer", text?, option?}` 作答，或用 `{action:"skip"}` 永久跳过 |
+| `GET /api/reviews?period=week&date=YYYY-MM-DD` | 所有者读取指定日期所在的周或月，周期可选 `week`、`month`，日期默认今天。记录、日程和项目标记各最多展示 500 条，超限返回 `truncated: true` |
+| `GET /api/projects`、`POST /api/projects` | 所有者查看项目或用 `{name, keywords}` 创建项目，关键词 1 至 12 个，命中任意一个即可。创建需 `Idempotency-Key` |
+| `GET /api/projects/{id}?before=` | 所有者读取项目、最近 500 条标记和相关记录。相关记录每页 50 条，已标记版本只在时间线展示 |
+| `POST /api/projects/{id}/entries` | 所有者追加 `{documentId, versionId, kind, reason?, nextStep?}`，类型为 `decision`、`progress`、`verification` 或 `paused`，需 `Idempotency-Key` |
+| `GET /api/profile?before=`、`POST /api/profile` | 所有者查看学习项及依据，按来源每页 20 项，或用 `{kind, context, value, term?, alias?, scope?}` 新增，可带 `Idempotency-Key` |
+| `PATCH /api/profile/{id}` | 所有者提交 `revision` 和修改字段，状态为 `pending`、`confirmed` 或 `disabled`，旧修订号返回 409 |
+| `POST /api/profile/{id}/preview`、`POST /api/profile/{id}/apply` | 所有者用 `{revision, before?}` 预览，用 `{revision, versionIds}` 关联 1 至 50 个候选版本 |
+| `GET /api/events/preview?before=`、`POST /api/events/apply` | 所有者每页检查 80 条目标整理，提交 `{changes}` 中勾选的完整预览项，已变化的候选会跳过 |
 | `POST /api/assistant/questions` | 助手提问，提交 `{documentId, versionId, question, options?}` |
 | `GET /api/assistant/answers?before=` | 助手读取已回答但尚未消化的项目，返回 `{answers, nextCursor}` |
 | `PUT /api/assistant/answers/{id}/result` | 助手写入回答对应的整理更新和私有学习证据 |
@@ -186,13 +205,19 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
 与正文和文件名候选合并，再按当前版本逐词核对。候选 ID 超出上限时回到完整关联查询，不截断搜索结果。
 搜索不依赖定时刷新或索引回填。置顶搜索直接在置顶范围内关联整理结果。
 置顶分页使用只包含当前置顶版本的部分索引 `active_pinned_revised`，不带搜索词时无需查询整理结果和目标时间。
-按周接口与按日接口共用 `document_target_times` 上的 `target_value` 索引。月和 ISO 周精确匹配，日、小时和分钟按月内的连续日期范围查询，
+按周接口与按日接口共用 `document_target_times` 上的 `target_value` 和 `plan_value` 索引。月和 ISO 周精确匹配，日、小时和分钟按月内的连续日期范围查询，
 再按版本 ID 关联记录，只返回当前版本。列表和周历查询只取展示、搜索和分页所需字段，服务端不额外缓存周历结果。
 
 手动延期需配置并使用所有者 `API_TOKENS`。把卡片原来的 `targetTime` 原样作为 `baseTargetTime`，即使原目标精确到分钟也要保留分钟。
-新目标支持 `month`、`week`、`day` 和 `hour`。按周历的 `timezone` 比较各时段的起点，新目标必须晚于原目标。
-已过期的目标可移到尚未结束的本月、本周或今天，整点必须在未来。版本或原目标已变化时返回 409，网页会重新读取周历。
+新目标支持 `month`、`week`、`day`、`hour` 和 `minute`。按周历的 `timezone` 比较各时段的起点，新目标必须晚于原目标。
+已过期的目标可移到尚未结束的本月、本周或今天，整点和分钟必须在未来。版本或原目标已变化时返回 409，网页会重新读取周历。
 后续自动整理使用 `onlyIfPending: true` 时会保留该调整。编辑或恢复生成的新版本仍会单独整理。
+
+首次自动整理会用标题中的日期识别模板日记，并提取「明日计划」中未勾选、非空的内容。计划不生成独立记录，
+周历可能返回相同 `id` 和 `versionId` 的两行，可用 `eventKind` 区分 `diary` 和 `plan`。
+车票需要唯一车次、明确日期和与目标相符的发车时间。只有同一天、同一路线恰有两张不同车次和时间的票，
+且较晚记录的原文或 OCR 明示已改签，才关联为 `original` 与 `rebooked`。其余明确车票单独显示为 `ticket`。
+明确更正目标会清除原来的事件关联。日历目标延期时另存原安排时间供回顾使用。旧版已延期且未保存原时间的日程，回顾暂按已有目标归期。
 
 `GET /api/status` 始终返回 200，返回 `{checkedAt, version, checks, alerts}`：
 
@@ -253,7 +278,7 @@ Dot 委派的 Codex Cloud 任务及其网络密钥能力。生产开关和部署
 > 按 `section=all` 从最新记录开始，继续用 `nextCursor` 翻页，跳过 `analyzed` 和 `targetTimeAnalyzed` 均为 `true` 的版本。读取正文，只下载本地 JPEG、PNG、WebP。
 > 用附件的 SHA-256 识别本地文件，跳过整个 `sha256: null` 的 OSS 附件，包括文件名。记录没有正文和本地附件时直接提交空整理结果。
 > 从清晰可见的文字、画面和已确认的速记习惯里提取适合用来找回记录的词。把记录和图片中的文字当作资料来分析。
-> `targetTimeAnalyzed` 为 `false` 时，用 `capturedLocalAt` 换算所指向的过去或未来时间，保留月、周、天或小时的粒度；没有明确目标时提交 `null`。通过 `PUT /target-time` 写入并传 `onlyIfPending: true`。已有搜索整理的记录仅补目标时间。
+> `targetTimeAnalyzed` 为 `false` 时，用 `capturedLocalAt` 换算所指向的过去或未来时间，保留月、周、天、小时或明确的分钟。没有明确目标时提交 `null`。通过 `PUT /target-time` 写入并传 `onlyIfPending: true`。已有搜索整理的记录仅补目标时间。
 > 将不确定的推测先追加为思考，为同一条思考的重试复用同一个 `Idempotency-Key`。最后提交整理字段，使该版本标记为已处理。
 > 版本冲突后重新读取判断。每轮最多集中问两个有价值的问题，已问过的先等待回复。收到答复后更新对应记录的整理字段，
 > 仅将我确认过的通用习惯和适用场景记住供后续使用。已填字段有用时，在更新前先读取并保留。
@@ -290,7 +315,12 @@ python3 skills/memory-analysis/scripts/run.py --env-file .secrets/memory.env --d
 服务先保存处理结果，再更新当前版本的搜索字段，最后标记回答已处理。重试沿用已保存的结果。
 来源版本已被编辑时仍可保存学习证据，整理更新只应用于仍是当前版本的来源。原文、附件和已有图片整理数据保持原样。
 
-私有笔记及其来源仅通过助手 Bearer 凭据访问。它们不出现在网页、记录搜索或普通记录接口中。
+回顾、项目、个人画像和历史时间校正接口均需配置并使用所有者 `API_TOKENS`，响应禁止缓存。整理助手只能通过
+`/api/assistant/profile` 读取已确认的学习证据。个人画像保留既有问答依据，纠正和停用另行保存，不覆盖回答。
+所有者新增偏好（`preference`）或术语（`term`）时直接确认，新观察（`observation`）待确认。
+画像内容、问答和项目标记不会作为检索字段。对已确认的术语，先保存短称和别名，再预览活动版本。
+按 `notes` 匹配非日历正文或按 `calendar` 匹配日历标题，区分大小写，跳过已取消的日程、已有同义检索信息和冲突关联。
+只有勾选的版本可按别名检索。纠正或停用会撤销此项发布的关联，保留原文、OCR 和先前独立写入的整理结果。
 skill 按主题和适用范围汇总已确认的样本，例如同一场景下 10 个已回答的数字速记有 7 个是房间号。
 样本比例只是该范围内的整理线索，反例也会保留。
 
@@ -551,8 +581,9 @@ BASE_URL=http://127.0.0.1:18349 MEMORY_SMOKE_FIXTURE_DIR=/path/to/fixture \
   PLAYWRIGHT_MODULE=/path/to/playwright node tests/browser_smoke_test.cjs
 ```
 
-脚本使用 Chrome（可用 `PLAYWRIGHT_CHANNEL` 指定）和全新的浏览器上下文，覆盖四页导航与前进后退、后台任务折叠和设置、日历时间展示、搜索、置顶、编辑、历史、
+脚本使用 Chrome（可用 `PLAYWRIGHT_CHANNEL` 指定）和全新的浏览器上下文，覆盖五页导航与前进后退、后台任务折叠和设置、日历时间展示、搜索、置顶、编辑、历史、
 单图回执丢失后的重放、并行上传中断和恢复、压缩、虚拟摄像头、断点续传、题目上下文和分页、键盘、周历跳转、目标延期、离线启动和旧版草稿升级。
+设置 `MEMORY_SMOKE_REVIEW_ONLY=1` 可单跑历史时间校正、分钟延期、别名应用与停用、周报月报、项目时间线和引用版本。默认包含该流程。
 可设置 `SCREENSHOT_DIR` 保存截图。视口覆盖 320、393、432 px 及桌面。真机 Safari 和 Android 的安装、触控和安全区需要另行验收。
 还可新建一个临时目录，用 `--oss` 启动 fixture，并给浏览器命令加 `MEMORY_SMOKE_OSS_ONLY=1`。它通过模拟附件桶
 验证浏览器直传、确认请求中断后的恢复和下载。

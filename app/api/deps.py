@@ -33,6 +33,12 @@ async def require_token(request: Request) -> None:
     _authorize(request)
 
 
+async def require_owner(request: Request) -> None:
+    if not request.app.state.settings.api_token_hashes:
+        raise ApiError(403, '请先配置 API_TOKENS')
+    _authorize(request)
+
+
 async def require_reader(request: Request) -> None:
     _authorize(request, allow_assistant=True)
 

@@ -88,6 +88,29 @@ def test_stale_base_is_rejected(client):
     assert client.get(f"/api/documents/{v1['id']}").json()['document']['content'] == 'b'
 
 
+def test_edit_during_activation_reports_conflict_or_replays_same_key(client, state, monkeypatch):
+    base = add(client, '原文')
+    winner = edit(client, base, '新版本', **{'Idempotency-Key': 'concurrent-key'})
+    collection = state.ingest.documents
+    original = collection.find_one
+    first_lookup = True
+
+    def concurrent(query, *args, **kwargs):
+        nonlocal first_lookup
+        if query == {'rootId': base['id'], 'status': 'active'}:
+            return None
+        if first_lookup and query == {'source.clientRequestId': 'concurrent-key'}:
+            first_lookup = False
+            return None
+        return original(query, *args, **kwargs)
+
+    monkeypatch.setattr(collection, 'find_one', concurrent)
+    edit(client, base, '另一个编辑', status=409)
+    replay = edit(client, base, '新版本', status=200, **{'Idempotency-Key': 'concurrent-key'})
+    assert replay['versionId'] == winner['versionId']
+    assert collection.count_documents({'rootId': base['id']}) == 2
+
+
 def test_edit_validation(client):
     v1 = add(client, 'a')
     assert client.post(f"/api/documents/{v1['id']}/versions", json={'content': 'b'}).status_code == 400

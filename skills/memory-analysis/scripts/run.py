@@ -194,7 +194,7 @@ ANALYSIS_FIELDS = {'tags': WORDS, 'aliases': WORDS, 'description': STRING}
 QUESTION = object_schema(question=STRING, options=WORDS)
 IMAGE = object_schema(fileId=STRING, ocrText=STRING, description=STRING)
 OBSERVATION = object_schema(key=STRING, context=STRING, value=STRING)
-TARGET_TIME = {'anyOf': [object_schema(precision={'type': 'string', 'enum': ['month', 'week', 'day', 'hour']},
+TARGET_TIME = {'anyOf': [object_schema(precision={'type': 'string', 'enum': ['month', 'week', 'day', 'hour', 'minute']},
                                        value=STRING), {'type': 'null'}]}
 
 

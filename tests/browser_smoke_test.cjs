@@ -309,7 +309,7 @@ async function postponeGoals(page, context, nextMonday) {
   const rows = await buttons.evaluateAll(items => new Set(items.map(item => item.offsetTop)).size);
   assert.equal(rows, 1, 'all goal actions fit on one row on a narrow phone');
   await button(meeting, '延期').click();
-  assert.equal(await button(dialog, '小时').getAttribute('aria-pressed'), 'true');
+  assert.equal(await button(dialog, '分钟').getAttribute('aria-pressed'), 'true');
   await button(dialog, '天').click();
   await dialog.locator('input[type=date]').fill(original.targetTime.value.slice(0, 10));
   assert.equal(await button(dialog, '确认延期').isDisabled(), true);
@@ -795,7 +795,7 @@ async function tasksAndCalendar(browser) {
   await shot(page, 'task-health.png');
   await page.keyboard.press('Escape');
   await nav(page, '设置').click();
-  await page.locator('.task-list').waitFor();
+  await page.locator('.task-list').first().waitFor();
   await shot(page, 'settings.png');
   for (const [key, label, time] of [['backup', '备份', '04:35'], ['analysis', '记忆整理', '05:56'], ['calendar', '日历同步', '06:15']]) {
     await page.locator('.task-list').getByText(label, { exact: true }).click();
@@ -827,6 +827,132 @@ async function tasksAndCalendar(browser) {
   await context.close();
 }
 
+async function privateWorkflows(browser) {
+  const { page, context, errors } = await prepare(browser, { width: 320, height: 730 });
+  page.setDefaultTimeout(6000);
+  const assertFits = async () => assert.ok(await page.evaluate(() => {
+    const dialog = document.querySelector('dialog[open]');
+    return document.documentElement.scrollWidth <= innerWidth && (!dialog || dialog.scrollWidth <= dialog.clientWidth);
+  }), 'the page and the dialog fit horizontally');
+  const create = async content => (await api(context, '/api/ingest', { method: 'POST', data: { content } })).document;
+  const target = async (doc, value, auto = false) =>
+    api(context, '/api/documents/' + doc.id + '/target-time', { method: 'PUT', assistant: true, data: {
+      versionId: doc.versionId, targetTime: { value, precision: value.length === 10 ? 'day' : 'hour' }, onlyIfPending: auto,
+    } });
+  const week = await api(context, '/api/target-timeline/week');
+  const day = week.weekStart;
+  const next = new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
+  const ticket = await create(day + ' G1234，10:36 从甲城东出发，11:43 到达乙城南。');
+  await target(ticket, day + 'T10');
+  const diary = await create('# 日记｜' + day + '\n## 4. 明日计划\n- [ ] 测试次日提醒');
+  await target(diary, day);
+  const demo = await create('QZM 示例工具联调');
+  await page.goto(BASE);
+  await nav(page, '设置').click();
+  await page.getByText('校正历史时间', { exact: true }).click();
+  await page.locator('.candidate', { hasText: '10:36' }).waitFor();
+  await assertFits();
+  await shot(page, 'history-preview.png');
+  await button(page, '全选本页').click();
+  await page.getByRole('button', { name: /确认应用/ }).click();
+  await page.getByText(/已应用 2 条/).waitFor();
+  await nav(page, '目标').click();
+  await button(page, '刷新内容与检查更新').click();
+  await page.locator('#agenda-' + next).locator('..').locator('.event-hint', { hasText: '测试次日提醒' }).waitFor();
+  const card = page.locator('.goal-entry[data-entry-id="' + ticket.id + '"]');
+  await card.locator('.hour', { hasText: '10:36' }).waitFor();
+  await button(card, '延期').click();
+  const dialog = page.getByRole('dialog');
+  await assertFits();
+  assert.equal(await button(dialog, '分钟').getAttribute('aria-pressed'), 'true');
+  const later = new Date(Date.parse(day) + 9 * 86400000).toISOString().slice(0, 10);
+  await dialog.locator('input[type=date]').fill(later);
+  await dialog.locator('input[type=time]').fill('16:28');
+  await button(dialog, '确认延期').click();
+  await dialog.waitFor({ state: 'detached' });
+  assert.equal((await api(context, '/api/documents/' + ticket.id + '/target-time')).targetTime.value, later + 'T16:28');
+
+  await nav(page, '设置').click();
+  await page.getByText('个人画像与偏好', { exact: true }).click();
+  await button(page, '新增').click();
+  await dialog.getByLabel('类型').selectOption('term');
+  await dialog.getByLabel('适用范围').fill('隔离测试记录');
+  await dialog.getByLabel('理解内容').fill('非公开的学习依据');
+  await dialog.getByLabel('短称').fill('QZM');
+  await dialog.getByLabel('检索别名').fill('示例检索词');
+  page.once('dialog', d => d.dismiss());
+  await page.goBack();
+  assert.equal(await dialog.getByLabel('短称').inputValue(), 'QZM');
+  assert.equal(new URL(page.url()).searchParams.get('page'), 'profile');
+  await assertFits();
+  await button(dialog, '保存').click();
+  await button(page, '预览旧记录').click();
+  await page.locator('.candidate input').check();
+  await page.getByRole('button', { name: /确认应用/ }).click();
+  await page.getByText(/已关联 1 个版本/).waitFor();
+  const search = async q => (await api(context, '/api/documents?q=' + encodeURIComponent(q))).documents;
+  assert.equal((await search('示例检索词'))[0].id, demo.id);
+  assert.equal((await search('非公开的学习依据')).length, 0);
+  await shot(page, 'profile.png');
+  page.once('dialog', d => d.accept());
+  await button(page, '停用').click();
+  await button(page, '确认启用').waitFor();
+  assert.equal((await search('示例检索词')).length, 0);
+  await button(page, '纠正').click();
+  await dialog.getByLabel('理解内容').fill('示例含义已纠正');
+  await button(dialog, '保存').click();
+  await page.getByText('示例含义已纠正', { exact: true }).waitFor();
+
+  await nav(page, '回顾').click();
+  await page.locator('.digest-counts').waitFor();
+  await shot(page, 'weekly.png');
+  await button(page, '月报').click();
+  await page.locator('.digest-counts').waitFor();
+  await assertFits();
+  await button(page, '前一月').click();
+  await button(page, '本月').click();
+  await page.locator('.review-line', { hasText: 'QZM' }).waitFor();
+  await button(page, '项目').click();
+  await button(page, '新建项目').click();
+  await dialog.getByLabel('项目名称').fill('示例项目');
+  await dialog.getByLabel('关联关键词').fill('QZM，测试次日提醒');
+  await button(dialog, '创建项目').click();
+  const line = page.locator('.review-line', { hasText: 'QZM' });
+  await button(line, '加入项目').click();
+  await dialog.getByLabel('记录类型').selectOption('decision');
+  await dialog.getByLabel('原因或结果').fill('先验证需求');
+  await dialog.getByLabel('下一步').fill('小范围试用');
+  await assertFits();
+  await button(dialog, '保存标记').click();
+  await page.locator('.milestones', { hasText: '先验证需求' }).waitFor();
+  await shot(page, 'project.png');
+  await api(context, '/api/documents/' + demo.id + '/versions', { method: 'POST',
+    data: { content: '已修订的记录', baseVersionId: demo.versionId } });
+  await button(page, '刷新内容与检查更新').click();
+  await button(page, '查看引用版本').click();
+  await dialog.getByText('QZM 示例工具联调').waitFor();
+  await page.keyboard.press('Escape');
+  await button(page, '周报').click();
+  await page.locator('.milestones', { hasText: '小范围试用' }).waitFor();
+  for (const width of [320, 393, 432, 651, 760, 830, 1024]) {
+    await page.setViewportSize({ width, height: 830 });
+    await assertFits();
+    const bar = await page.getByRole('navigation', { name: '主导航' }).boundingBox();
+    if (width <= 650) assert.equal(bar.y + bar.height, 830);
+    else assert.ok(bar.y + bar.height <= 60);
+  }
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await shot(page, 'review-desktop.png');
+  await clickMemory(page, '已修订的记录');
+  await button(entry(page, '已修订的记录'), '加入项目').click();
+  await dialog.getByLabel('选择项目').selectOption({ label: '示例项目' });
+  await dialog.getByLabel('记录类型').selectOption('verification');
+  await button(dialog, '保存标记').click();
+  await dialog.waitFor({ state: 'detached' });
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
 async function run() {
   if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true });
   const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || 'chrome',
@@ -835,6 +961,11 @@ async function run() {
     if (OSS_ONLY) {
       await ossUpload(browser);
       process.stdout.write('模拟 OSS 直传、断点确认和签名下载通过\n');
+      return;
+    }
+    if (process.env.MEMORY_SMOKE_REVIEW_ONLY === '1') {
+      await privateWorkflows(browser);
+      process.stdout.write('个人画像、历史整理、分钟延期、回顾和项目追踪通过\n');
       return;
     }
     await tasksAndCalendar(browser);
@@ -851,6 +982,8 @@ async function run() {
     process.stdout.write('PWA 离线启动、旧版草稿续传与延后刷新通过\n');
     await retryAndParallelUploads(browser);
     process.stdout.write('单图回执重放、并行上传中断与重试通过\n');
+    await privateWorkflows(browser);
+    process.stdout.write('个人画像、历史整理、分钟延期、回顾和项目追踪通过\n');
   } finally {
     await browser.close();
     shellMode('current');

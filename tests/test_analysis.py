@@ -393,7 +393,7 @@ def test_postpone_requires_later_period_in_calendar_timezone(secured, monkeypatc
     secured.put(url, json={'versionId': doc['versionId'], 'targetTime': base})
     for precision, value in [('month', '2025-12'), ('week', '2025-W52'), ('week', '2025-W53'),
                              ('day', '2025-12-31'), ('day', '2026-02-29'), ('hour', '2026-01-01T00'),
-                             ('hour', '2026-01-01T24'), ('minute', '2026-01-01T09:35')]:
+                             ('hour', '2026-01-01T24'), ('minute', '2026-01-01T09:60')]:
         target = {'precision': precision, 'value': value}
         assert secured.patch(url, json=dict(payload, targetTime=target)).status_code == 400
     assert secured.patch(url, json=dict(payload, targetTime=None)).status_code == 400

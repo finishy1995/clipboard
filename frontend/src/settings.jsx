@@ -119,5 +119,10 @@ export function Settings({ task, navigate, pageUrl, onDirty }) {
             </a>;
           })}
         </div>}
+    {!task && <div className="card task-list personal-settings">
+      <h2>记忆与理解</h2>
+      <a {...link('profile')}><span><strong>个人画像与偏好</strong><small>核对学习依据，给旧记录补充检索别名</small></span><Icon name="right" /></a>
+      <a {...link('events')}><span><strong>校正历史时间</strong><small>预览车票分钟、日记日期与次日计划</small></span><Icon name="right" /></a>
+    </div>}
   </section>;
 }
