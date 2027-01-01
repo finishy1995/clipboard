@@ -372,6 +372,23 @@ LLM_EAST_VISION=true
 - 优先级范围为 1 至 99，数字越小越优先。开启多活时同级轮流分担请求，关闭后同级按列表顺序使用。比如两个服务均设 10 并开启多活，第三个设 20 作为备用。图片只发给启用且支持图文的服务。故障时先试同级，再试后续级别。失败服务暂避 30 秒，额度耗尽暂避 5 分钟，全部暂避时只试最早恢复的一家。模型明确拒答时停止，不转发给其他服务。
 - 路由适用于应用直接调用的模型。启用 `AAE_WORKSPACE_ID` 后，问答和整理使用工作区自己的模型，图片识别继续遵循网页设置。AAE 记忆同步的凭据与连接独立。
 
+#### 通过 Poe 使用 Claude
+
+如果只增加 Poe 一个兼容服务，保留现有 OpenAI 配置，按下方填写。已经配置其他兼容服务时，把 `poe` 追加到原有的 `LLM_PROVIDERS`，不要重复定义。
+
+```dotenv
+LLM_PROVIDERS=poe
+LLM_POE_BASE_URL=https://api.poe.com/v1
+LLM_POE_API_KEY=
+LLM_POE_MODEL=claude-sonnet-5.6
+LLM_POE_API=chat_json
+LLM_POE_VISION=true
+```
+
+模型 ID 以 [Poe 模型目录](https://api.poe.com/v1/models) 为准。[Poe 的 Chat Completions](https://creator.poe.com/docs/external-applications/openai-compatible-api) 不保证严格的 JSON Schema 输出。Claude 使用 `chat_json`，由应用校验项目选择和整理结果。Poe 的 `responses` 只适用于其支持的 OpenAI 模型。
+
+Poe 以 [HTTP 402 和 insufficient_credits](https://creator.poe.com/api-reference/createChatCompletion) 表示积分不足，触发该服务的额度告警。[Poe 消费记录](https://creator.poe.com/api-reference/getPointsHistory) 可单独查询近 30 天明细，不计入下方的 OpenAI 官方用量。
+
 ### OpenAI 官方用量与费用
 
 - 在 `memory.env` 中配置独立的 [OpenAI 管理密钥](https://developers.openai.com/api/docs/guides/admin-apis) `OPENAI_ADMIN_KEY`，需有组织用量和费用读取权限。该密钥只发送给 `https://api.openai.com/v1/organization/` 下的统计接口。未设置时仍能用助理，页面显示未连接统计。

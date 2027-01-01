@@ -36,13 +36,14 @@ def remote_json(service: str, url: str, *, timeout: int = 25, **kwargs) -> dict:
             if service == '模型服务' and code in (400, 402, 403, 429):
                 try:
                     error = response.json().get('error', {})
-                    reason = error.get('code') or error.get('type')
+                    reasons = (error.get('code'), error.get('type'))
                 except (AttributeError, ValueError):
-                    reason = None
-                if reason in ('content_filter', 'content_policy_violation', 'moderation_blocked'):
+                    reasons = ()
+                if any(reason in ('content_filter', 'content_policy_violation', 'moderation_blocked')
+                       for reason in reasons):
                     raise RemoteError('模型未能处理这条记忆', retry=False, refused=True)
-                if reason in ('insufficient_quota', 'credit_balance_exhausted', 'insufficient_balance',
-                              'balance_insufficient'):
+                if any(reason in ('insufficient_quota', 'credit_balance_exhausted', 'insufficient_balance',
+                                  'balance_insufficient', 'insufficient_credits') for reason in reasons):
                     raise RemoteError('模型额度不足，请核对账户余额和用量限额', retry=False, quota=True)
             raise RemoteError(f'{service} 请求失败（HTTP {code}）',
                               retry=code in (408, 409, 429) or code >= 500)

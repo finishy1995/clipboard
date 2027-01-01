@@ -182,6 +182,7 @@ def test_chat_project_selection_and_followup_stay_together(client_pool, monkeypa
 
 @pytest.mark.parametrize('first', [requests.Timeout(), response({}, 503), response({}, 401),
                                    response({}, 302), response({'error': {'code': 'rate_limit_exceeded'}}, 429),
+                                   response({'error': {'type': 'payment_error'}}, 402),
                                    response({'choices': []})])
 def test_failover_does_not_raise_false_quota_alert(client_pool, first, monkeypatch):
     c = client_pool
@@ -195,13 +196,19 @@ def test_failover_does_not_raise_false_quota_alert(client_pool, first, monkeypat
     assert quota(c) is None
 
 
-def test_quota_alert_survives_standby_success_clears_only_on_same_provider_recovery(client_pool, monkeypatch):
+@pytest.mark.parametrize(('status', 'error'), [
+    (429, {'code': 'credit_balance_exhausted'}),
+    (402, {'type': 'insufficient_credits'}),
+    (402, {'code': 'payment_required', 'type': 'insufficient_credits'}),
+])
+def test_quota_alert_survives_standby_success_clears_only_on_same_provider_recovery(
+        client_pool, monkeypatch, status, error):
     c = client_pool
     clock = Mock(return_value=0)
     monkeypatch.setattr('app.services.model_routing.monotonic', clock)
     c.patch(TASK, json=policy(2, 1, None)).raise_for_status()
     post = Mock(side_effect=[
-        response({'error': {'code': 'credit_balance_exhausted', 'message': 'not-for-clients'}}, 429),
+        response({'error': error | {'message': 'not-for-clients'}}, status),
         generated(structured_result(ASK)), generated(structured_result(ASK)), chat(structured_result(ASK))])
     monkeypatch.setattr(requests, 'post', post)
     model = c.app.state.copilot.model
