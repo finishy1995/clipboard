@@ -807,13 +807,18 @@ async function tasksAndCalendar(browser) {
     path: path.join(SHOTS, 'usage-' + name + '.png'),
     style: '.site-header, .toast { visibility: hidden; }',
   });
-  await page.route('**/api/copilot/usage', async route => {
-    const json = await (await route.fetch()).json();
-    // Use synthetic activity, keeping the fixture's calendar labels and real balance settings.
+  await page.route('**/api/copilot/usage*', async route => {
+    const points = (length, unit) => Array.from({ length }, (_, i) => {
+      const date = new Date(Date.UTC(2027, 0, 1, 20) - (length - i - 1) * unit * 3600000).toISOString();
+      return { label: unit === 1 ? date.slice(5, 16).replace('T', ' ') : date.slice(0, 10),
+        calls: 0, tokens: 0, ...(unit === 1 ? {} : { costUsd: 0 }) };
+    });
+    const json = { configured: true, scope: '指定项目', total: {}, otherCostUsd: 0, fetchedAt: '2027-01-01T20:00:00Z',
+      days: points(30, 24), hours: points(24, 1) };
     const spikes = [[3, 120000, 0.24], [5, 250000, 0.025], [13, 100000, 1], [14, 50000, 0.125],
       [22, 200000, 0.4], [29, 20000, 0.2]];
     for (const [i, tokens, costUsd] of spikes) Object.assign(json.days[i], { calls: 1, tokens, costUsd });
-    Object.assign(json.hours.at(-1), { calls: 1, tokens: 20000, costUsd: 0.2 });
+    Object.assign(json.hours.at(-1), { calls: 1, tokens: 20000 });
     Object.assign(json.total, { calls: 6, tokens: 740000, costUsd: 1.99 });
     json.categories = { input: { tokens: 320000, costUsd: 0.64 }, output: { tokens: 120000, costUsd: 1.2 },
       cacheRead: { tokens: 250000, costUsd: 0.025 }, cacheWrite: { tokens: 50000, costUsd: 0.125 } };
@@ -822,21 +827,20 @@ async function tasksAndCalendar(browser) {
   for (const [key, label, time] of [['backup', '备份', '04:35'], ['analysis', 'AI 助理', '05:56'], ['calendar', '日历同步', '06:15']]) {
     await page.locator('.task-list').getByText(label, { exact: true }).click();
     await current(page, '设置');
-    const toggle = page.getByRole('switch');
+    const toggle = page.getByRole('switch').first();
     assert.equal(await toggle.isDisabled(), key !== 'calendar');
     await page.getByLabel('每日执行时间').fill(time);
     if (key === 'analysis') {
       await page.getByLabel('每周整理日').selectOption('4');
       await page.getByLabel('每周执行时间').fill('05:15');
-      await page.locator('.balance-settings summary').click();
-      await page.getByLabel('当前余额（美元）').fill('1.23');
-      await page.getByLabel('告警阈值（美元）').fill('2.34');
+      assert.equal(await page.getByText(/余额|校准|估算费用/).count(), 0);
       await page.locator('.usage-total').getByText('$1.99').waitFor();
       await page.locator('.usage-counts').getByText('250K tokens').waitFor();
       await usageShot('mobile');
       await button(page, '按小时').click();
       await heading(page, '近 24 小时趋势').waitFor();
       assert.match(await page.locator('.chart-detail').innerText(), /20,000 tokens/);
+      assert.doesNotMatch(await page.locator('.chart-detail').innerText(), /\$/);
       await button(page, '按天').click();
       const chart = page.getByRole('slider', { name: '选择时间查看用量' });
       await chart.press('Home');
@@ -862,20 +866,58 @@ async function tasksAndCalendar(browser) {
     if (key === 'analysis') {
       assert.equal(saved.weeklyWeekday, 4);
       assert.equal(saved.weeklySchedule, '05:15');
-      await page.getByText('估算余额 $1.23').waitFor();
+      const refreshing = page.waitForRequest(request => request.url().endsWith('/api/copilot/usage?refresh=true'));
+      await button(page, '刷新用量').click();
+      await refreshing;
+      await page.locator('.usage-total').getByText('$1.99').waitFor();
       if (SHOTS) {
         await page.setViewportSize({ width: 1120, height: 1000 });
         await usageShot('desktop');
         await page.setViewportSize({ width: 320, height: 720 });
       }
-      await page.locator('.status-button').click();
-      await health.locator('summary').click();
-      await health.locator('dt').filter({ hasText: '模型余额' }).getByText('警告').waitFor();
-      await page.keyboard.press('Escape');
     }
     if (key === 'backup') assert.equal(saved.checkFrequency, 'monthly');
     await page.goBack();
   }
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
+async function providerSettings(browser) {
+  const { page, context, errors } = await prepare(browser, { width: 320, height: 780 });
+  await page.goto(BASE + '?page=settings-analysis');
+  await page.getByText('尚未连接 OpenAI 官方统计').waitFor();
+  const multi = page.getByRole('switch', { name: '启用多活' });
+  const aux = page.getByLabel('启用 aux');
+  const priority = page.getByLabel('aux 优先级');
+  assert.equal(await multi.isChecked(), false);
+  assert.equal(await aux.isChecked(), false);
+  await multi.check();
+  await aux.check();
+  await priority.fill('10');
+  assert.equal(await page.locator('.provider-role').filter({ hasText: '多活' }).count(), 2);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await shot(page, 'provider-settings.png');
+  const response = page.waitForResponse(r => r.url().endsWith('/api/tasks/analysis') && r.request().method() === 'PATCH');
+  await button(page, '保存设置').click();
+  const saved = await (await response).json();
+  assert.ok(saved.multiActive && saved.providers[1].enabled);
+  assert.ok(!/fixture-aux|service.invalid/.test(JSON.stringify(saved)));
+  await page.reload();
+  await priority.waitFor();
+  assert.equal(await priority.inputValue(), '10');
+  assert.ok(await multi.isChecked() && await aux.isChecked());
+  await page.locator('.status-button').click();
+  const health = page.locator('.task-health');
+  await health.locator('summary').click();
+  await health.locator('dt').filter({ hasText: '模型额度' }).getByText('严重').waitFor();
+  await health.getByText(/aux 报告额度耗尽/).waitFor();
+  await page.keyboard.press('Escape');
+  await priority.fill('20');
+  await page.locator('.provider-role', { hasText: '备用' }).waitFor();
+  await aux.uncheck();
+  await page.getByLabel('启用 OpenAI').uncheck();
+  assert.ok(await button(page, '保存设置').isDisabled());
   assert.deepEqual(errors, []);
   await context.close();
 }
@@ -1392,6 +1434,7 @@ async function run() {
     }
     if (process.env.MEMORY_SMOKE_RECOMMENDATIONS_ONLY === '1') {
       await recommendations(browser);
+      await providerSettings(browser);
       process.stdout.write('整理推荐预览、保留原文、确认采用及版本历史通过\n');
       return;
     }

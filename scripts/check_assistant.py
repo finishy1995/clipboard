@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import requests
 
-from app.config import Settings
+from app.config import Settings, model_config
 from app.services.memory_providers import AtlasMemory, RemoteError
 from app.services.recommendation_model import RecommendationModel
 
@@ -40,16 +40,21 @@ def readiness(aae: AtlasMemory, project: dict) -> None:
         print(name, '已配置' if name in names else '未列出')
 
 
-def assistant_config(path: Path, model: bool = True) -> dict[str, str]:
+def assistant_config(path: Path, model: bool = True, *, usage: bool = False) -> dict:
     allowed = {'AAE_CLIENT_ID', 'AAE_CLIENT_SECRET', 'AAE_PROJECT_ID', 'AAE_SERVICE_ACCOUNT_TOKEN', 'AAE_WORKSPACE_ID'}
-    if model:
-        allowed.add('OPENAI_API_KEY')
+    env = {}
     config = {}
     for line in path.read_text().splitlines():
         key, _, value = line.partition('=')
         key = key.strip().upper()
+        value = value.strip().strip('"\'')
         if key in allowed:
-            config[key.lower()] = value.strip().strip('"\'')
+            config[key.lower()] = value
+        elif model and (key.startswith('LLM_') or key in ('OPENAI_API_KEY', 'OPENAI_MODEL')
+                        or (usage and key.startswith('OPENAI_'))):
+            env[key] = value
+    if model:
+        config.update(model_config(env))
     return config
 
 
@@ -77,14 +82,14 @@ def preflight(path: Path, model: bool, details: bool = False) -> None:
         print(str(exc))
         ok = False
     if model:
-        if not (settings.aae_workspace_id or settings.openai_api_key):
+        if not (settings.aae_workspace_id or settings.providers):
             raise SystemExit('缺少模型配置')
         packet = {'kind': 'ask', 'question': '蓝桉样本是哪天复核？', 'now': '2027-01-01T08:00:00+08:00',
                   'notes': [{'id': 'sample-1', 'text': '蓝桉样本 1 月 12 日复核。', 'capturedAt': '2026-12-31T09:00:00+08:00'}],
                   'context': [], 'projects': [], 'tasks': [], 'history': [], 'profile': [], 'pending': [],
                   'schedule': [], 'extended': True}
         result = aae.invoke(packet) if settings.aae_workspace_id else RecommendationModel(
-            settings.openai_api_key, settings.max_content_bytes).run(packet)
+            settings).run(packet)
         if '12' not in result.get('answer', '') or result.get('sourceIds') != ['sample-1']:
             raise SystemExit('测试回答或引用不符合预期')
         print('虚构问答和引文校验通过', 'AAE Workspace' if settings.aae_workspace_id else '本地调用模型')

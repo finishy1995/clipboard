@@ -59,11 +59,11 @@
 - 编辑只修改文字，文件块沿用；保存会追加新版本，文字没变时不生成版本。可从历史查看所有版本，
   或选择「恢复为此版本」用旧版文字生成新版本。
 - 记录不可删除；可变状态只有置顶和版本切换。24 小时后清理过期上传会话和未挂载文件的元数据及本地文件。OSS 对象保留。
-- 页头的「状态」显示连接和告警，打开后可查看数据库和文件存储。展开「后台任务」可查看备份（异地备份与完整性检查）、AI 助理（整理与模型余额）和日历同步。收起时按任务统计异常数。
+- 页头的「状态」显示连接和告警，打开后可查看数据库和文件存储。展开「后台任务」可查看备份（异地备份与完整性检查）、AI 助理（整理与额度耗尽告警）和日历同步。收起时按任务统计异常数。
   满 2 天未成功整理时显示黄色告警，满 7 天显示红色告警。点「收到」或「全部收到」后，确认状态由服务端同步到其他设备。
   应用启动、打开状态弹窗或设备恢复联网时读取状态，也可在弹窗中点「重新检查」。
 - 从「设置」进入每项后台任务的独立页面，按服务器时区设置每日时间，点击「保存设置」后对所有设备生效。
-  备份与 AI 助理始终开启，AI 助理可单独设置每周整理的星期和时间，并查看[用量与余额](#模型用量与余额)。日历同步可关闭，可按日历名称排除，服务器仍需配置 Google 凭据。
+  备份与 AI 助理始终开启，AI 助理可单独设置每周整理的星期和时间、管理[多活和优先级](#配置模型服务与多活)，并查看[官方用量与费用](#openai-官方用量与费用)。日历同步可关闭，可按日历名称排除，服务器仍需配置 Google 凭据。
 - PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存用户内容。
 
 启用[个人助理](#个人助理)后，应用负责单条整理、回答学习、夜间复盘和每周回顾。保存不等待助理，未回答的问题不会阻塞任何任务。
@@ -81,7 +81,8 @@
 | `app/services/analysis.py` | 当前版本的整理结果、目标时间与追加式思考 |
 | `app/services/recommendations.py` | 记录、回答、日周任务的调度、重试、长期记忆同步和确认采用 |
 | `app/services/recommendation_model.py` | 图片识别与结构化整理稿 |
-| `app/services/llm_usage.py` | 模型调用与 token 计数、费用和余额估算 |
+| `app/services/llm_usage.py` | 从 OpenAI 官方接口读取模型用量和费用 |
+| `app/services/model_routing.py` | 服务选择、同级轮询、故障切换和额度状态 |
 | `app/services/memory_providers.py` | AAE 鉴权、记忆写入、召回与工作区调用 |
 | `app/services/copilot.py`、`assistant_state.py`、`evidence.py` | 问答、检索、项目、行动事项和来源核对 |
 | `app/services/project_profiles.py` | 项目目录、档案、用户纠正和近期关联记录 |
@@ -106,7 +107,7 @@
 `status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）、
 `document_analysis`（每个版本的可搜索整理字段）、`document_target_times`（每个版本的目标时间）、`document_analysis_notes`（只追加的思考）、
 `document_recommendations`（任务、图片识别文本、记忆写入进度、来源指纹和待确认稿）、
-`assistant_labels`（版本项目归属）、`assistant_tasks`（行动事项）、`assistant_reviews`（日周总结）、`llm_usage`（按小时合计的用量）、
+`assistant_labels`（版本项目归属）、`assistant_tasks`（行动事项）、`assistant_reviews`（日周总结）、`llm_provider_state`（各模型服务额度耗尽状态）、
 `assistant_questions`（整理提问、回答状态及学习证据）、`profile_items`（所有者补充、纠正和检索关联）、
 `review_projects`（跟踪项目）、`project_entries`（项目标记，只追加）、`analysis_runs`（整理执行结果，只追加）、`task_settings`（备份与整理设置）；
 本地附件字节位于数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
@@ -162,7 +163,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/documents/{id}/analysis/notes?before=` | 当前版本的思考，返回 `{versionId, notes, nextCursor}`，每页最多 100 条 |
 | `POST /api/documents/{id}/analysis/notes` | 追加思考，可引用同一版本的父思考，要求 `Idempotency-Key` |
 | `GET /api/copilot` | 所有者读取启用状态、近期消息、事项、项目、日周回顾和来源 |
-| `GET /api/copilot/usage` | 所有者读取总计、分类、近 30 天和近 24 小时趋势、估算余额和告警状态 |
+| `GET /api/copilot/usage?refresh=true` | 所有者读取 OpenAI 官方 30 天用量与费用、24 小时用量。省略 refresh 使用短期缓存，未配置返回 `configured: false` |
 | `POST /api/copilot/ask` | 所有者提交 `{question, threadId?}`，要求 `Idempotency-Key`。返回消息、会话 ID、到期时间 `expiresAt`、可查看的引用和实际写入的 `profileChanges` |
 | `POST /api/copilot/projects` | 所有者用 `{versionId, projects: [...]}` 指定当前版本的全部项目，空数组取消归类。兼容旧的 `{versionId, project}` |
 | `GET /api/copilot/projects/{id}` | 所有者读取项目档案、近期来源、已固定字段 `lockedFields` 和修订号 `revision` |
@@ -192,7 +193,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/target-timeline/week?date=YYYY-MM-DD` | 查询指定日期所在的周，省略 `date` 时取 `TIMEZONE` 的今天，返回 `{weekStart, weekEnd, today, timezone, documents}`，首尾日期均包含在内 |
 | `GET /api/files/{id}/content[?download=1]` | 读取文件，支持 Range |
 | `GET /api/tasks` | 所有者读取 `backup`、`analysis`、`calendar` 的设置，需配置 API_TOKENS |
-| `PATCH /api/tasks/{task}` | 所有者修改单项设置。均支持 `schedule`（24 小时制 HH:MM），AI 助理（`analysis`）支持 `weeklySchedule`、`weeklyWeekday`（周一至周日为 0 至 6）、`balanceUsd`（传 null 取消校准）和 `lowBalanceUsd`，备份支持 `checkFrequency`（daily、weekly、monthly）、`checkWeekday`（周一到周日为 0 到 6），日历支持 `paused`、`excludePatterns` |
+| `PATCH /api/tasks/{task}` | 所有者修改单项设置。均支持 `schedule`（24 小时制 HH:MM），AI 助理（`analysis`）支持 `weeklySchedule`、`weeklyWeekday`（周一至周日为 0 至 6）、`multiActive`（布尔值）和 `providers`（所有服务的 `id`、`enabled`、`priority`），备份支持 `checkFrequency`（daily、weekly、monthly）、`checkWeekday`（周一到周日为 0 到 6），日历支持 `paused`、`excludePatterns` |
 | `GET /api/assistant/analysis-schedule` | 仅整理助手读取 `{due, schedule}` |
 | `GET /api/status` | 系统状态与未收到的告警，见下文 |
 | `POST /api/status/acks` | 收到告警：`{ids: [...]}`（1–100 个告警 ID），重复提交无副作用，所有设备同步 |
@@ -250,6 +251,7 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
   `summary` 和可选的 `at`、`atLabel`。磁盘剩余低于 `HOT_DISK_MIN_FREE_MB` 为警告；还没有任何 `backup_runs` 时备份为 `unknown`，不告警。
   `analysis` 的时间来自最近一次执行，状态按最近成功执行的时间计算，满 48 小时为 `warning`，满 168 小时为 `error`。
   有执行记录但没有成功时，从首次执行算起，满 48 小时前显示 `unknown`。尚无执行记录时显示 `unknown`。
+  另有按需出现的 `quota` 检查。已启用的模型服务报告额度耗尽时标为 `error`，数据库不可用时为 `unknown`。
   `calendar` 还支持 `disabled`（关闭或未配置）和 `running`，展示最近尝试、成功时间和同步统计。同步失败为 `error`，满两天未成功为 `warning`。
 - `alerts`：最近 30 天内还没收到的告警（仍未恢复的不受 30 天限制），每条有稳定的 `id`、`level`、`title`、`detail`、`at`、
   `resolvedAt`（未恢复时为 `null`）。来源有三种：
@@ -270,7 +272,7 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
 ### 开发分支试用
 
 在仓库根目录按下文「测试与验证」安装 Python 依赖并构建前端。本机需已启动 Docker 并有 `mongo:8.0` 镜像。
-把 `OPENAI_API_KEY`、`AAE_PROJECT_ID`、`AAE_CLIENT_ID` 和 `AAE_CLIENT_SECRET` 放在 `.secrets/memory.env`。这些命令不会读取生产数据库中的笔记。
+把 `OPENAI_API_KEY` 或[兼容服务配置](#配置模型服务与多活)、`AAE_PROJECT_ID`、`AAE_CLIENT_ID` 和 `AAE_CLIENT_SECRET` 放在 `.secrets/memory.env`。这些命令不会读取生产数据库中的笔记。
 
 ```sh
 .venv/bin/python -m scripts.check_assistant --env-file .secrets/memory.env --readiness --model
@@ -316,7 +318,7 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
 
 在「助理 → 项目 → 查看档案」里，可以看到一句话简介、别名、状态、详情与边界、近期进展和最多 12 条近期关联记录。「修改档案」只会固定实际改过的字段，其余部分由 AI 继续维护。点已固定字段旁的「交还 AI」并保存，下一次有相关资料时恢复自动维护。点来源的「查看原文」可直接调整当前记录的项目归属。
 
-- 实时整理、回答学习、日周回顾和问答会先把全部项目的 ID、名称、一句话简介、别名和状态交给模型。目录非空时，模型调用一次 `read_project_details`，按 ID 批量读取候选的档案和近期笔记。没有合适项目时可以选择空列表。单条整理和回答最多查 3 个，问答最多 5 个，日周回顾最多 8 个。
+- 实时整理、回答学习、日周回顾和问答会先把全部项目的 ID、名称、一句话简介、别名和状态交给模型。目录非空时，模型选择一批候选项目（原生工具模式调用一次 `read_project_details`），按 ID 批量读取候选的档案和近期笔记。没有合适项目时可以选择空列表。单条整理和回答最多查 3 个，问答最多 5 个，日周回顾最多 8 个。
 - 关联记录来自项目归类和手动时间线标记，排除失效版本。每个候选在整理时最多带 4 条近期摘录，问答或初次补档最多 8 条。问答可引用这些记录，日常整理仅把它们作为背景，归类和任务依据来自本轮新资料。
 - 已有项目有了有效关联记录后，后台会为缺少简介或详情的项目补一次档案，保留原来的标记和归属。此后随笔记和回答更新，日周整理再复核范围、别名、决定和进展。仅有关键词的空项目先用关键词提示，等有材料再整理。
 - 可纠正的字段为 `description`（单行 160 字）、`aliases`（最多 12 项，每项 80 字）、`status`（`active`、`paused`、`archived`）、`details`（4000 字）、`summary`（2000 字）。档案和固定字段保存在应用数据库的 `review_projects`，随整库备份导出。
@@ -339,18 +341,44 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
   除上述画像同步外，手动网页记录、已采用版本的正文和图片识别文本，以及用户对整理问题的回答进入长期记忆同步队列。不会批量推送历史笔记或未采用的整理稿。
   每次以稳定的幂等键提交用户内容和收录回执。接收成功后由 AAE [在后台提取记忆](https://www.mongodb.com/docs/agentengine/add-features/memory-extraction/)，通常需要等待。
   召回时按版本、会话或引用原文指纹与本地数据核对，避免用旧版本来佐证新答案。
-- 不填 `AAE_WORKSPACE_ID` 时由本机调用 OpenAI Responses API，使用 `gpt-6.2-sol` 和 `store=false`。部署[工作区](agent/README.md)并填写 ID 后，由 AAE 运行整理与问答，通过工具读取本次提供的笔记、项目和日程。图片识别仍由应用调用模型。
+- 不填 `AAE_WORKSPACE_ID` 时由本机根据网页设置调用模型。默认使用 OpenAI Responses API、`gpt-6.2-sol` 和 `store=false`。部署[工作区](agent/README.md)并填写 ID 后，由 AAE 运行整理与问答，通过工具读取本次提供的笔记、项目和日程。图片识别仍由应用调用模型。
   模型请求可包含任务所需的笔记摘录、回答、项目、日程、画像和历史线索。云端工作区无需连接私人服务器，也不接收应用数据库凭据。
 - 只解码已挂载的本地静态图片，最长边缩至 1800 像素并重新编码，移除原文件元数据。支持 JPEG、PNG、WebP、GIF、AVIF、TIFF 和 BMP，单图最多 4000 万像素，转码后每张最多 18 MiB。
   逐张结合正文前 4000 字识别文字和画面，再汇总识别结果与正文进行整理。已识别的图片有进度记录，重试时从未完成处继续。
   不向模型上传其他附件、文件名、OSS 对象或签名地址。仅有不可识别附件且没有正文时，任务会显示跳过。
 
-### 模型用量与余额
+### 配置模型服务与多活
 
-- 在「设置 → 后台任务 → AI 助理」查看本应用近 30 个自然日（含今天）的调用次数、token 和美元估算费用。趋势可按天或按近 24 小时切换，点选、滑动或用左右键查看明细。按服务器时区统计，从启用本版本开始累计。
-- 仅保存按小时汇总的数字和额度错误标记。按调用拆分输入、输出、缓存读取和缓存写入，使用 [GPT-6.2 Sol 标准单价](https://developers.openai.com/api/docs/models/gpt-6.2-sol)估算，区分长上下文和缓存保留时间。缺用量、缺单价的调用单列，缺失部分不计入费用估算。旧工作区没有用量回执时只能统计收到结果的请求次数。
-- 可参考[服务商账单页](https://platform.openai.com/settings/organization/billing/overview)填写当前余额。此后用校准金额减去本应用新增的估算费用，跨月继续累计。充值、共享密钥、账单调整或其他服务用量都会造成偏差，需重新校准。余额和费用均以服务商为准。
-- 「系统状态 → 后台任务 → AI 助理」在估算余额低至阈值（默认 5 美元）时告警，耗尽时标红。未校准时不推测余额。应用直连模型收到明确的额度不足错误时也会标红，直连成功后解除该错误。普通限流不触发余额告警。
+连接信息只放在服务器私有的 `.secrets/memory.env`。保留原来的 AAE、登录和存储配置。以下用 OpenAI 和名为 `east` 的兼容服务举例，空值需要自行填写。已有 `OPENAI_API_KEY` 时沿用原值，不要重复添加同名行。
+
+```dotenv
+OPENAI_API_KEY=
+OPENAI_ADMIN_KEY=
+OPENAI_USAGE_PROJECT_ID=
+
+LLM_PROVIDERS=east
+LLM_EAST_BASE_URL=https://example.invalid/v1
+LLM_EAST_API_KEY=
+LLM_EAST_MODEL=
+LLM_EAST_API=chat
+LLM_EAST_VISION=true
+```
+
+- `OPENAI_API_KEY` 只用于官方模型。可以只用兼容服务，此时留空。官方模型可用 `OPENAI_MODEL` 指定。管理密钥及用量筛选项均为可选，见下文。
+- 用逗号列出额外服务，例如 `LLM_PROVIDERS=east,west`。为每个标识填写同前缀的一组字段，例如 `LLM_WEST_*`。标识以字母开头，仅用英文字母、数字和下划线，最多 32 字符，不区分大小写。`openai` 留给官方服务。换供应商时请换标识，以免沿用原启用策略。
+- `BASE_URL` 填写带 API 版本的 HTTPS 根地址，本机回环也支持 HTTP。应用自动追加请求路径，不跟随重定向。`API=chat`（默认）请求 `/chat/completions`，需要工具调用和结构化输出。`API=chat_json` 使用同一路径的 JSON 对象模式，适用于不支持工具和严格结构的服务。`API=responses` 请求 `/responses`。仅支持文字的服务设置 `VISION=false`，默认支持图文。
+- 修改文件后，试用进程重启后读取新配置。Compose 部署需用已有私有配置重建应用容器。网页刷新后进入「设置 → 后台任务 → AI 助理」，勾选可信服务，设置优先级和多活，点「保存设置」。网页改动对下一次调用生效，无需重启。页面不会收到密钥和接口地址。
+- 初次使用默认启用 OpenAI。未配置官方模型时默认启用列表首项。其他新增服务需手动勾选。启用的服务可能收到笔记、图片、画像和对话，请核对其隐私条款。试用进程使用 `--no-token` 时，同网段可访问者也可修改路由和查看已配置的统计，请仅在可信网络使用。
+- 优先级范围为 1 至 99，数字越小越优先。开启多活时同级轮流分担请求，关闭后同级按列表顺序使用。比如两个服务均设 10 并开启多活，第三个设 20 作为备用。图片只发给启用且支持图文的服务。故障时先试同级，再试后续级别。失败服务暂避 30 秒，额度耗尽暂避 5 分钟，全部暂避时只试最早恢复的一家。模型明确拒答时停止，不转发给其他服务。
+- 路由适用于应用直接调用的模型。启用 `AAE_WORKSPACE_ID` 后，问答和整理使用工作区自己的模型，图片识别继续遵循网页设置。AAE 记忆同步的凭据与连接独立。
+
+### OpenAI 官方用量与费用
+
+- 在 `memory.env` 中配置独立的 [OpenAI 管理密钥](https://developers.openai.com/api/docs/guides/admin-apis) `OPENAI_ADMIN_KEY`，需有组织用量和费用读取权限。该密钥只发送给 `https://api.openai.com/v1/organization/` 下的统计接口。未设置时仍能用助理，页面显示未连接统计。
+- 默认查询整个组织。可选 `OPENAI_USAGE_PROJECT_ID` 按项目筛选，或 `OPENAI_USAGE_API_KEY_ID` 按单个密钥 ID 筛选。填写 ID，切勿在筛选项中填写密钥本身。两个筛选同时配置时同时生效。若该项目或密钥还用于其他应用，这些调用也会计入。独立第三方服务不计入 OpenAI 账单。
+- 调用次数和 token 来自 [Usage API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/completions)。美元金额取 [Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs) 的 `amount.value`，包括其他服务与调整项。分类费用按官方 `token_type` 汇总，未拆分的用「—」标出。账单可能存在延迟。
+- 按 UTC 展示含今天的近 30 天，近 24 小时只展示调用次数和 token。统计仅在打开页面时获取，在服务进程中缓存 5 分钟，点「刷新用量」可主动重取。授权或联网失败时显示错误，不用本地估算替代。
+- 「系统状态 → 后台任务 → AI 助理」只在直接请求收到明确的额度耗尽错误时显示相应服务的额度告警。普通限流不触发，备用服务成功不会清除原告警，同一服务恢复后自动解除。此检查无需管理密钥。
 
 ### 失败和恢复
 
@@ -461,7 +489,10 @@ skill 按主题和适用范围汇总已确认的样本，例如同一场景下 1
 | `MEMORY_OSS_CNAME` | `false` | `true` 时将端点作为桶的自定义域名使用 |
 | `MEMORY_OSS_ACCESS_KEY_ID`、`MEMORY_OSS_ACCESS_KEY_SECRET`、`MEMORY_OSS_SECURITY_TOKEN` | 空 | 附件专用凭据，只放私有配置。使用临时凭据时设置安全令牌 |
 | `ASSISTANT_API_TOKENS` | 空 | 逗号分隔的助手 Bearer 凭据；启用时须配置不同的 `API_TOKENS` |
-| `OPENAI_API_KEY` | 空 | 在私有 `.secrets/memory.env` 中设置，需同时配置所有者 `API_TOKENS`。留空时新记录不请求实时整理 |
+| `OPENAI_API_KEY`、`OPENAI_MODEL` | 空、`gpt-6.2-sol` | 官方模型服务。配置模型或统计需同时配置所有者 `API_TOKENS` |
+| `LLM_PROVIDERS`、`LLM_<标识>_*` | 空 | [兼容模型服务](#配置模型服务与多活)。多活和优先级在网页中管理 |
+| `OPENAI_ADMIN_KEY` | 空 | 可选，仅用于读取官方用量与费用，也接受 `OPENAI_ADMIN_API_KEY` |
+| `OPENAI_USAGE_PROJECT_ID`、`OPENAI_USAGE_API_KEY_ID` | 空 | 可选，限定官方统计的项目或密钥 ID |
 | `AAE_PROJECT_ID` | 空 | 已启用独立 Memory 运行环境和长期记忆提取的 AAE 项目 |
 | `AAE_CLIENT_ID`、`AAE_CLIENT_SECRET` | 空 | AAE 服务账号凭据，服务端通过 OAuth 获取并更新访问令牌 |
 | `AAE_SERVICE_ACCOUNT_TOKEN` | 空 | 可替代以上凭据的服务账号访问令牌，设置后优先使用，过期需更新 |
@@ -474,7 +505,7 @@ skill 按主题和适用范围汇总已确认的样本，例如同一场景下 1
 | `BACKUP_MAX_AGE_HOURS` | `30` | 超过这么多小时没有成功的异地备份时，首页显示警告 |
 
 `.secrets/memory.env` 保存专用账号的 `MONGO_URI`，由 Compose 的 `env_file` 注入。应用通过外部网络 `mongodb-shared` 连接 `mongodb:27017`。
-已配置 OpenAI 但尚缺 AAE 时，手动记录仍正常保存，处理请求等待配置。补齐后重启应用，自动处理仍为当前版本的请求。
+已配置模型服务但尚缺 AAE 时，手动记录仍正常保存，处理请求等待配置。补齐后重启应用，自动处理仍为当前版本的请求。
 
 ## 运行
 

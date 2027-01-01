@@ -368,9 +368,9 @@ def copilot(request: Request):
     return feedback_response(request.app.state.copilot.overview())
 
 
-@owner_router.get('/copilot/usage', summary='近 30 天模型调用量、估算费用和余额')
-def model_usage(request: Request):
-    return feedback_response(request.app.state.copilot.usage.report())
+@owner_router.get('/copilot/usage', summary='读取 OpenAI 官方近 30 天用量和费用')
+def model_usage(request: Request, refresh: bool = False):
+    return feedback_response(request.app.state.copilot.usage.report(refresh=refresh))
 
 
 @owner_router.post('/copilot/ask', summary='结合笔记、日程和项目提问')

@@ -480,7 +480,7 @@ class Recommendations:
             return result
         job = self.jobs.find_one({'_id': doc['_id']}, {'context': 0, 'imageText': 0}) or {'state': 'queued'}
         if not self.settings.recommendations_configured and job['state'] in ('queued', 'running', 'retrying', 'failed'):
-            missing = 'AAE Memory' if self.settings.openai_api_key else 'OpenAI'
+            missing = 'AAE Memory' if self.settings.providers else '模型服务'
             return result | {'state': 'unconfigured', 'message': f'等待服务器配置 {missing}'}
         return result | {k: job[k] for k in ('state', 'message', 'skippedImages', 'recallCount', 'recommendations')
                          if k in job}

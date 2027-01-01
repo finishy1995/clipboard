@@ -6,7 +6,7 @@ from pymongo.database import Database
 from ..config import Settings
 from ..core import require, utcnow, validate_schedule
 from .calendar_worker import CalendarWorker
-from .llm_usage import spent_units
+from .model_routing import routing, validate_routing
 
 
 class TaskSettings:
@@ -19,7 +19,8 @@ class TaskSettings:
         daily = row.get('schedule', '02:30')
         return {'schedule': daily, 'weeklySchedule': row.get('weeklySchedule', daily),
                 'weeklyWeekday': row.get('weeklyWeekday', 0), 'timezone': self.calendar.zone.key,
-                'lowBalanceUsd': row.get('lowBalanceUsd', 5), 'configured': self.config.recommendations_configured}
+                'configured': self.config.recommendations_configured, 'workspace': bool(self.config.aae_workspace_id),
+                **routing(self.config, row)}
 
     def analysis_due(self) -> dict:
         local = utcnow().astimezone(self.calendar.zone)
@@ -49,7 +50,7 @@ class TaskSettings:
         if task == 'backup':
             fields.update({'checkFrequency', 'checkWeekday'})
         else:
-            fields.update({'weeklySchedule', 'weeklyWeekday', 'balanceUsd', 'lowBalanceUsd'})
+            fields.update({'weeklySchedule', 'weeklyWeekday', 'multiActive', 'providers'})
         require(payload and payload.keys() <= fields, '请提供有效的任务设置，备份和 AI 助理必须开启')
         for key in ('schedule', 'weeklySchedule'):
             if key in payload:
@@ -61,12 +62,7 @@ class TaskSettings:
             payload = payload.copy()
             if 'schedule' in payload and 'weeklySchedule' not in payload:
                 payload['weeklySchedule'] = self.analysis_plan()['weeklySchedule']
-            for key in ('balanceUsd', 'lowBalanceUsd'):
-                if key in payload and not (key == 'balanceUsd' and payload[key] is None):
-                    value = payload[key]
-                    require(type(value) in (int, float) and 0 <= value <= 1000000, '美元金额须在 0 至 100 万之间')
-            if 'balanceUsd' in payload:
-                payload.update(balanceAt=utcnow(), balanceStart=spent_units(self.db))
+            validate_routing(self.config, payload)
         if 'checkFrequency' in payload:
             require(payload['checkFrequency'] in ('daily', 'weekly', 'monthly'), '检查频次须为每天、每周或每月')
         if 'checkWeekday' in payload:

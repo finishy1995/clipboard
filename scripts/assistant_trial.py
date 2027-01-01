@@ -76,7 +76,7 @@ def trial_app(settings: Settings, db: Database, lan: IPv4Interface | None, port:
 
 def trial_settings(private: Path, temporary: Path) -> tuple[Settings, Path]:
     # Never inherit MONGO_URI, API_TOKENS, owner identity, buckets, calendar or application paths.
-    auth = assistant_config(private / 'memory.env')
+    auth = assistant_config(private / 'memory.env', usage=True)
     folder = private / 'assistant-trial'
     folder.mkdir(mode=0o700, exist_ok=True)
     for name in ('token', 'password'):

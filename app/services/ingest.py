@@ -60,7 +60,7 @@ class IngestService:
     def _request_recommendations(self, doc: dict) -> None:
         # Persist intent in the same insert as the version. Never change it as the job progresses.
         source = doc['source']
-        if not self.settings.openai_api_key or source['kind'] != 'manual' or source['channel'] != 'web':
+        if not self.settings.providers or source['kind'] != 'manual' or source['channel'] != 'web':
             return
         # A later web edit must not opt a calendar or imported record into model processing.
         if doc['version'] > 1 and not self.documents.find_one(

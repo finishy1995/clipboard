@@ -484,14 +484,14 @@ def test_real_worker_does_not_block_or_publish_after_edit(settings, db, monkeypa
 
 @pytest.mark.parametrize('items', [CHOICES * 2, [None], [{'template': 'bad', 'content': 'abc'}],
                                    [{'template': 'code', 'content': '  '}], [{'template': 'note', 'content': '字' * 15}]])
-def test_invalid_output_is_not_published(items):
-    model = RecommendationModel('fixture', 20)
+def test_invalid_output_is_not_published(items, settings):
+    model = RecommendationModel(replace(settings, max_content_bytes=20))
     with pytest.raises(RemoteError):
         model.candidates('原文', {'recommendations': items})
 
 
-def test_duplicate_or_unchanged_outputs_omitted():
-    model = RecommendationModel('fixture', 128)
+def test_duplicate_or_unchanged_outputs_omitted(settings):
+    model = RecommendationModel(replace(settings, max_content_bytes=128))
     output = {'recommendations': [*CHOICES, {'template': 'code', 'content': '整理稿二'}]}
     assert len(model.candidates('整理稿一', output)) == 1
 
@@ -699,4 +699,4 @@ def test_image_retry_keeps_completed_pictures_and_ignores_other_files(manual, mo
     assert 'private' not in str(note)
     assert worker.sync_one()
     assert any('右侧图表' in str(packet) for name, packet in log if name == 'aae-add')
-    assert worker.db.llm_usage.find_one()['calls'] == 1
+    assert worker.db.llm_usage.find_one() is None

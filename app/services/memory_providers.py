@@ -23,9 +23,9 @@ def profile_label(user: str, item_id: str) -> str:
 
 class RemoteError(Exception):
     """Only locally authored messages may reach status responses or logs."""
-    def __init__(self, message: str, *, retry: bool = True, quota: bool = False):
+    def __init__(self, message: str, *, retry: bool = True, quota: bool = False, refused: bool = False):
         super().__init__(message)
-        self.retry, self.quota = retry, quota
+        self.retry, self.quota, self.refused = retry, quota, refused
 
 
 def remote_json(service: str, url: str, *, timeout: int = 25, **kwargs) -> dict:
@@ -33,20 +33,23 @@ def remote_json(service: str, url: str, *, timeout: int = 25, **kwargs) -> dict:
         response = requests.post(url, timeout=(6, timeout), allow_redirects=False, **kwargs)
         code = response.status_code
         if not 200 <= code < 300:
-            if service == 'OpenAI' and code in (402, 429):
+            if service == '模型服务' and code in (400, 402, 403, 429):
                 try:
-                    reason = response.json().get('error', {}).get('code')
+                    error = response.json().get('error', {})
+                    reason = error.get('code') or error.get('type')
                 except (AttributeError, ValueError):
                     reason = None
-                if reason in ('insufficient_quota', 'credit_balance_exhausted', 'billing_hard_limit_reached',
-                              'organization_usage_limit_exceeded'):
+                if reason in ('content_filter', 'content_policy_violation', 'moderation_blocked'):
+                    raise RemoteError('模型未能处理这条记忆', retry=False, refused=True)
+                if reason in ('insufficient_quota', 'credit_balance_exhausted', 'insufficient_balance',
+                              'balance_insufficient'):
                     raise RemoteError('模型额度不足，请核对账户余额和用量限额', retry=False, quota=True)
             raise RemoteError(f'{service} 请求失败（HTTP {code}）',
                               retry=code in (408, 409, 429) or code >= 500)
         result = response.json()
         if isinstance(result, dict):
             return result
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
         raise RemoteError(f'{service} 暂时无法连接或响应无效') from None
     raise RemoteError(f'{service} 响应格式无效')
 

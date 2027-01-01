@@ -15,7 +15,7 @@ import uvicorn
 from fastapi import Request, Response
 
 from app import __version__
-from app.config import Settings
+from app.config import ModelProvider, Settings
 from app.main import HTML_HEADERS, create_app
 from app.oss import ObjectInfo, OssConfig
 
@@ -69,8 +69,10 @@ def main() -> None:
         from app.services.memory_providers import AtlasMemory
         from app.services.recommendation_model import RecommendationModel
 
+        compatible = ModelProvider('aux', 'fixture-aux', 'https://service.invalid/v1', 'chat-example', 'chat', False)
         settings = replace(settings, openai_api_key='fixture', aae_project_id='fixture',
-                           aae_service_account_token='fixture')
+                           model_providers=(compatible,), aae_service_account_token='fixture')
+        db.llm_provider_state.insert_one({'_id': 'aux', 'exhausted': True})
         AtlasMemory.remember = Mock()
         AtlasMemory.recall = Mock(return_value=[])
 
@@ -79,7 +81,7 @@ def main() -> None:
 
         RecommendationModel.select_projects = Mock(side_effect=select_projects)
 
-        def offline(name, schema, prompt, parts, tool_results=None):
+        def offline(name, schema, prompt, parts, tool_results=None, preferred=''):
             if name == 'image_description':
                 return {'description': '示例图片'}
             packet = json.loads(parts[0]['text'])

@@ -18,7 +18,7 @@ from ..config import Settings
 from ..core import check_idempotency_key, iso, require, utcnow
 from ..filestore import FileStore
 from .calendar_worker import CalendarWorker
-from .llm_usage import balance
+from .model_routing import depleted
 
 ALERT_WINDOW = timedelta(days=30)
 MAX_INCIDENTS = 50
@@ -82,7 +82,7 @@ class StatusService:
         alerts: list[dict] = []
         mongo = self._ping()
         checks = [self._database(mongo, now), self._storage(now), *self._backups(mongo, now, alerts),
-                  self._analysis(mongo, now), *self._balance(mongo), self._calendar(mongo, now)]
+                  self._analysis(mongo, now), *self._quota(mongo), self._calendar(mongo, now)]
         try:
             if not mongo:
                 raise PyMongoError('ping failed')
@@ -99,22 +99,20 @@ class StatusService:
         alerts.sort(key=lambda alert: alert['at'], reverse=True)
         return {'checkedAt': iso(now), 'version': __version__, 'checks': checks, 'alerts': alerts}
 
-    def _balance(self, mongo: bool) -> list[dict]:
-        if not self.settings.api_token_hashes:
+    def _quota(self, mongo: bool) -> list[dict]:
+        if not self.settings.providers:
             return []
-        unknown = _check('balance', '模型余额', 'unknown', '数据库不可用，无法读取余额')
+        unknown = _check('quota', '模型额度', 'unknown', '数据库不可用，无法读取额度告警')
         if not mongo:
             return [unknown]
         try:
-            info = balance(self.db)
+            blocked = depleted(self.db, self.settings)
         except PyMongoError:
             return [unknown]
-        if info['quotaBlocked']:
-            return [_check('balance', '模型额度', 'error', '模型服务报告额度不足，请核对账户余额和限额')]
-        if info['estimatedUsd'] is None:
+        if not blocked:
             return []
-        summary = f"估算剩余 ${info['estimatedUsd']:.2f}，告警阈值 ${info['lowBalanceUsd']:.2f}"
-        return [_check('balance', '模型余额', info['level'], summary)]
+        names = '、'.join('OpenAI' if name == 'openai' else name for name in blocked)
+        return [_check('quota', '模型额度', 'error', f'{names} 报告额度耗尽，请核对余额和限额')]
 
     def _calendar(self, mongo: bool, now: datetime) -> dict:
         unknown = _check('calendar', '日历同步', 'unknown', '数据库不可用，无法读取同步记录')

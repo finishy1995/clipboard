@@ -5,11 +5,55 @@ import { ModelUsage } from './model-usage.jsx';
 
 export const TASKS = [
   { key: 'backup', label: '备份', checks: ['backup', 'backup-check'] },
-  { key: 'analysis', label: 'AI 助理', checks: ['analysis', 'balance'] },
+  { key: 'analysis', label: 'AI 助理', checks: ['analysis', 'quota'] },
   { key: 'calendar', label: '日历同步', checks: ['calendar'] },
 ];
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const frequencies = { daily: '每天', weekly: '每周', monthly: '每月' };
+
+const providerPolicy = rows => rows.map(({ id, enabled, priority }) => ({ id, enabled, priority }));
+
+function ProviderSettings({ form, change }) {
+  const providers = form.providers;
+  const enabled = providers.filter(p => p.enabled);
+  const primary = Math.min(...enabled.map(p => p.priority));
+  const peers = enabled.filter(p => p.priority === primary);
+  const update = (id, fields) => change({ providers: providers.map(p => p.id === id ? { ...p, ...fields } : p) });
+  return <section className="provider-settings" aria-label="模型服务">
+    <label className="task-row"><strong>多活</strong>
+      <input type="checkbox" role="switch" aria-label="启用多活" checked={form.multiActive}
+        onChange={event => change({ multiActive: event.target.checked })} />
+    </label>
+    <small>优先使用数字小的服务。{form.multiActive ? '同优先级轮流调用。' : '同优先级按列表顺序调用。'}遇到故障时自动切换。</small>
+    {form.workspace && <p className="muted">已配置 AAE 工作区，以下设置仅适用于服务器直接调用的图片识别。</p>}
+    {providers.length ? <>
+      <div className="provider-columns"><span>模型服务</span><span>优先级</span></div>
+      {providers.map(item => {
+        const name = item.id === 'openai' ? 'OpenAI' : item.id;
+        const first = peers[0]?.id === item.id;
+        const shared = form.multiActive && peers.length > 1 && item.priority === primary;
+        return <div key={item.id} className="provider-row">
+          <label>
+            <input type="checkbox" aria-label={'启用 ' + name} checked={item.enabled}
+              onChange={event => update(item.id, { enabled: event.target.checked })} />
+            <span><strong>{name}</strong>
+              <span className={'provider-role' + (item.enabled && (shared || first) ? ' primary-role' : '')}>
+                {!item.enabled ? '未启用' : shared ? '多活' : first ? '主用' : '备用'}
+              </span>
+              <small>{item.model} · {item.vision ? '图文' : '仅文字'}</small>
+            </span>
+          </label>
+          <input aria-label={name + ' 优先级'} type="number" inputMode="numeric" min="1" max="99" step="1"
+            required value={item.priority}
+            onChange={event => update(item.id, { priority: event.target.value === '' ? '' : Number(event.target.value) })} />
+        </div>;
+      })}
+      {!enabled.length ? <small className="error">请至少启用一个模型服务。</small> :
+        !enabled.some(p => p.vision) ? <small className="error">没有启用图文模型，含图片的整理任务将无法完成。</small> :
+          <small>启用的服务可能收到笔记、图片、画像和对话。仅勾选你信任的服务。</small>}
+    </> : <small>请先在服务器 memory.env 配置模型服务。</small>}
+  </section>;
+}
 
 function TaskForm({ task, value, saved, onDirty }) {
   const { notify } = useWorkspace();
@@ -19,15 +63,16 @@ function TaskForm({ task, value, saved, onDirty }) {
   const [error, setError] = useState('');
   const calendar = task === 'calendar';
   const assistant = task === 'analysis';
-  const [balance, setBalance] = useState('');
-  const [clearBalance, setClearBalance] = useState(false);
   const backup = task === 'backup';
   const change = patch => setForm({ ...form, ...patch });
   const patch = {};
-  for (const key of ['schedule', 'weeklySchedule', 'weeklyWeekday', 'checkFrequency', 'checkWeekday', 'paused', 'lowBalanceUsd']) {
+  for (const key of ['schedule', 'weeklySchedule', 'weeklyWeekday', 'checkFrequency', 'checkWeekday', 'paused', 'multiActive']) {
     if (form[key] !== value[key]) patch[key] = form[key];
   }
-  if (assistant && (balance || clearBalance)) patch.balanceUsd = clearBalance ? null : Number(balance);
+  if (assistant && JSON.stringify(form.providers) !== JSON.stringify(value.providers)) {
+    patch.providers = providerPolicy(form.providers);
+  }
+  const noProvider = assistant && form.providers?.length > 0 && !form.providers.some(p => p.enabled);
   if (calendar && patterns !== value.excludePatterns.join('\n')) {
     patch.excludePatterns = patterns.split('\n').map(line => line.trim()).filter(Boolean);
   }
@@ -44,8 +89,6 @@ function TaskForm({ task, value, saved, onDirty }) {
     try {
       const next = await api('/api/tasks/' + task, { method: 'PATCH', json: patch });
       setForm(next);
-      setBalance('');
-      setClearBalance(false);
       setPatterns(next.excludePatterns?.join('\n') || '');
       saved(next);
       notify('设置已保存');
@@ -80,21 +123,7 @@ function TaskForm({ task, value, saved, onDirty }) {
         <small>每天整理昨天的记录，每周回顾上周一至周日。{!value.configured && '每周整理需配置内置助理。'}</small>
       </>}
       <small>服务器时区 · {value.timezone}</small>
-      {assistant && <details className="balance-settings">
-        <summary>校准余额与告警</summary>
-        <small>填入账户当前余额，之后只扣除本应用的估算费用。充值、其他应用消费或赠送额度变动后请重新校准。</small>
-        <label className="task-row">当前余额（美元）
-          <input type="number" min="0" max="1000000" step="0.01" inputMode="decimal" value={balance}
-            disabled={clearBalance} placeholder="留空不变" onChange={e => setBalance(e.target.value)} />
-        </label>
-        <label className="task-row">告警阈值（美元）
-          <input type="number" min="0" max="1000000" step="0.01" inputMode="decimal" required value={form.lowBalanceUsd}
-            onChange={e => change({ lowBalanceUsd: e.target.value === '' ? '' : Number(e.target.value) })} />
-        </label>
-        <label className="task-row">停用余额估算
-          <input type="checkbox" checked={clearBalance} onChange={e => setClearBalance(e.target.checked)} />
-        </label>
-      </details>}
+      {assistant && form.providers && <ProviderSettings form={form} change={change} />}
       {backup && <>
         <label className="task-row">完整性检查
           <select value={form.checkFrequency} onChange={event => change({ checkFrequency: event.target.value })}>
@@ -115,7 +144,7 @@ function TaskForm({ task, value, saved, onDirty }) {
         <small>按日历名称匹配，每行一条正则表达式。已导入的记录会保留。</small>
       </label>}
       {error && <p role="alert" className="error">{error}</p>}
-      <div className="actions end"><button className="primary" disabled={!dirty || busy}>{busy ? '保存中…' : '保存设置'}</button></div>
+      <div className="actions end"><button className="primary" disabled={!dirty || busy || noProvider}>{busy ? '保存中…' : '保存设置'}</button></div>
     </fieldset>
   </form>;
 }
@@ -124,7 +153,6 @@ export function Settings({ task, navigate, pageUrl, onDirty }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [attempt, setAttempt] = useState(0);
-  const [usageRevision, setUsageRevision] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     setError(null);
@@ -141,10 +169,7 @@ export function Settings({ task, navigate, pageUrl, onDirty }) {
     </header>
     {error || !data ? <ReadState error={error} retry={() => setAttempt(attempt + 1)} /> :
       task ? <TaskForm key={task.key} task={task.key} value={data[task.key]} onDirty={onDirty}
-        saved={next => {
-          setData({ ...data, [task.key]: next });
-          setUsageRevision(n => n + 1);
-        }} /> :
+        saved={next => setData({ ...data, [task.key]: next })} /> :
         <div className="card task-list">
           <h2>后台任务</h2>
           {TASKS.map(({ key, label }) => {
@@ -158,7 +183,7 @@ export function Settings({ task, navigate, pageUrl, onDirty }) {
             </a>;
           })}
         </div>}
-    {task?.key === 'analysis' && <ModelUsage revision={usageRevision} />}
+    {task?.key === 'analysis' && <ModelUsage />}
     {!task && <div className="card task-list personal-settings">
       <h2>记忆与理解</h2>
       <a {...link('review')}><span><strong>回顾</strong><small>查看周报、月报和项目时间线</small></span><Icon name="right" /></a>

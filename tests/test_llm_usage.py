@@ -1,169 +1,178 @@
-"""Usage derives only from provider metadata, independently of chat and note storage."""
+"""Official usage and cost responses. No provider keys or customer traffic in tests."""
 from __future__ import annotations
 
-import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
 
 import pytest
 import requests
 
-from app.services.memory_providers import RemoteError
 from test_recommendations import CONFIG, OWNER, response
 
 PATH = '/api/copilot/usage'
 TASK = '/api/tasks/analysis'
-NOW = datetime(2027, 1, 1, 16, 12, tzinfo=timezone.utc)  # Shanghai 01-02 00:12
+NOW = datetime(2027, 1, 1, 23, 12, tzinfo=timezone.utc)
+MIDNIGHT = NOW.replace(hour=0, minute=0)
 
 
 @pytest.fixture
 def metered(make_client, monkeypatch):
     monkeypatch.setattr('app.services.llm_usage.utcnow', lambda: NOW)
-    monkeypatch.setattr('app.services.tasks.utcnow', lambda: NOW)
     monkeypatch.setattr('app.services.recommendations.Recommendations.start', lambda self: None)
     monkeypatch.setattr(requests.Session, 'request', lambda *a, **kw: pytest.fail('unexpected HTTP'))
-    c = make_client(**CONFIG)
+    c = make_client(**CONFIG, openai_admin_key='admin-fixture', openai_usage_project_id='project1',
+                    openai_usage_api_key_id='key-id')
     c.headers.update(OWNER)
     return c
 
 
-def receipt(total=10000, output=2000):
-    return {'model': 'gpt-6.2-sol', 'usage': {
-        'input_tokens': total, 'output_tokens': output, 'input_tokens_details': {
-            'cached_tokens': 2000, 'cache_write_tokens': 3000,
-            'cache_write_tokens_details': {'ttl_30m_tokens': 2000, 'ttl_12h_tokens': 1000}}}}
+def page(at, rows, cursor=None):
+    return response({'object': 'page', 'data': [{'start_time': int(at.timestamp()), 'results': rows}],
+                     'has_more': bool(cursor), 'next_page': cursor})
 
 
-def check(c):
-    return next((row for row in c.get('/api/status').json()['checks'] if row['key'] == 'balance'), None)
+def cost(kind, value):
+    return {'amount': {'value': value, 'currency': 'usd'}, 'list_amount': {'value': 1234, 'currency': 'usd'},
+            'token_type': kind}
 
 
-def test_usage_only_for_owner_and_empty_window(client, metered):
+def usage(n):
+    return {'input_tokens': n, 'input_cached_tokens': 30, 'input_cache_write_tokens': 20,
+            'output_tokens': 40, 'num_model_requests': 2}
+
+
+def test_unconfigured_does_not_report_false_zeros_and_retired_settings_are_inert(client, metered, make_client, db):
     assert client.get(PATH).status_code == 403
     assert metered.get(PATH, headers={'Authorization': 'Bearer test-helper'}).status_code == 403
-    result = metered.get(PATH)
-    assert result.headers['cache-control'] == 'no-store'
-    data = result.json()
-    assert len(data['days']) == 30 and len(data['hours']) == 24
-    assert not data['total']['calls'] and data['balance']['estimatedUsd'] is None
-    assert data['days'][0]['label'] == '2026-12-04' and data['days'][-1]['label'] == '2027-01-02'
-    assert data['hours'][-1]['label'] == '01-02 00:00'
+    c = make_client(**CONFIG)
+    c.headers.update(OWNER)
+    db.llm_usage.insert_one({'calls': 123, 'cost': 45000000})
+    db.task_settings.insert_one({'_id': 'analysis', 'balanceUsd': 0, 'lowBalanceUsd': 123})
+    assert c.get(PATH).json() == {'configured': False}
+    assert 'balance' not in c.get('/api/tasks').text.lower()
+    assert '模型余额' not in c.get('/api/status').text
+    for field in ('balanceUsd', 'lowBalanceUsd', 'openai_admin_key', 'baseUrl'):
+        assert c.patch(TASK, json={field: 1}).status_code == 400
 
 
-def test_provider_usage_before_parsing_and_hour_boundaries(metered, db, monkeypatch):
-    model = metered.app.state.copilot.model
+def test_official_stats_exact_filters_pagination_cache_and_billed_amount(metered, db, monkeypatch):
     requests_made = []
+    first = MIDNIGHT - timedelta(days=29)
 
-    def post(url, **kwargs):
-        requests_made.append(kwargs['json'])
-        return response(receipt() | {'status': 'completed', 'output': []})
+    def get(url, **kw):
+        assert kw['allow_redirects'] is False and kw['timeout']
+        assert kw['headers'] == {'Authorization': 'Bearer admin-fixture'}
+        p = kw['params']
+        requests_made.append((url, p))
+        assert p['project_ids'] == 'project1' and p['api_key_ids'] == 'key-id'
+        assert p['end_time'] == int(NOW.timestamp()) + 1
+        if p['bucket_width'] == '1h':
+            assert p['limit'] == 24 and p['start_time'] == int(MIDNIGHT.timestamp())
+            return page(NOW.replace(minute=0), [usage(120)])
+        assert p['limit'] == 30 and p['start_time'] == int(first.timestamp())
+        if url == 'https://api.openai.com/v1/organization/costs':
+            assert p['group_by'] == 'line_item'
+            if 'page' in p:
+                assert p['page'] == 'cost-2'
+                return page(MIDNIGHT, [cost('input_cache_write_12h', .12), cost(None, -.09)])
+            return page(first, [cost('input', .03), cost('input_cached', .01),
+                                cost('input_cache_write_30m', .04), cost('output', .09)], 'cost-2')
+        assert url == 'https://api.openai.com/v1/organization/usage/completions'
+        if 'page' in p:
+            assert p['page'] == 'usage-2'
+            return page(MIDNIGHT, [usage(120)])
+        return page(first, [usage(100), {'input_tokens': 10, 'output_tokens': 0, 'num_model_requests': 1,
+                                        'input_cache_write_30m_tokens': 1, 'input_cache_write_12h_tokens': 2}],
+                    'usage-2')
 
-    monkeypatch.setattr(requests, 'post', post)
-    with pytest.raises(RemoteError):
-        model.select_projects({'projectLimit': 1, 'notes': ['私人项目名']})
-    with pytest.raises(RemoteError):
-        model.describe([{'type': 'input_image', 'image_url': '图片不会落库'}], '仅正文上下文')
-    parts = requests_made[-1]['input'][0]['content']
-    assert [p['type'] for p in parts] == ['input_text', 'input_image'] and parts[0]['text'] == '仅正文上下文'
-    data = metered.get(PATH).json()
-    assert data['total']['calls'] == 2 and data['total']['tokens'] == 24000
-    assert data['categories']['input'] == {'tokens': 10000, 'costUsd': .02}
-    assert data['categories']['output'] == {'tokens': 4000, 'costUsd': .04}
-    assert data['categories']['cacheRead'] == {'tokens': 4000, 'costUsd': .0004}
-    assert data['categories']['cacheWrite'] == {'tokens': 6000, 'costUsd': .02}
-    assert data['total']['costUsd'] == .0804
-    assert data['total']['costUsd'] == data['days'][-1]['costUsd'] == data['hours'][-1]['costUsd']
-    stored = str(list(db.llm_usage.find()))
-    for value in ('私人项目名', '图片不会落库', '仅正文上下文', CONFIG['openai_api_key']):
-        assert value not in stored
-    for age in (timedelta(minutes=13), timedelta(days=29), timedelta(days=30)):
-        monkeypatch.setattr('app.services.llm_usage.utcnow', lambda: NOW - age)
-        model.usage.record(receipt())
-    monkeypatch.setattr('app.services.llm_usage.utcnow', lambda: NOW)
-    data = metered.get(PATH).json()
-    assert data['total']['calls'] == 4
-    assert data['days'][0]['calls'] == 1 and data['days'][-2]['calls'] == 1 and data['hours'][-2]['calls'] == 1
-
-
-def test_long_context_and_incomplete_data(metered):
-    usage = metered.app.state.copilot.usage
-    usage.record(receipt(272001))
-    usage.record(receipt() | {'model': 'unknown'})
-    usage.record({'usage': {'input_tokens': 1, 'output_tokens': 1, 'input_tokens_details': {'cached_tokens': 2}}})
-    usage.record({})
-    data = metered.get(PATH).json()['total']
-    assert data['calls'] == 4 and data['missing'] == 2 and data['unpriced'] == 1
-    assert data['costUsd'] == pytest.approx(267001 * .000004 + .03 + .0004 + .02)
-
-
-def test_balance_calibration_survives_window_rollover_and_can_be_reset(metered, monkeypatch):
-    usage = metered.app.state.copilot.usage
-    assert check(metered) is None
-    for bad in ({'balanceUsd': True}, {'balanceUsd': -1}, {'lowBalanceUsd': '0'}, {'lowBalanceUsd': None}):
-        assert metered.patch(TASK, json=bad).status_code == 400
-    assert metered.patch('/api/tasks/backup', json={'balanceUsd': 12}).status_code == 400
-    usage.record(receipt())
-    metered.patch(TASK, json={'balanceUsd': .08, 'lowBalanceUsd': .04}).raise_for_status()
-    assert check(metered)['level'] == 'ok'
-    usage.record(receipt())
-    assert check(metered)['level'] == 'warning'
-    assert metered.get(PATH).json()['balance']['estimatedUsd'] == .0398
-    monkeypatch.setattr('app.services.llm_usage.utcnow', lambda: NOW + timedelta(days=31))
-    usage.record(receipt())
-    assert check(metered)['level'] == 'error'
-    assert metered.get(PATH).json()['total']['calls'] == 1
-    metered.patch(TASK, json={'balanceUsd': 2}).raise_for_status()
-    assert metered.get(PATH).json()['balance']['estimatedUsd'] == 2
-    metered.patch(TASK, json={'balanceUsd': None}).raise_for_status()
-    assert check(metered) is None
+    monkeypatch.setattr(requests, 'get', get)
+    db.llm_usage.insert_one({'calls': 9999, 'cost': 876500000})
+    result = metered.get(PATH)
+    assert result.status_code == 200 and result.headers['cache-control'] == 'no-store'
+    assert not any(s in result.text for s in ('admin-fixture', 'project1', 'key-id', 'balance', 'estimated'))
+    data = result.json()
+    assert data['configured'] and data['scope'] == '指定密钥' and data['timezone'] == 'UTC'
+    assert len(data['days']) == 30 and len(data['hours']) == 24
+    assert data['days'][0]['label'] == '2026-12-03' and data['days'][-1]['label'] == '2027-01-01'
+    assert data['hours'][-1] == {'label': '01-01 23:00', 'tokens': 160, 'calls': 2}
+    assert data['total'] == {'calls': 5, 'tokens': 310, 'costUsd': .20}
+    assert data['days'][1]['costUsd'] == 0 and data['otherCostUsd'] == -.09
+    assert data['categories'] == {'input': {'tokens': 127, 'costUsd': .03},
+                                  'output': {'tokens': 80, 'costUsd': .09},
+                                  'cacheRead': {'tokens': 60, 'costUsd': .01},
+                                  'cacheWrite': {'tokens': 43, 'costUsd': .16}}
+    assert metered.get(PATH).json() == data and len(requests_made) == 5
+    assert metered.get(PATH + '?refresh=true').is_success and len(requests_made) == 10
+    assert db.llm_usage.count_documents({}) == 1
 
 
-def test_provider_quota_failure_distinct_from_rate_limit_and_clears_after_success(metered, monkeypatch):
-    model = metered.app.state.copilot.model
-    for code, blocked in [('rate_limit_exceeded', False), ('credit_balance_exhausted', True)]:
-        monkeypatch.setattr(requests, 'post', lambda *a, **kw: response({'error': {'code': code}}, 429))
-        with pytest.raises(RemoteError):
-            model.describe([])
-        assert bool(check(metered)) == blocked
-    assert check(metered)['level'] == 'error'
-    assert metered.get(PATH).json()['balance']['quotaBlocked']
-    monkeypatch.setattr(requests, 'post', lambda *a, **kw: response(receipt() | {'status': 'completed', 'output': [
-        {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps({'description': 'ok'})}]}]}))
-    assert model.describe([]) == 'ok'
-    assert check(metered) is None
-    assert metered.get(PATH).json()['total']['failed'] == 2
+@pytest.mark.parametrize('bad', [
+    response({'secret': 'admin-fixture'}, 403), response({}, 429), response({}, 302), response({}),
+    page(MIDNIGHT, [usage(1)]), page(MIDNIGHT, [], 'repeated'), requests.Timeout('admin-fixture'),
+])
+def test_usage_failure_is_visible_without_secrets_or_estimates(metered, monkeypatch, bad):
+    call = Mock(side_effect=bad) if isinstance(bad, Exception) else Mock(return_value=bad)
+    monkeypatch.setattr(requests, 'get', call)
+    result = metered.get(PATH)
+    assert result.status_code == 502 and 'admin-fixture' not in result.text
+    assert 'total' not in result.json() and 'OpenAI' in result.json()['error']
+    assert call.call_count <= 2
 
 
-def test_agent_usage_receipts_do_not_enter_business_payload(metered, monkeypatch):
+def test_cost_failure_or_unknown_currency_never_becomes_zero(metered, monkeypatch):
+    for bad in (response({}, 401), page(MIDNIGHT, [{'amount': {'currency': 'eur', 'value': 1}}]),
+                page(MIDNIGHT, [cost('input', None)])):
+        monkeypatch.setattr(requests, 'get', Mock(side_effect=[page(MIDNIGHT, [usage(120)]), bad]))
+        assert metered.get(PATH).status_code == 502
+
+
+def test_parallel_readers_share_one_fetch_hourly_failure_keeps_daily_data(metered, monkeypatch):
+    get = Mock(side_effect=[page(MIDNIGHT, [usage(120)]), page(MIDNIGHT, [cost(None, .08)]), response({}, 500)])
+    monkeypatch.setattr(requests, 'get', get)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        reports = list(pool.map(lambda _: metered.app.state.copilot.usage.report(), range(8)))
+    assert get.call_count == 3
+    for data in reports:
+        assert data['total']['costUsd'] == .08 and not data['hours']
+        assert data['categories']['input']['costUsd'] is None
+
+
+def test_agent_usage_receipts_ignored(metered, monkeypatch, db):
     cp = metered.app.state.copilot
 
     def invoke(packet):
-        assert packet['includeUsage']
-        return {'answer': 'ok', '_usage': [receipt(), receipt()]}
+        assert 'includeUsage' not in packet
+        return {'answer': 'ok', '_usage': [{'model': 'irrelevant'}]}
 
     monkeypatch.setattr(cp.aae, 'invoke', invoke)
     assert cp._invoke({}) == {'answer': 'ok'}
-    assert metered.get(PATH).json()['total']['costUsd'] == .0804
+    assert db.llm_usage.find_one() is None
 
 
 @pytest.mark.integration
-def test_real_mongo_metering_and_multi_project_indexes(settings, real_db, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
+def test_real_mongo_routing_quota_and_multi_project_indexes(settings, real_db, monkeypatch):
     from dataclasses import replace
 
     from fastapi.testclient import TestClient
 
     from app.main import create_app
-    from test_recommendations import create
+    from app.services.memory_providers import RemoteError
+    from test_recommendations import create, generated
 
     monkeypatch.setattr('app.services.recommendations.Recommendations.start', lambda self: None)
     with TestClient(create_app(replace(settings, **CONFIG), real_db), headers=OWNER) as c:
         cp = c.app.state.copilot
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            list(pool.map(lambda _: cp.usage.record(receipt()), range(12)))
-        assert c.get(PATH).json()['total']['calls'] == 12
-        c.patch(TASK, json={'balanceUsd': 5}).raise_for_status()
-        cp.usage.record(receipt())
-        assert c.get(PATH).json()['balance']['estimatedUsd'] == 4.9598
+        policy = {'multiActive': True, 'providers': [{'id': 'openai', 'enabled': True, 'priority': 1}]}
+        c.patch(TASK, json=policy).raise_for_status()
+        assert real_db.task_settings.find_one({'_id': 'analysis'})['providers'] == policy['providers']
+        monkeypatch.setattr(requests, 'post', Mock(side_effect=[
+            response({'error': {'code': 'credit_balance_exhausted'}}, 429), generated({'description': '正常'})]))
+        with pytest.raises(RemoteError):
+            cp.model.describe([])
+        assert '额度耗尽' in c.get('/api/status').text
+        assert cp.model.describe([]) == '正常'
+        assert '额度耗尽' not in c.get('/api/status').text
         doc = create(c)
         c.post('/api/copilot/projects', json={'versionId': doc['versionId'], 'projects': ['甲组', '乙组']}).raise_for_status()
         assert c.get('/api/documents', params={'q': '乙组'}).json()['documents'][0]['projects'] == ['甲组', '乙组']

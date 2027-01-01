@@ -46,8 +46,8 @@ class Copilot:
         self.db, self.settings, self.documents, self.state = db, settings, documents, state
         self.zone = ZoneInfo(settings.timezone)
         self.aae = AtlasMemory(settings)
-        self.usage = ModelUsage(db, self.zone)
-        self.model = RecommendationModel(settings.openai_api_key, settings.max_content_bytes, self.usage)
+        self.usage = ModelUsage(settings)
+        self.model = RecommendationModel(settings, db)
         self.memory_backoff = 0.
         self.messages: dict[str, dict] = {}
         self.message_lock = Lock()
@@ -108,16 +108,10 @@ class Copilot:
         packet['projectDetails'] = details
 
     def _invoke(self, packet: dict) -> dict:
-        result = self.aae.invoke(packet | {'includeUsage': True})
+        result = self.aae.invoke(packet)
         if not isinstance(result, dict):
             raise RemoteError('AAE 助理返回的结果格式无效')
-        receipts = result.pop('_usage', None)
-        if isinstance(receipts, list) and 1 <= len(receipts) <= 2:
-            for receipt in receipts:
-                self.usage.record(receipt if isinstance(receipt, dict) else {}, workspace=True)
-        else:
-            # Legacy workspaces do not report usage. Record one known invocation only.
-            self.usage.record({}, workspace=True)
+        result.pop('_usage', None)
         return result
 
     def run(self, packet: dict) -> dict:
