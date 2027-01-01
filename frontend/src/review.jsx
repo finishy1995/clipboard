@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { moveDay } from './dates.js';
-import { Arrow } from './shared.jsx';
+import { Arrow, Icon } from './shared.jsx';
 import { useRead } from './private.jsx';
 import { LimitNotice, Milestones, ProjectEditor, Projects, RecordLine } from './projects.jsx';
 
@@ -65,7 +65,7 @@ function Digest({ period, date, setDate, revision, mark, openProject }) {
   </>;
 }
 
-export function Review({ revision, changed }) {
+export function Review({ revision, changed, back }) {
   const [view, setView] = useState('week');
   const [date, setDate] = useState('');
   const [selected, select] = useState(null);
@@ -76,14 +76,15 @@ export function Review({ revision, changed }) {
     setView('projects');
     window.scrollTo(0, 0);
   }
-  return <section className="insights">
+  return <section className="insights settings">
     <header className="page-heading">
       <h1>回顾</h1>
-      <div className="segments" role="group" aria-label="回顾视图">
+      <a {...back}><Icon name="left" />返回设置</a>
+    </header>
+    <div className="segments review-views" role="group" aria-label="回顾视图">
         {Object.entries(views).map(([key, label]) => <button key={key} type="button"
           aria-pressed={view === key} onClick={() => setView(key)}>{label}</button>)}
-      </div>
-    </header>
+    </div>
     {view === 'projects' ? <Projects {...{ selected, select, revision, mark }} create={() => setEditor({})} /> :
       <Digest key={view + date} period={view} {...{ date, setDate, revision, mark, openProject }} />}
     {editor && <ProjectEditor {...editor} close={() => setEditor(null)} saved={(id, keepOpen) => {

@@ -62,7 +62,6 @@ def proposals(rows: object, packet: dict) -> list[dict]:
                 require(_direct_statement(packet['question'], quote, disabling), '没有本轮直接陈述')
                 if disabling:
                     require(not value and not current['disabled'], '无效停用请求')
-                proposal['statement'] = quote
             else:
                 require(not current or not (current['protected'] or current['disabled']), '保留用户纠正')
                 ids = text_terms(row.get('sourceIds', []), '学习依据')

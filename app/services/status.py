@@ -18,6 +18,7 @@ from ..config import Settings
 from ..core import check_idempotency_key, iso, require, utcnow
 from ..filestore import FileStore
 from .calendar_worker import CalendarWorker
+from .llm_usage import balance
 
 ALERT_WINDOW = timedelta(days=30)
 MAX_INCIDENTS = 50
@@ -81,7 +82,7 @@ class StatusService:
         alerts: list[dict] = []
         mongo = self._ping()
         checks = [self._database(mongo, now), self._storage(now), *self._backups(mongo, now, alerts),
-                  self._analysis(mongo, now), self._calendar(mongo, now)]
+                  self._analysis(mongo, now), *self._balance(mongo), self._calendar(mongo, now)]
         try:
             if not mongo:
                 raise PyMongoError('ping failed')
@@ -97,6 +98,23 @@ class StatusService:
                 alerts += [_incident_alert({**i, '_id': i['id']}) for i in self.incidents]
         alerts.sort(key=lambda alert: alert['at'], reverse=True)
         return {'checkedAt': iso(now), 'version': __version__, 'checks': checks, 'alerts': alerts}
+
+    def _balance(self, mongo: bool) -> list[dict]:
+        if not self.settings.api_token_hashes:
+            return []
+        unknown = _check('balance', '模型余额', 'unknown', '数据库不可用，无法读取余额')
+        if not mongo:
+            return [unknown]
+        try:
+            info = balance(self.db)
+        except PyMongoError:
+            return [unknown]
+        if info['quotaBlocked']:
+            return [_check('balance', '模型额度', 'error', '模型服务报告额度不足，请核对账户余额和限额')]
+        if info['estimatedUsd'] is None:
+            return []
+        summary = f"估算剩余 ${info['estimatedUsd']:.2f}，告警阈值 ${info['lowBalanceUsd']:.2f}"
+        return [_check('balance', '模型余额', info['level'], summary)]
 
     def _calendar(self, mongo: bool, now: datetime) -> dict:
         unknown = _check('calendar', '日历同步', 'unknown', '数据库不可用，无法读取同步记录')
@@ -141,7 +159,7 @@ class StatusService:
         return {'ok': row['ok'], 'finishedAt': iso(row['finishedAt'])}
 
     def _analysis(self, mongo: bool, now: datetime) -> dict:
-        unknown = _check('analysis', '记忆整理', 'unknown', '数据库不可用，无法读取整理记录')
+        unknown = _check('analysis', 'AI 助理', 'unknown', '数据库不可用，无法读取整理记录')
         if not mongo:
             return unknown
         runs = self.db.analysis_runs
@@ -149,7 +167,7 @@ class StatusService:
         try:
             latest = runs.find_one(sort=newest)
             if latest is None:
-                return _check('analysis', '记忆整理', 'unknown', '还没有整理执行记录')
+                return _check('analysis', 'AI 助理', 'unknown', '还没有整理执行记录')
             last_ok = latest if latest['ok'] else runs.find_one({'ok': True}, sort=newest)
             reference = last_ok or runs.find_one(sort=[('finishedAt', ASCENDING)])
         except PyMongoError:
@@ -166,7 +184,7 @@ class StatusService:
             level, summary = 'ok', '最近两天内有成功整理'
         if not latest['ok']:
             summary += '，上次执行失败'
-        return _check('analysis', '记忆整理', level, summary, latest['finishedAt'], '上次执行')
+        return _check('analysis', 'AI 助理', level, summary, latest['finishedAt'], '上次执行')
 
     def acknowledge(self, ids: object) -> int:
         require(isinstance(ids, list) and 0 < len(ids) <= MAX_ACK_IDS, f'ids 必须是 1 到 {MAX_ACK_IDS} 个告警 ID')

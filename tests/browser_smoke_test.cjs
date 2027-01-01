@@ -49,8 +49,8 @@ const entry = (page, text) => page.locator('.memory-list .entry', { hasText: tex
 const current = async (page, label) => assert.equal(await nav(page, label).getAttribute('aria-current'), 'page');
 const waitDraft = (page, text) => page.waitForFunction(value => document.querySelector('#content')?.value === value, text);
 const openAllMemories = async page => {
-  await nav(page, '回忆').click();
-  await button(page, '全部').click();
+  await nav(page, '助理').click();
+  await button(page, '查看全部记忆').click();
 };
 const clickMemory = async (page, text) => {
   await openAllMemories(page);
@@ -108,7 +108,8 @@ async function attachmentsAndMemory(page, context) {
   await page.goto(BASE);
   await heading(page, '记录此刻').waitFor();
   await current(page, '记录');
-  assert.equal(await heading(page, '回忆').isVisible(), false);
+  assert.deepEqual(await page.locator('.site-nav a span').allTextContents(), ['助理', '记录', '目标', '设置']);
+  assert.equal(await heading(page, '全部记忆').isVisible(), false);
   await checkWidth(page, 320, 700);
   await checkWidth(page, 393, 852);
   await shot(page, 'mobile-record.png');
@@ -129,19 +130,19 @@ async function attachmentsAndMemory(page, context) {
   await drafts.getByText('图片', { exact: true }).waitFor();
   assert.equal(await drafts.getByText('photo.png', { exact: true }).count(), 0);
   assert.equal(await drafts.getByText('scan.heic', { exact: true }).count(), 0);
-  await nav(page, '回忆').focus();
+  await nav(page, '助理').focus();
   const pinnedRead = page.waitForRequest(r => new URL(r.url()).pathname === '/api/documents');
   await page.keyboard.press('Enter');
-  await current(page, '回忆');
+  await current(page, '助理');
   assert.deepEqual(Object.fromEntries(new URL((await pinnedRead).url()).searchParams),
     { section: 'pinned', q: '', order: 'revised' });
-  assert.equal(await button(page, '置顶').getAttribute('aria-pressed'), 'true');
+  await heading(page, '置顶记忆').waitFor();
   await page.goBack();
   await current(page, '记录');
   assert.equal(await editor(page).inputValue(), originalText);
   assert.equal(await page.locator('.draft-file').count(), 3);
   await page.goForward();
-  await current(page, '回忆');
+  await current(page, '助理');
   await nav(page, '记录').click();
   await button(page, '记录').click();
   await waitDraft(page, '');
@@ -181,16 +182,17 @@ async function attachmentsAndMemory(page, context) {
     if (url.pathname === '/api/documents') listReads.push(Object.fromEntries(url.searchParams));
   };
   page.on('request', countLists);
-  for (const view of ['置顶', '全部', '置顶']) {
-    await button(page, view).click();
+  const back = page.getByRole('link', { name: '返回助理' });
+  for (const view of [back, button(page, '查看全部记忆'), back]) {
+    await view.click();
     await first.waitFor();
     assert.equal(await page.locator('.memory-list').getAttribute('aria-busy'), 'false');
   }
   assert.deepEqual(listReads, [{ section: 'pinned', q: '', order: 'revised' }]);
   page.off('request', countLists);
-  await button(page, '全部').click();
+  await button(page, '查看全部记忆').click();
   assert.match(await page.locator('.memory-list .entry').first().innerText(), /日记/, 'all sorts by revision, including pinned');
-  await button(page, '置顶').click();
+  await page.getByRole('link', { name: '返回助理' }).click();
   await first.waitFor();
   assert.equal(await page.locator('.memory-list .entry').count(), 1);
   const docId = await first.getAttribute('data-entry-id');
@@ -211,14 +213,18 @@ async function attachmentsAndMemory(page, context) {
   await current(page, '目标');
   await page.goBack();
   assert.equal(await search.inputValue(), 'Harbor');
-  assert.equal(await button(page, '置顶').getAttribute('aria-pressed'), 'true');
+  await button(page, '查看全部记忆').click();
+  assert.equal(await search.inputValue(), '');
+  await page.getByRole('link', { name: '返回助理' }).click();
+  await heading(page, '置顶记忆').waitFor();
+  assert.equal(await search.inputValue(), 'Harbor');
   listReads.length = 0;
   page.on('request', countLists);
   await button(page, '清除').click();
   await first.getByText(originalText, { exact: true }).waitFor();
-  await button(page, '全部').click();
+  await button(page, '查看全部记忆').click();
   await entry(page, '# 日记｜').waitFor();
-  await button(page, '置顶').click();
+  await page.getByRole('link', { name: '返回助理' }).click();
   await first.waitFor();
   page.off('request', countLists);
   assert.deepEqual(listReads, [], 'clearing search restores both unfiltered pages without fetching');
@@ -240,7 +246,7 @@ async function attachmentsAndMemory(page, context) {
   await historyButton.click();
   await history.getByText('第 3 版 · 当前', { exact: true }).waitFor();
   await page.keyboard.press('Escape');
-  await button(page, '全部').click();
+  await button(page, '查看全部记忆').click();
   await first.waitFor();
   await shot(page, 'desktop-memory.png');
 
@@ -467,9 +473,9 @@ async function questionsAndGoals(page, context, entryId) {
       versionId: document.versionId, targetTime: { precision, value },
     } });
   }
-  const memory = nav(page, '回忆');
+  const memory = nav(page, '助理');
   await memory.click();
-  await button(page, '全部').click();
+  await button(page, '查看全部记忆').click();
   await page.locator('.memory-list .entry').first().waitFor();
   await button(page, '下一页').click();
   await page.getByText('第 2 页', { exact: true }).waitFor();
@@ -514,7 +520,7 @@ async function questionsAndGoals(page, context, entryId) {
   await dates.getByRole('button', { name: new RegExp(wk.weekStart) }).waitFor({ state: 'detached' });
   const nextWeek = await dates.getByRole('button').first().getAttribute('aria-label');
   assert.deepEqual(reads, [null, nextWeek.split('，')[0]]);
-  await nav(page, '回忆').click();
+  await nav(page, '助理').click();
   await page.goBack();
   assert.equal(await dates.getByRole('button').first().getAttribute('aria-label'), nextWeek);
   await button(page, '上一周').click();
@@ -789,20 +795,53 @@ async function tasksAndCalendar(browser) {
   await health.locator('summary').waitFor();
   assert.equal(await health.getAttribute('open'), null);
   await health.locator('summary').click();
-  for (const label of ['备份', '异地备份', '备份完整性检查', '记忆整理', '日历同步']) {
+  for (const label of ['备份', '异地备份', '备份完整性检查', 'AI 助理', '日历同步']) {
     await health.locator('strong,dt').filter({ hasText: label }).first().waitFor();
   }
   await shot(page, 'task-health.png');
   await page.keyboard.press('Escape');
   await nav(page, '设置').click();
-  await page.locator('.task-list').first().waitFor();
+  await page.locator('.task-list').getByText('AI 助理', { exact: true }).waitFor();
   await shot(page, 'settings.png');
-  for (const [key, label, time] of [['backup', '备份', '04:35'], ['analysis', '记忆整理', '05:56'], ['calendar', '日历同步', '06:15']]) {
+  const usageShot = name => SHOTS && page.locator('.model-usage').screenshot({
+    path: path.join(SHOTS, 'usage-' + name + '.png'),
+    style: '.site-header, .toast { visibility: hidden; }',
+  });
+  await page.route('**/api/copilot/usage', async route => {
+    const json = await (await route.fetch()).json();
+    // Use synthetic activity, keeping the fixture's calendar labels and real balance settings.
+    const spikes = [[3, 120000, 0.24], [5, 250000, 0.025], [13, 100000, 1], [14, 50000, 0.125],
+      [22, 200000, 0.4], [29, 20000, 0.2]];
+    for (const [i, tokens, costUsd] of spikes) Object.assign(json.days[i], { calls: 1, tokens, costUsd });
+    Object.assign(json.hours.at(-1), { calls: 1, tokens: 20000, costUsd: 0.2 });
+    Object.assign(json.total, { calls: 6, tokens: 740000, costUsd: 1.99 });
+    json.categories = { input: { tokens: 320000, costUsd: 0.64 }, output: { tokens: 120000, costUsd: 1.2 },
+      cacheRead: { tokens: 250000, costUsd: 0.025 }, cacheWrite: { tokens: 50000, costUsd: 0.125 } };
+    return route.fulfill({ json });
+  });
+  for (const [key, label, time] of [['backup', '备份', '04:35'], ['analysis', 'AI 助理', '05:56'], ['calendar', '日历同步', '06:15']]) {
     await page.locator('.task-list').getByText(label, { exact: true }).click();
     await current(page, '设置');
     const toggle = page.getByRole('switch');
     assert.equal(await toggle.isDisabled(), key !== 'calendar');
     await page.getByLabel('每日执行时间').fill(time);
+    if (key === 'analysis') {
+      await page.getByLabel('每周整理日').selectOption('4');
+      await page.getByLabel('每周执行时间').fill('05:15');
+      await page.locator('.balance-settings summary').click();
+      await page.getByLabel('当前余额（美元）').fill('1.23');
+      await page.getByLabel('告警阈值（美元）').fill('2.34');
+      await page.locator('.usage-total').getByText('$1.99').waitFor();
+      await page.locator('.usage-counts').getByText('250K tokens').waitFor();
+      await usageShot('mobile');
+      await button(page, '按小时').click();
+      await heading(page, '近 24 小时趋势').waitFor();
+      assert.match(await page.locator('.chart-detail').innerText(), /20,000 tokens/);
+      await button(page, '按天').click();
+      const chart = page.getByRole('slider', { name: '选择时间查看用量' });
+      await chart.press('Home');
+      assert.equal(await chart.getAttribute('aria-valuenow'), '0');
+    }
     if (key === 'backup') await page.getByLabel('完整性检查').selectOption('monthly');
     if (key === 'calendar') {
       await toggle.click();
@@ -819,6 +858,20 @@ async function tasksAndCalendar(browser) {
     if (key === 'calendar') {
       assert.equal(saved.paused, true);
       assert.deepEqual(saved.excludePatterns, ['^生日$', '假日']);
+    }
+    if (key === 'analysis') {
+      assert.equal(saved.weeklyWeekday, 4);
+      assert.equal(saved.weeklySchedule, '05:15');
+      await page.getByText('估算余额 $1.23').waitFor();
+      if (SHOTS) {
+        await page.setViewportSize({ width: 1120, height: 1000 });
+        await usageShot('desktop');
+        await page.setViewportSize({ width: 320, height: 720 });
+      }
+      await page.locator('.status-button').click();
+      await health.locator('summary').click();
+      await health.locator('dt').filter({ hasText: '模型余额' }).getByText('警告').waitFor();
+      await page.keyboard.press('Escape');
     }
     if (key === 'backup') assert.equal(saved.checkFrequency, 'monthly');
     await page.goBack();
@@ -908,7 +961,10 @@ async function privateWorkflows(browser) {
   await button(dialog, '保存').click();
   await term.locator(':scope > p', { hasText: '示例含义已纠正' }).waitFor();
 
-  await nav(page, '回顾').click();
+  await nav(page, '设置').click();
+  await page.getByRole('link', { name: /回顾/ }).click();
+  await current(page, '设置');
+  await page.getByRole('link', { name: '返回设置' }).waitFor();
   await page.locator('.digest-counts').waitFor();
   await shot(page, 'weekly.png');
   await button(page, '月报').click();
@@ -1005,6 +1061,29 @@ async function recommendations(browser) {
   await button(page, '项目').click();
   await page.locator('.assistant-overview').getByText('搜索优化', { exact: true }).waitFor();
   await shot(page, 'assistant-live-api.png');
+  const project = page.locator('.assistant-project', { has: heading(page, '搜索优化') });
+  await project.locator('.citations summary').click();
+  await button(project, '查看原文').first().click();
+  await page.getByRole('button', { name: /调整项目归属/ }).click();
+  const form = page.getByRole('dialog', { name: '调整项目归属' });
+  assert.ok(await form.getByLabel('搜索优化').isChecked());
+  await form.getByLabel('项目名称').fill('界面迭代');
+  await shot(page, 'source-membership.png');
+  await button(form, '保存').click();
+  await heading(page, '界面迭代').waitFor();
+  await project.locator('.citations summary').waitFor();
+  const secondary = page.locator('.assistant-project', { hasText: '界面迭代' });
+  await secondary.locator('.citations summary').click();
+  await button(secondary, '查看原文').first().click();
+  await page.getByRole('button', { name: /搜索优化、界面迭代/ }).click();
+  await form.getByLabel('搜索优化').uncheck();
+  await button(form, '保存').click();
+  await form.waitFor({ state: 'detached' });
+  await project.locator('.citations').waitFor({ state: 'detached' });
+  await heading(page, '界面迭代').waitFor();
+  assert.equal(await project.locator('.citations').count(), 0);
+  await openAllMemories(page);
+  await button(updated, '界面迭代').waitFor();
   assert.deepEqual(errors, []);
   await context.close();
 }
@@ -1201,7 +1280,8 @@ async function assistant(browser) {
   await page.route('**/api/copilot/projects', route => {
     const body = route.request().postDataJSON();
     assert.equal(body.versionId, other.versionId);
-    project = body.project;
+    assert.deepEqual(body.projects, ['客户迁移']);
+    project = body.projects[0];
     return route.fulfill({ json: { project } });
   });
   await page.route('**/api/copilot/tasks/plan', route => {
@@ -1283,10 +1363,19 @@ async function assistant(browser) {
   await shot(page, 'assistant-desktop.png');
   await clickMemory(page, other.content);
   await button(entry(page, other.content), project).click();
+  await page.getByRole('checkbox', { name: '待确认项目' }).uncheck();
   await page.getByRole('dialog').getByLabel('项目名称').fill('客户迁移');
   await button(page.getByRole('dialog'), '保存').click();
   await button(entry(page, other.content), '客户迁移').waitFor();
   assert.equal(project, '客户迁移');
+  messages.splice(0, messages.length, { id: 'last', threadId: 'expires', question: '这条对话即将到期',
+    answer: '临时答复', sources: [], createdAt: new Date(Date.now() - 86400000 + 2500).toISOString(),
+    expiresAt: new Date(Date.now() + 2500).toISOString() });
+  await nav(page, '助理').click();
+  await button(page, '最近对话').click();
+  await page.getByRole('dialog').getByText('这条对话即将到期').waitFor();
+  await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 6000 });
+  assert.equal(await button(page, '最近对话').count(), 0);
   assert.deepEqual(errors, []);
   await context.close();
 }

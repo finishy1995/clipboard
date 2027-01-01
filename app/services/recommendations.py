@@ -18,8 +18,9 @@ from ..filestore import FileStore
 from .ingest import IngestService
 from .assistant_state import checked_updates
 from .copilot import Copilot
-from .evidence import identity
+from .evidence import identity, source_map
 from .memory_providers import RemoteError
+from .project_profiles import membership, project_names
 from .recommendation_model import image_inputs
 from .status import StatusService
 from .target_time import parse_target_time
@@ -31,6 +32,15 @@ NIGHTLY = {'status': 'active', 'source.kind': {'$in': ['manual', 'api']},
 RETRIES = (10, 60, 300)
 LEASE = timedelta(minutes=6)
 STALE = '记忆已更新，请刷新后查看当前版本'
+
+
+def _image_text(images: list[dict]) -> str:
+    # Give every attachment space even if the first few contain pages of text.
+    parts = [im['ocrText'] for im in images if im['ocrText']]
+    if not parts:
+        return ''
+    budget = (60000 - len(parts) + 1) // len(parts)
+    return '\n'.join(text[:budget] for text in parts)
 
 
 class LostLease(Exception):
@@ -109,23 +119,40 @@ class Recommendations:
                     self._enqueue('index:' + vid, 'index', vid)
 
     def schedule(self) -> None:
+        self.copilot.recent_messages()  # Expire idle conversations even without an open page.
         unanswered = {'status': 'answered', 'processedAt': {'$exists': False}}
         for row in self.db.assistant_questions.find(unanswered, {'_id': 1}):
             self._enqueue('answer:' + row['_id'], 'answer', row['_id'])
         local = utcnow().astimezone(self.copilot.zone)
         config = self.db.task_settings.find_one({'_id': 'analysis'}) or {}
-        if local.strftime('%H:%M') < config.get('schedule', '02:30'):
-            return
-        yesterday = local.date() - timedelta(days=1)
-        previous = self.jobs.find_one({'kind': 'day'}, {'key': 1}, sort=[('key', -1)])
-        start = date.fromisoformat(previous['key']) if previous else yesterday
-        # Include the latest date again to repair a crash between day and week job creation.
-        for offset in range(min((yesterday - start).days + 1, 8)):
-            day = start + timedelta(days=offset)
-            self._enqueue('day:' + day.isoformat(), 'day', day.isoformat())
-            if day.weekday() == 6:
-                monday = (day - timedelta(days=6)).isoformat()
-                self._enqueue('week:' + monday, 'week', monday)
+        today, clock = local.date(), local.strftime('%H:%M')
+        daily = config.get('schedule', '02:30')
+        if clock >= daily:
+            yesterday = today - timedelta(days=1)
+            previous = self.jobs.find_one({'kind': 'day'}, {'key': 1}, sort=[('key', -1)])
+            start = date.fromisoformat(previous['key']) + timedelta(days=1) if previous else yesterday
+            for offset in range(min((yesterday - start).days + 1, 8)):
+                day = (start + timedelta(days=offset)).isoformat()
+                self._enqueue('day:' + day, 'day', day)
+
+        # Trigger day and time can move independently. The key is always the
+        # Monday of the completed week, including after downtime or a schedule edit.
+        weekday = config.get('weeklyWeekday', 0)
+        monday = today - timedelta(days=today.weekday())
+        latest = monday - timedelta(weeks=1)
+        if today.weekday() < weekday or (today.weekday() == weekday and clock < config.get('weeklySchedule', daily)):
+            latest -= timedelta(weeks=1)
+        previous = self.jobs.find_one({'kind': 'week'}, {'key': 1}, sort=[('key', -1)])
+        if previous:
+            start = date.fromisoformat(previous['key']) + timedelta(weeks=1)
+        else:
+            first = self.jobs.find_one({'kind': 'day'}, {'key': 1}, sort=[('key', 1)])
+            initial = date.fromisoformat(first['key']) + timedelta(days=1) if first else today
+            trigger = initial + timedelta(days=(weekday - initial.weekday()) % 7)
+            start = trigger - timedelta(days=weekday + 7)
+        for offset in range(min((latest - start).days // 7 + 1, 8)):
+            week = (start + timedelta(weeks=offset)).isoformat()
+            self._enqueue('week:' + week, 'week', week)
 
     def _loop(self, repair: bool) -> None:
         next_repair = next_schedule = 0.0
@@ -182,7 +209,7 @@ class Recommendations:
             if isinstance(exc, ApiError) and exc.status == 409 and job.get('kind') in ('note', 'index'):
                 result = {'state': 'stale'}
         if not self.stop.is_set():
-            if job.get('kind') in ('day', 'week'):
+            if job.get('kind') in ('day', 'week') and result['state'] != 'queued':
                 self.status.record_analysis_run(result['state'] in ('completed', 'empty'),
                                                 f"copilot:{job['_id']}:{job['attempts']}")
             unset = {'lease': ''}
@@ -240,21 +267,28 @@ class Recommendations:
         if not doc:
             return {'state': 'stale'}
         recommending = doc.get('manualProcessing') == 'recommend'
+        text = doc.get('content', '')
         if 'images' not in job:
-            previous = self.jobs.find_one({'_id': doc.get('previousVersionId')}, {'images': 1, 'skippedImages': 1})
+            previous_id = doc.get('previousVersionId')
+            previous = self.jobs.find_one({'_id': {'$in': [previous_id, 'index:' + previous_id]}},
+                                          {'images': 1, 'skippedImages': 1}) if previous_id else None
             if previous and 'images' in previous:
                 # Versions inherit the exact same immutable attachments.
                 self._checkpoint(job, images=previous['images'], skippedImages=previous['skippedImages'])
             else:
-                parts, skipped = image_inputs(self.db, self.store, doc)
-                images = []
-                for file_id, part in parts:
+                skipped = 0
+                images = job.get('processedImages', [])
+                done = {image['fileId'] for image in images}
+                for file_id, part in image_inputs(self.db, self.store, doc, done):
+                    if part is None:
+                        skipped += 1
+                        continue
                     self._checkpoint(job)
-                    description = self.model.describe([part])
+                    description = self.model.describe([part], text)
                     images.append({'fileId': file_id, 'ocrText': description[:30000], 'description': ''})
-                self._checkpoint(job, images=images, skippedImages=skipped)
-        text = doc.get('content', '')
-        image_text = '\n'.join(im['ocrText'] for im in job['images'])[:60000]
+                    self._checkpoint(job, processedImages=images)
+                self._checkpoint(job, images=images, skippedImages=skipped, processedImages=[])
+        image_text = _image_text(job['images'])
         if not text.strip() and not image_text:
             return {'state': 'skipped', 'message': '没有可整理的文字或可识别的图片'}
         if 'plan' not in job:
@@ -267,8 +301,9 @@ class Recommendations:
             manual = self.db.assistant_labels.find_one({'rootId': doc['rootId'], 'manual': True},
                                                        sort=[('updatedAt', -1)])
             if manual:
-                note['project'] = manual['project']
-                context.insert(0, '用户明确指定的项目归属：' + (manual['project'] or '无项目'))
+                names = project_names(manual)
+                note.update(membership(names))
+                context.insert(0, '用户明确指定的项目归属：' + ('、'.join(names) or '无项目'))
             packet = self.copilot.packet('note', [note], context) | {'recommend': recommending}
             self._checkpoint(job, recallCount=len(context))
             output = self.copilot.run(packet)
@@ -287,13 +322,9 @@ class Recommendations:
         analysis.put_target_time(doc['rootId'], {'versionId': doc['_id'], 'targetTime': plan['targetTime'],
                                                  'onlyIfPending': True})
         if indexing:
+            self.copilot.state.assign_projects(plan['projects'], source_map(self.db, [doc['_id']]), job['startedAt'])
             return {'state': 'completed'}
         self.copilot.state.apply(plan, 'note', job['startedAt'])
-        if manual := self.db.assistant_labels.find_one({'rootId': doc['rootId'], 'manual': True},
-                                                      sort=[('updatedAt', -1)]):
-            self.db.assistant_labels.update_one({'_id': doc['_id']}, {'$setOnInsert': {
-                'project': manual['project'], 'rootId': doc['rootId'], 'manual': True, 'updatedAt': manual['updatedAt']}},
-                upsert=True)
         result = {'documentId': doc['rootId'], 'syncDueAt': utcnow()}
         if not recommending:
             return result | {'state': 'pending_sync', 'message': '已整理，等待同步长期记忆。'}
@@ -321,10 +352,41 @@ class Recommendations:
             feedback.learning.from_answer(row)
         return {'state': 'completed', 'syncDueAt': utcnow()}
 
+    def _pending_images(self, docs: list[dict]) -> bool:
+        # A period can be claimed before the nightly index jobs, even with a single worker.
+        candidates = [d for d in docs if d.get('fileIds') and d.get('source', {}).get('kind') in ('manual', 'api')]
+        if not candidates:
+            return False
+        pictures = set(self.db.files.distinct('_id', {
+            '_id': {'$in': [fid for d in candidates for fid in d['fileIds']]}, 'state': 'committed',
+            'storageTier': 'hot', 'mimeType': {'$regex': '^image/'}}))
+        ready = set(self.db.document_analysis.distinct('_id', {'_id': {'$in': [d['_id'] for d in candidates]}}))
+        pending = False
+        for doc in candidates:
+            vid = doc['_id']
+            if vid in ready or not pictures.intersection(doc['fileIds']):
+                continue
+            if doc.get('manualProcessing'):
+                key = vid
+                self._enqueue(vid)
+            else:
+                key = 'index:' + vid
+                self._enqueue(key, 'index', vid)
+            if self.jobs.find_one({'_id': key, 'state': {'$in': ['queued', 'running', 'retrying']}}, {'_id': 1}):
+                pending = True
+        return pending
+
     def _review(self, job: dict) -> dict:
         kind, period = job['kind'], job['key']
         if 'plan' not in job:
-            packet = self.copilot.period(kind, date.fromisoformat(period))
+            start = date.fromisoformat(period)
+            documents = self.copilot.period_documents(kind, start)
+            pending = self._pending_images(documents[:200])
+            if pending and utcnow() - job['startedAt'] < timedelta(minutes=15):
+                return {'state': 'queued', 'attempts': job['attempts'] - 1, 'dueAt': utcnow() + timedelta(seconds=15)}
+            packet = self.copilot.period(kind, start, documents)
+            if pending:
+                packet['context'].append('部分图片仍在识别，请注明本次总结未覆盖这些图片。')
             if not any(packet[field] for field in ('notes', 'schedule', 'tasks', 'pending', 'context')):
                 return {'state': 'empty'}
             plan = checked_updates(self.copilot.run(packet), packet)
@@ -388,7 +450,7 @@ class Recommendations:
             else:
                 doc = self.db.documents.find_one(ACTIVE | {'_id': row['_id']})
                 if doc:
-                    ocr = '\n'.join(im['ocrText'] for im in row.get('images', []))[:60000]
+                    ocr = _image_text(row.get('images', []))
                     text = '\n'.join(filter(None, (doc['content'].strip(), '图片识别\n' + ocr if ocr else '')))
                     self.aae.remember(doc['_id'], doc['_id'], text, {
                         'document_id': doc['rootId'], 'version_id': doc['_id'], 'version': doc['version']})

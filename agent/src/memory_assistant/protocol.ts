@@ -8,7 +8,7 @@ const version = z.object({
   id: z.string().min(1), text: z.string(), target: z.string().nullish(),
 });
 const note = version.extend({
-  capturedAt: z.string(), project: z.string().optional(), imageText: z.string().optional(),
+  capturedAt: z.string(), project: z.string().optional(), projects: z.array(z.string()).optional(), imageText: z.string().optional(),
   description: z.string().optional(),
 });
 const project = z.object({
@@ -23,6 +23,7 @@ const profileItem = z.object({
 }).refine(row => !row.disabled || row.value === '');
 const input = z.object({
   kind: z.enum(kinds),
+  includeUsage: z.boolean().optional(),
   now: z.string().min(1),
   period: z.string().optional(),
   notes: z.array(note).default([]),

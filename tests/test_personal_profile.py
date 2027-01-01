@@ -63,7 +63,7 @@ def test_note_review_chat_replay_and_protected_correction(person, db):
     assert chat(person, item=second) == reply
     person.run.assert_called_once()
     [updated] = items(person)
-    assert updated['statement'] == CHANGE and updated['protected'] and updated['origin'] == 'chat'
+    assert not updated['statement'] and updated['protected'] and updated['origin'] == 'chat'
     assert updated['value'] == '绿色' and updated['revision'] == 3
     assert updated['sources'][0]['versionId'] == other['versionId']
     assert not observe(person, source, kind='day', id=first['id'])['observations']
@@ -135,12 +135,19 @@ def test_stale_answer_cannot_overwrite_concurrent_settings_edit(person, db):
 
 def test_recover_chat_after_profile_write_before_receipt(person, db, monkeypatch):
     with monkeypatch.context() as patch:
-        patch.setattr(db.assistant_messages, 'find_one_and_update', Mock(side_effect=AutoReconnect()))
+        learning = person.cp.state.feedback.learning
+        apply_chat = learning.apply_chat
+
+        def lost_receipt(row):
+            apply_chat(row)
+            raise AutoReconnect()
+
+        patch.setattr(learning, 'apply_chat', lost_receipt)
         person.run.return_value = {'answer': '明白', 'searches': [], 'sourceIds': [],
                                    'profileChanges': [BASE | {'action': 'set', 'quote': CHANGE, 'value': '绿色'}]}
         response = person.client.post(ASK, headers=KEY, json={'question': CHANGE})
         assert response.status_code == 503
-    person.cp.state.feedback.learning.upgrade()
+    assert not db.assistant_messages.count_documents({})
     msg = person.client.post(ASK, headers=KEY, json={'question': CHANGE}).json()['message']
     assert msg['profileChanges'][0]['value'] == '绿色'
     assert len(items(person)) == 1 and items(person)[0]['revision'] == 1

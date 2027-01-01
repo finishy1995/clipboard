@@ -9,7 +9,6 @@ from time import monotonic
 from zoneinfo import ZoneInfo
 
 from pymongo.database import Database
-from pymongo.errors import DuplicateKeyError
 
 from ..config import Settings
 from ..core import ApiError, check_idempotency_key, iso, new_id, require, text_field, text_terms, utcnow
@@ -17,8 +16,10 @@ from .assistant_state import AssistantState
 from .documents import DocumentService
 from .evidence import with_sources
 from .google_calendar import document_content
+from .llm_usage import ModelUsage
 from .memory_providers import AtlasMemory, RemoteError, recall_context
 from .profile_updates import proposals
+from .project_profiles import membership, version_projects
 from .recommendation_model import RecommendationModel
 from .reviews import KINDS
 
@@ -45,9 +46,11 @@ class Copilot:
         self.db, self.settings, self.documents, self.state = db, settings, documents, state
         self.zone = ZoneInfo(settings.timezone)
         self.aae = AtlasMemory(settings)
-        self.model = RecommendationModel(settings.openai_api_key, settings.max_content_bytes)
+        self.usage = ModelUsage(db, self.zone)
+        self.model = RecommendationModel(settings.openai_api_key, settings.max_content_bytes, self.usage)
         self.memory_backoff = 0.
-        self.messages = db.assistant_messages
+        self.messages: dict[str, dict] = {}
+        self.message_lock = Lock()
         self.ask_lock = Lock()
 
     @staticmethod
@@ -104,6 +107,19 @@ class Copilot:
             details.append(project | {'notes': notes})
         packet['projectDetails'] = details
 
+    def _invoke(self, packet: dict) -> dict:
+        result = self.aae.invoke(packet | {'includeUsage': True})
+        if not isinstance(result, dict):
+            raise RemoteError('AAE 助理返回的结果格式无效')
+        receipts = result.pop('_usage', None)
+        if isinstance(receipts, list) and 1 <= len(receipts) <= 2:
+            for receipt in receipts:
+                self.usage.record(receipt if isinstance(receipt, dict) else {}, workspace=True)
+        else:
+            # Legacy workspaces do not report usage. Record one known invocation only.
+            self.usage.record({}, workspace=True)
+        return result
+
     def run(self, packet: dict) -> dict:
         workspace = self.settings.aae_workspace_id
         call = None
@@ -111,12 +127,12 @@ class Copilot:
         if packet.get('projects') and 'projectDetails' not in packet:
             request = self._selection(packet)
             if workspace:
-                args = self.aae.invoke(request)
+                args = self._invoke(request)
             else:
                 args, call = self.model.select_projects(request)
             self._read_projects(packet, request, args)
         if workspace:
-            return self.aae.invoke(packet)
+            return self._invoke(packet)
         return self.model.run(packet, call) if call else self.model.run(packet)
 
     def recall(self, query: str, exclude: str = '') -> tuple[list[str], list[str]]:
@@ -137,7 +153,7 @@ class Copilot:
             query | {'status': 'active', 'source.kind': {'$ne': 'garmin'}},
             {'content': 1, 'capturedAt': 1, 'source.kind': 1})}
         analysis = {a['_id']: a for a in self.db.document_analysis.find(query)}
-        labels = {a['_id']: a['project'] for a in self.db.assistant_labels.find(query)}
+        labels = version_projects(self.db, ids)
         targets = {a['_id']: a['targetTime']['value'] for a in self.db.document_target_times.find(query)
                    if a.get('targetTime')}
         notes = []
@@ -148,13 +164,14 @@ class Copilot:
             meta = analysis.get(vid, {})
             note = {'id': vid, 'text': _excerpt(document_content(doc), size, terms or []),
                     'capturedAt': doc['capturedAt'].astimezone(self.zone).isoformat()}
-            ocr = '\n'.join(im.get('ocrText', '') or im.get('description', '') for im in meta.get('images', []))
+            ocr = '\n'.join(field for im in meta.get('images', [])
+                            for field in (im.get('ocrText'), im.get('description')) if field)
             if ocr:
                 note['imageText'] = _excerpt(ocr, size, terms or [])
             if meta.get('description'):
                 note['description'] = _excerpt(meta['description'], min(300, size), terms or [])
             if vid in labels:
-                note['project'] = labels[vid]
+                note.update(membership(labels[vid]))
             if vid in targets:
                 note['target'] = targets[vid]
             if note['text'] or note.get('imageText') or note.get('description'):
@@ -211,16 +228,20 @@ class Copilot:
             payload['period'] = start.isoformat()
         return payload
 
-    def period(self, kind: str, start: date) -> dict:
+    def period_documents(self, kind: str, start: date) -> list[dict]:
         since = datetime.combine(start, time.min, self.zone)
         until = since + timedelta(days=1 if kind == 'day' else 7)
         # Cover edits to old notes too. A user can record yesterday's events after midnight.
         bounds = {'$gte': since, '$lt': until}
         query = {'status': 'active', 'source.kind': {'$nin': ['google_calendar', 'garmin']},
                  '$or': [{'capturedAt': bounds}, {'revisedAt': bounds}]}
-        ids = [d['_id'] for d in self.db.documents.find(query, {'_id': 1}).sort('revisedAt', -1).limit(201)]
+        fields = {'fileIds': 1, 'manualProcessing': 1, 'source.kind': 1}
+        return list(self.db.documents.find(query, fields).sort('revisedAt', -1).limit(201))
+
+    def period(self, kind: str, start: date, documents: list[dict] | None = None) -> dict:
+        ids = [d['_id'] for d in (documents if documents is not None else self.period_documents(kind, start))]
         notes = self._notes(ids[:200][::-1])
-        hints, _ = self.recall(' '.join(n['text'][:80] for n in notes)[:2000])
+        hints, _ = self.recall(' '.join((n['text'] or n.get('imageText', ''))[:80] for n in notes)[:2000])
         if len(ids) > 200:
             hints.insert(0, '本周期只提供最近 200 条，答复请注明范围。')
         return self.packet(kind, notes, hints, start)
@@ -295,6 +316,17 @@ class Copilot:
             reply['profilePlan'] = changes
         return reply
 
+    def recent_messages(self) -> list[dict]:
+        # Insertion order is chronological even when two replies have the same timestamp.
+        cutoff = utcnow() - timedelta(days=1)
+        with self.message_lock:
+            while self.messages:
+                first = next(iter(self.messages))
+                if self.messages[first]['createdAt'] > cutoff:
+                    break
+                del self.messages[first]
+            return [m for m in self.messages.values() if 'profilePlan' not in m]
+
     def ask(self, payload: dict, key: str | None) -> dict:
         key = check_idempotency_key(key)
         require(key, '缺少 Idempotency-Key')
@@ -302,10 +334,12 @@ class Copilot:
         question = text_field(payload.get('question'), '提问', 2000, required=True)
         parent = text_field(payload.get('threadId', ''), '对话 ID', 100)
         with self.ask_lock:
-            row = self.messages.find_one({'requestId': key})
+            recent = self.recent_messages()
+            with self.message_lock:
+                row = self.messages.get(key)
             if not row:
-                history = list(self.messages.find({'threadId': parent}).sort('createdAt', -1).limit(5)) if parent else []
-                require(not parent or history, '找不到这段对话', 404)
+                history = [m for m in reversed(recent) if m['threadId'] == parent][:5] if parent else []
+                require(not parent or history, '对话已过期，请开启新对话', 404)
                 try:
                     reply = self._ask(question, history)
                 except RemoteError as exc:
@@ -313,17 +347,20 @@ class Copilot:
                 except ApiError:
                     raise ApiError(502, '助理答复未能核对，请稍后再试') from None
                 row = reply | {'_id': new_id('msg'), 'threadId': parent or new_id('chat'), 'question': question,
-                               'requestId': key, 'parent': parent, 'createdAt': utcnow()}
-                try:
-                    self.messages.insert_one(row)
-                except DuplicateKeyError:
-                    row = self.messages.find_one({'requestId': key})
-            require(row and row['question'] == question and row['parent'] == parent, '该请求已用于不同的提问', 409)
-            row = self.state.feedback.learning.apply_chat(row)
+                               'parent': parent, 'createdAt': utcnow()}
+                # Keep an interrupted profile change replayable in this process only.
+                with self.message_lock:
+                    self.messages[key] = row
+            require(row['question'] == question and row['parent'] == parent, '该请求已用于不同的提问', 409)
+            if 'profilePlan' in row:
+                row = self.state.feedback.learning.apply_chat(row)
+                with self.message_lock:
+                    self.messages[key] = row
         return {'message': self._messages([row])[0]}
 
     def _messages(self, rows: list[dict]) -> list[dict]:
         return [{'id': m['_id'], 'threadId': m['threadId'], 'createdAt': iso(m['createdAt']),
+                 'expiresAt': iso(m['createdAt'] + timedelta(days=1)),
                  'question': m['question'], 'answer': m['answer'], 'sources': m['sources'],
                  'profileChanges': m.get('profileChanges', [])}
                 for m in with_sources(self.db, rows)]
@@ -341,7 +378,7 @@ class Copilot:
         elif self.db.document_recommendations.find_one({'kind': {'$in': ['day', 'week', 'answer']},
                                                        'state': 'retrying'}, {'_id': 1}):
             message = '有整理任务暂未完成，正在后台重试。'
-        rows = list(self.messages.find().sort('createdAt', -1).limit(60))
-        return {'enabled': enabled, 'message': message, 'messages': self._messages(rows[::-1]),
+        rows = self.recent_messages()[-60:]
+        return {'enabled': enabled, 'message': message, 'messages': self._messages(rows),
                 'reviews': self.state.review_list(), 'projects': self.state.project_list(),
                 'tasks': self.state.task_list()}

@@ -73,8 +73,10 @@ def ensure_indexes(db: Database) -> None:
         db.assistant_questions.drop_index('question_version')
     _index(db.assistant_questions, 'question_source', [('versionId', ASCENDING), ('question', ASCENDING)])
     _index(db.assistant_questions, 'question_status', [('status', ASCENDING), ('_id', DESCENDING)])
-    _index(db.assistant_messages, 'message_request', [('requestId', ASCENDING)], unique=True)
-    _index(db.assistant_messages, 'message_thread', [('threadId', ASCENDING), ('createdAt', DESCENDING)])
+    # Only installations with pre-0.19 conversations need the one-day TTL.
+    if db.assistant_messages.find_one({}, {'_id': 1}):
+        _index(db.assistant_messages, 'expire_legacy_chats', [('createdAt', ASCENDING)], expireAfterSeconds=86400)
+    _index(db.assistant_labels, 'label_names', [('projects', ASCENDING)])
     _index(db.assistant_labels, 'label_name', [('project', ASCENDING)])
     _index(db.assistant_labels, 'label_root', [('rootId', ASCENDING), ('updatedAt', DESCENDING)])
     _index(db.assistant_tasks, 'task_identity', [('identity', ASCENDING)], unique=True)

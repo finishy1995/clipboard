@@ -23,9 +23,9 @@ def profile_label(user: str, item_id: str) -> str:
 
 class RemoteError(Exception):
     """Only locally authored messages may reach status responses or logs."""
-    def __init__(self, message: str, *, retry: bool = True):
+    def __init__(self, message: str, *, retry: bool = True, quota: bool = False):
         super().__init__(message)
-        self.retry = retry
+        self.retry, self.quota = retry, quota
 
 
 def remote_json(service: str, url: str, *, timeout: int = 25, **kwargs) -> dict:
@@ -33,6 +33,14 @@ def remote_json(service: str, url: str, *, timeout: int = 25, **kwargs) -> dict:
         response = requests.post(url, timeout=(6, timeout), allow_redirects=False, **kwargs)
         code = response.status_code
         if not 200 <= code < 300:
+            if service == 'OpenAI' and code in (402, 429):
+                try:
+                    reason = response.json().get('error', {}).get('code')
+                except (AttributeError, ValueError):
+                    reason = None
+                if reason in ('insufficient_quota', 'credit_balance_exhausted', 'billing_hard_limit_reached',
+                              'organization_usage_limit_exceeded'):
+                    raise RemoteError('模型额度不足，请核对账户余额和用量限额', retry=False, quota=True)
             raise RemoteError(f'{service} 请求失败（HTTP {code}）',
                               retry=code in (408, 409, 429) or code >= 500)
         result = response.json()

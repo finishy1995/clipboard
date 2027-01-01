@@ -120,9 +120,6 @@ class LearningService:
         for question in self.questions.find(ANSWERED | {'profileAppliedAt': None}).sort('_id', 1):
             self.from_answer(question)
 
-        for row in self.db.assistant_messages.find({'profilePlan': {'$exists': True}}).sort('createdAt', 1):
-            self.apply_chat(row)
-
     def from_answer(self, question: dict) -> None:
         if question.get('profileAppliedAt') or 'processedAt' not in question:
             return
@@ -295,7 +292,8 @@ class LearningService:
             if question:
                 fields['questionId'] = question['_id']
             if chat:
-                fields.update(messageId=message_id, statement=change['statement'])
+                # Persist only the explicit profile decision, never a transcript or quote.
+                fields.update(messageId=message_id, statement='')
             else:
                 fields['sourceIds'] = refs
                 if not question:
@@ -320,10 +318,7 @@ class LearningService:
         result = {'profileChanges': saved}
         if len(saved) < len(row['profilePlan']):
             result['answer'] = row['answer'] + '\n\n有画像内容已变化，未覆盖冲突项，请查看最新画像。'
-        return self.db.assistant_messages.find_one_and_update(
-            {'_id': row['_id'], 'profilePlan': {'$exists': True}},
-            {'$set': result, '$unset': {'profilePlan': ''}}, return_document=ReturnDocument.AFTER
-        ) or self.db.assistant_messages.find_one({'_id': row['_id']})
+        return {k: v for k, v in row.items() if k != 'profilePlan'} | result
 
     def _candidates(self, item: dict, before: str = '', selection: list[str] | None = None) -> Iterator[dict]:
         require(item['kind'] == 'term' and item['status'] == 'confirmed' and item['revision']

@@ -35,7 +35,7 @@ const reply = data => [{
   content: [{ type: 'output_text', text: JSON.stringify(data), annotations: [] }],
 }];
 
-function simulated(output) {
+function simulated(output, usage) {
   const tools = [];
   registerTools({ tool: spec => fn => tools.push(tool(fn, spec)) });
   const model = new ChatOpenAI({
@@ -49,7 +49,7 @@ function simulated(output) {
         const selected = JSON.parse(request.input.at(-1).content);
         return Response.json({
           id: randomUUID(), object: 'response', status: 'completed', model: request.model,
-          output: output(request, selected),
+          output: output(request, selected), usage,
         });
       },
     },
@@ -322,4 +322,21 @@ test('长文本可读，畸形请求和错误输出不回显原始材料', () =>
     assert.throws(() => decode(value), { message: '助理输入缺少必要字段、格式无效或过长' });
   }
   assert.throws(() => checkedReply(packet, '不可解析'), { message: '助理结果格式无效或引用了未读取的来源' });
+});
+
+test('工作区按调用回传用量，多项目记录保留全部项目，不将用量拼入模型证据', async () => {
+  const usage = { input_tokens: 120, output_tokens: 12, total_tokens: 132,
+    input_tokens_details: { cached_tokens: 15, cache_write_tokens: 7 } };
+  const run = simulated((request, selected) => {
+    if (request.tools?.length) return [read('read_notes', { numbers: [1] })];
+    assert.deepEqual(selected.notes[0].projects, ['项目一', '项目二']);
+    assert.equal(selected._usage, undefined);
+    return reply(respond('检查完成', [note.id]));
+  }, usage);
+  const result = await run({ ...ask, includeUsage: true, notes: [{ ...note, projects: ['项目一', '项目二'] }] });
+  assert.equal(result._usage.length, 2);
+  assert.equal(result._usage[0].usage.input_tokens, 120);
+  assert.equal(result._usage[1].usage.input_tokens_details.cache_write_tokens, 7);
+  assert.equal(result._usage[1].usage.input_tokens_details.cached_tokens, 15);
+  assert.equal(result._usage[1].model, 'gpt-6.2-sol');
 });

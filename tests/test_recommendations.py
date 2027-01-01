@@ -93,8 +93,9 @@ def setup_providers(monkeypatch, log):
         assert data['store'] is False and data['text']['format']['strict']
         parts = data['input'][0]['content']
         if name == 'image_description':
-            assert all(p['image_url'].startswith('data:image/jpeg;base64,') for p in parts)
-            log.append(('vision', len(parts)))
+            pictures = [p for p in parts if p['type'] == 'input_image']
+            assert pictures and all(p['image_url'].startswith('data:image/jpeg;base64,') for p in pictures)
+            log.append(('vision', len(pictures)))
             return generated({'description': '车票 G1234'})
         packet = json.loads(parts[0]['text'])
         assert packet['kind'] == name and data['instructions']
@@ -677,3 +678,25 @@ def test_project_tool_roundtrip_on_real_worker_path(manual, monkeypatch):
     assert current['details'] == '仅限家庭照片' and current['summary'] == '迁移准备中'
     assert current['aliases'] == ['移相册']
     assert {s['versionId'] for s in current['sources']} == {doc['versionId'], past['versionId']}
+
+
+def test_image_retry_keeps_completed_pictures_and_ignores_other_files(manual, monkeypatch):
+    c, worker, log = manual
+    photos = [upload(c, png(), f'{i}.png', 'image/png') for i in range(2)]
+    other = upload(c, b'private file data', 'private.txt', 'text/plain')
+    doc = create(c, '手写补充', [p['id'] for p in [photos[0], other, photos[1]]])
+    describe = Mock(side_effect=['左侧图表', RemoteError('稍后再试'), '右侧图表'])
+    monkeypatch.setattr(worker.model, 'describe', describe)
+    run(worker)
+    assert c.get(path(doc)).json()['state'] == 'retrying'
+    worker.jobs.update_one({'_id': doc['versionId']}, {'$set': {'dueAt': utcnow()}})
+    assert worker.process_one() and describe.call_count == 3
+    for call in describe.call_args_list:
+        parts, text = call.args
+        assert len(parts) == 1 and parts[0]['type'] == 'input_image' and text == '手写补充'
+    note = next(packet['notes'][0] for name, packet in log if name == 'note')
+    assert note['text'] == '手写补充' and note['imageText'] == '左侧图表\n右侧图表'
+    assert 'private' not in str(note)
+    assert worker.sync_one()
+    assert any('右侧图表' in str(packet) for name, packet in log if name == 'aae-add')
+    assert worker.db.llm_usage.find_one()['calls'] == 1

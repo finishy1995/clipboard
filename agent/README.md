@@ -70,6 +70,10 @@ agentengine invoke '{"kind":"ask","now":"2027-01-01T10:00:00+08:00","question":"
 
 主应用用 [invoke](https://www.mongodb.com/docs/agentengine/deploy/invoke-agent/) 提交 `message`，内容是一个 JSON 字符串。成功时 `response` 也是 JSON 字符串。每次请求单独运行，历史由主应用显式携带。成功后调用 `finishSession()` 释放占用。单个输入校验上限为 2 MiB，仍受平台和模型实际限制。
 
+主应用按需携带最近 24 小时内的上下文。工作区不为图配置会话检查点，模型请求关闭存储。主应用内的临时对话策略与外部服务自身的数据保留策略各自生效。
+
+从 v0.19.0 起，主应用发送 `includeUsage: true` 时，工作区在结构化结果旁附上 `_usage`，只包含模型名称和各次调用返回的用量数字。无此参数时沿用原响应格式。笔记的 `projects` 列出所有归属，`project` 兼容首个项目。需要同步更新工作区才能完整支持这些字段。
+
 六种任务都可先查项目档案，再整理或答复。两个阶段分别使用一次工作区请求。
 
 1. 主应用发送 `selectProjects: true`、`projectLimit`、本轮所需的简要材料及完整 `projects` 目录。目录只有 ID、名称、简介、别名和状态。模型按[项目选择规则](prompts/select_projects.txt)调用一次 `read_project_details`。工作区按相关性保留首次出现的 ID，检查目录和数量限制，只返回 `{"projectIds":["p1"]}` 这样的读取请求。没有相关项目时返回 `{"projectIds":[]}`。

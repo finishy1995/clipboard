@@ -11,6 +11,29 @@ STATUSES = ('active', 'paused', 'archived')
 TEXT_FIELDS = {'description': ('一句话介绍', 160), 'details': ('项目详情', 4000), 'summary': ('近期进展', 2000)}
 
 
+def project_names(row: dict) -> list[str]:
+    """Read both the current list and the original single-project projection."""
+    if 'projects' in row:
+        return row['projects']
+    return [row['project']] if row.get('project') else []
+
+
+def membership(names: list[str]) -> dict:
+    return {'projects': names, 'project': names[0] if names else ''}
+
+
+def version_projects(db: Database, ids: list[str]) -> dict[str, list[str]]:
+    # Timeline entries remain immutable. Explicit owner corrections take precedence.
+    query = {'$in': ids}
+    labels = {r['_id']: r for r in db.assistant_labels.find({'_id': query})}
+    names = {vid: list(project_names(row)) for vid, row in labels.items()}
+    for mark in db.project_entries.find({'versionId': query}, {'versionId': 1, 'projectName': 1}).sort('_id', 1):
+        vid = mark['versionId']
+        if not labels.get(vid, {}).get('manual') and mark['projectName'] not in names.setdefault(vid, []):
+            names[vid].append(mark['projectName'])
+    return names
+
+
 def checked_profile(data: dict) -> dict:
     changes = {}
     for key, (label, size) in TEXT_FIELDS.items():
@@ -71,11 +94,18 @@ class ProjectProfiles:
         # associations. A keyword match alone is not an association.
         by_id = {row['_id']: set() for row in rows}
         by_name = {row['name']: row['_id'] for row in rows}
-        for label in self.db.assistant_labels.find({'project': {'$in': list(by_name)}}, {'project': 1}):
-            by_id[by_name[label['project']]].add(label['_id'])
-        for mark in self.db.project_entries.find({'projectId': {'$in': list(by_id)}},
-                                                {'versionId': 1, 'projectId': 1}):
-            by_id[mark['projectId']].add(mark['versionId'])
+        match = {'$in': list(by_name)}
+        for label in self.db.assistant_labels.find({'$or': [{'projects': match}, {'project': match}]}):
+            for name in project_names(label):
+                if name in by_name:
+                    by_id[by_name[name]].add(label['_id'])
+        marks = list(self.db.project_entries.find({'projectId': {'$in': list(by_id)}},
+                                                  {'versionId': 1, 'projectId': 1}))
+        overridden = set(self.db.assistant_labels.distinct('_id', {
+            'manual': True, '_id': {'$in': [m['versionId'] for m in marks]}})) if marks else set()
+        for mark in marks:
+            if mark['versionId'] not in overridden:
+                by_id[mark['projectId']].add(mark['versionId'])
         ids = set().union(*by_id.values())
         query = {'status': 'active', '_id': {'$in': list(ids)}, 'source.kind': {'$ne': 'garmin'}}
         current = {d['_id']: d['capturedAt'] for d in self.db.documents.find(query, {'capturedAt': 1})} if ids else {}

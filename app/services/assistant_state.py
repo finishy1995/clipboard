@@ -8,7 +8,7 @@ from pymongo.errors import DuplicateKeyError
 from ..core import ApiError, new_id, require, text_field, text_terms, utcnow
 from .evidence import identity, source_map, with_sources
 from .feedback import FeedbackService
-from .project_profiles import ProjectProfiles, checked_profile
+from .project_profiles import ProjectProfiles, checked_profile, membership, project_names
 from .profile_updates import proposals
 from .reviews import ReviewService
 
@@ -48,7 +48,7 @@ def checked_updates(result: dict, packet: dict) -> dict:
     }
     directory = {p['name'].casefold(): p for p in packet['projects']}
     selected = {p['id'] for p in packet.get('projectDetails', [])}
-    assigned = set()
+    seen = set()
     for row in _records(result['projects']):
         name, ids = _name(row['name']), _refs(row, versions)
         project = directory.get(name.casefold())
@@ -56,8 +56,8 @@ def checked_updates(result: dict, packet: dict) -> dict:
         # even if a large daily review mentioned more projects than it inspected.
         if not name or not ids or (project and project['id'] not in selected):
             continue
-        require(not assigned.intersection(ids), '同一条记录只能归入一个主要项目')
-        assigned.update(ids)
+        require(name.casefold() not in seen, '同一项目请合并来源后再提交')
+        seen.add(name.casefold())
         updates['projects'].append(checked_profile(row) | {
             'name': project['name'] if project else name, 'sourceIds': ids,
             'projectId': project['id'] if project else ''})
@@ -98,38 +98,61 @@ class AssistantState:
 
     def classify(self, payload: dict) -> dict:
         version = text_field(payload.get('versionId'), '版本 ID', 200, required=True)
-        name = _name(payload.get('project'))
+        multiple = 'projects' in payload
+        if multiple:
+            raw = payload['projects']
+            require('project' not in payload and isinstance(raw, list) and len(raw) <= 100, '请提交项目名称列表')
+            names = [_name(value) for value in raw]
+            require(all(names), '项目名称不能为空')
+        else:
+            name = _name(payload.get('project'))
+            names = [name] if name else []
         doc = self.db.documents.find_one({'_id': version, 'status': 'active'}, {'rootId': 1})
         require(doc, '记录已发生变化，请刷新后重试', 409)
-        if name:
-            name = self._project(name)['name']
-        self.labels.update_one({'_id': version}, {'$set': {'project': name, 'manual': True,
-                                                          'rootId': doc['rootId'], 'updatedAt': utcnow()}}, upsert=True)
-        return {'project': name}
+        unique = {}
+        for name in names:
+            if name.casefold() not in unique:
+                unique[name.casefold()] = self._project(name)['name']
+        fields = membership(list(unique.values()))
+        self.labels.update_one({'_id': version}, {'$set': fields | {
+            'manual': True, 'rootId': doc['rootId'], 'updatedAt': utcnow()}}, upsert=True)
+        require(self.db.documents.find_one({'_id': version, 'status': 'active'}, {'_id': 1}),
+                '记录已发生变化，请刷新后重试', 409)
+        return fields if multiple else {'project': fields['project']}
 
-    def assign_project(self, row: dict, sources: dict, started) -> None:
-        ids = [v for v in row['sourceIds'] if v in sources]
-        if not ids:
+    def assign_projects(self, rows: list[dict], sources: dict, started) -> None:
+        # A single write per version prevents later rows from replacing earlier memberships.
+        if not rows:
             return
-        existing = self._canonical(row['name'])
-        name = existing['name'] if existing else row['name']
-        assigned = []
-        for vid in ids:
-            doc_id = sources[vid]['documentId']
-            previous = self.labels.find_one({'rootId': doc_id, 'manual': True}, sort=[('updatedAt', -1)])
-            if previous and previous['project'].casefold() != name.casefold():
-                continue
-            try:
-                self.labels.update_one({'_id': vid, 'manual': {'$ne': True}, 'updatedAt': {'$not': {'$gt': started}}},
-                                       {'$set': {'project': name, 'rootId': doc_id, 'updatedAt': started}},
-                                       upsert=True)
-            except DuplicateKeyError:
-                if not self.labels.find_one({'_id': vid, 'project': name}):
-                    continue
-            assigned.append(vid)
-        if assigned:
-            project = existing or self._project(name)
-            self.projects.maintain(row.get('projectId') or project['id'], row, assigned, started)
+        directory = {p['name'].casefold(): p['name'] for p in self.db.review_projects.find({}, {'name': 1})}
+        rows = [row | {'name': directory.get(row['name'].casefold(), row['name'])} for row in rows]
+        by_version = {}
+        for row in rows:
+            for vid in row['sourceIds']:
+                if vid in sources:
+                    by_version.setdefault(vid, []).append(row['name'])
+        assigned = {}
+        for vid, names in by_version.items():
+            root = sources[vid]['documentId']
+            manual = self.labels.find_one({'rootId': root, 'manual': True}, sort=[('updatedAt', -1)])
+            if manual:
+                self.labels.update_one({'_id': vid}, {'$setOnInsert': membership(project_names(manual)) | {
+                    'rootId': root, 'manual': True, 'updatedAt': manual['updatedAt']}}, upsert=True)
+            else:
+                try:
+                    self.labels.update_one({'_id': vid, 'manual': {'$ne': True}, 'updatedAt': {'$not': {'$gt': started}}},
+                                           {'$set': membership(names) | {'rootId': root, 'updatedAt': started}},
+                                           upsert=True)
+                except DuplicateKeyError:
+                    pass  # A newer run or manual correction won.
+            current = project_names(self.labels.find_one({'_id': vid}) or {})
+            for name in names:
+                if name in current:
+                    assigned.setdefault(name, []).append(vid)
+        for row in rows:
+            if ids := assigned.get(row['name']):
+                project_id = row.get('projectId') or self._project(row['name'])['id']
+                self.projects.maintain(project_id, row, ids, started)
 
     @staticmethod
     def _task(row: dict) -> dict:
@@ -163,8 +186,7 @@ class AssistantState:
     def apply(self, result: dict, kind: str, started) -> None:
         ids = [vid for part in ('projects', 'tasks', 'questions') for row in result[part] for vid in row['sourceIds']]
         sources = source_map(self.db, ids)
-        for row in result['projects']:
-            self.assign_project(row, sources, started)
+        self.assign_projects(result['projects'], sources, started)
         for row in result['tasks']:
             if all(v in sources for v in row['sourceIds']):
                 self._apply_task(row, started)
@@ -192,11 +214,13 @@ class AssistantState:
         rows = [self._task(row) for row in [*active, *closed]]
         tasks = [row for row in with_sources(self.db, rows) if row['sources']]
         versions = [task['sources'][0]['versionId'] for task in tasks if len(task['sources']) == 1]
-        corrected = {row['_id']: row['project'] for row in self.labels.find(
-            {'_id': {'$in': versions}, 'manual': True}, {'project': 1})}
+        corrected = {row['_id']: project_names(row) for row in self.labels.find(
+            {'_id': {'$in': versions}, 'manual': True})}
         for task in tasks:
             if len(task['sources']) == 1 and task['sources'][0]['versionId'] in corrected:
-                task['project'] = corrected[task['sources'][0]['versionId']]
+                names = corrected[task['sources'][0]['versionId']]
+                if task['project'] not in names:
+                    task['project'] = names[0] if names else ''
         return tasks
 
     def review_list(self) -> list[dict]:

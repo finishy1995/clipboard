@@ -549,7 +549,7 @@ def test_existing_profile_initializes_once_from_active_links_without_reclassifyi
     old = create(c, '旧的材料')
     for entry in (doc, old):
         c.post(PROJECTS, json={'versionId': entry['versionId'], 'project': '家用版'}).raise_for_status()
-    edit(c, old)
+    current = edit(c, old)
     [project] = c.get(HOME).json()['projects']
     path = PROJECTS + '/' + project['id']
     assert c.get(path).json()['project']['revision'] == 0
@@ -560,7 +560,7 @@ def test_existing_profile_initializes_once_from_active_links_without_reclassifyi
     assert worker.process_one()
     assert assistant.select.call_args.args[0]['kind'] == 'project' and not assistant.select.call_args.args[0]['notes']
     packet = assistant.run.call_args.args[0]
-    assert [n['id'] for n in packet['notes']] == [doc['versionId']]
+    assert {n['id'] for n in packet['notes']} == {doc['versionId'], current['versionId']}
     assert '旧的材料' not in str(packet)
     profile = c.get(path).json()['project']
     assert profile['details'] == '只做家庭笔记，排除技术演示。' and profile['revision'] == 1
@@ -606,3 +606,136 @@ def test_mongo_profile_bootstrap_and_simultaneous_owner_corrections(settings, re
         current = c.get(path).json()['project']
         assert current['revision'] == 3 and current['summary'] == '进度完成'
         assert current['description'] == winner['description'] and current['lockedFields'] == ['description']
+
+
+def test_conversation_expires_per_turn_and_never_reaches_mongo(assistant, db, make_client):
+    c = assistant.client
+    assistant.run.return_value = {'answer': '仅在内存', 'searches': [], 'sourceIds': []}
+    first = c.post(ASK, headers=KEY, json={'question': '临时对话'}).json()['message']
+    assistant.now.return_value += timedelta(hours=23)
+    body = {'question': '第二轮', 'threadId': first['threadId']}
+    second = c.post(ASK, headers={'Idempotency-Key': 'another-question'}, json=body).json()['message']
+    assert c.get(HOME).json()['messages'] == [first, second]
+    assert 'assistant_messages' not in db.list_collection_names()
+    assistant.now.return_value += timedelta(hours=1)
+    assert c.get(HOME).json()['messages'] == [second]
+    assert c.post(ASK, headers=KEY, json=body).status_code == 200
+    assert assistant.run.call_args.args[0]['history'] == [{'question': '第二轮', 'answer': '仅在内存'}]
+    restarted = make_client(api_token_hashes=_token_hashes('test-owner'), openai_api_key='test',
+                            aae_project_id='fixture', aae_service_account_token='fixture')
+    assert restarted.get(HOME, headers=OWNER).json()['messages'] == []
+    assistant.now.return_value += timedelta(days=1)
+    assistant.worker.schedule()
+    assert c.app.state.copilot.messages == {}
+    assert c.post(ASK, headers=KEY, json=body).status_code == 404
+
+
+def test_legacy_conversations_not_loaded_and_have_ttl(db, make_client):
+    from app.core import utcnow
+
+    db.assistant_messages.insert_one({'question': '旧消息', 'createdAt': utcnow()})
+    c = make_client(api_token_hashes=_token_hashes('test-owner'))
+    assert c.get(HOME, headers=OWNER).json()['messages'] == []
+    assert db.assistant_messages.index_information()['expire_legacy_chats']['expireAfterSeconds'] == 86400
+
+
+def test_multiple_projects_per_version_search_manual_override_and_history(assistant, db):
+    from app.services.assistant_state import checked_updates
+
+    c = assistant.client
+    cp = c.app.state.copilot
+    doc = create(c, '一项跨组工作')
+    version = doc['versionId']
+    url = '/api/documents/' + doc['id']
+    packet = cp.packet('note', cp._notes([version]), [])
+    proposed = checked_updates(plan(projects=[profile_row(n, doc) for n in ('Atlas', '项目乙')]), packet)
+    cp.state.apply(proposed, 'note', assistant.now())
+    assert c.get(url).json()['document']['projects'] == ['Atlas', '项目乙']
+    assert cp._notes([version])[0]['projects'] == ['Atlas', '项目乙']
+    assert len(c.get(HOME).json()['projects']) == 2
+    for project in c.get(HOME).json()['projects']:
+        assert project['sources'][0]['versionId'] == version
+        assert c.get(PROJECTS + '/' + project['id']).json()['project']['sources'] == project['sources']
+    assert c.get('/api/documents', params={'q': 'atlas 项目乙'}).json()['documents'][0]['versionId'] == version
+    assert c.get('/api/documents', params={'q': '项目乙'}).json()['documents'][0]['project'] == 'Atlas'
+    for bad in (None, 1, [''], ['ok', 'x' * 81], [False], ['A'] * 101):
+        assert c.post(PROJECTS, json={'versionId': version, 'projects': bad}).status_code == 400
+    manual = {'versionId': version, 'projects': ['项目乙', 'ATLAS', 'atlas', '项目丙']}
+    expected = ['项目乙', 'Atlas', '项目丙']
+    assert c.post(PROJECTS, json=manual).json() == {'project': '项目乙', 'projects': expected}
+    cp.state.apply(proposed, 'week', assistant.now() + timedelta(hours=1))
+    assert c.get(url).json()['document']['projects'] == expected
+    new = edit(c, doc)
+    assert new['projects'] == expected
+    assert c.post(PROJECTS, json=manual).status_code == 409
+    assert db.documents.find_one({'_id': version})['content'] == doc['content']
+    assert all(p['sources'][0]['versionId'] == new['versionId'] for p in c.get(HOME).json()['projects'])
+    cleared = {'versionId': new['versionId'], 'projects': []}
+    assert c.post(PROJECTS, json=cleared).json()['projects'] == []
+    assert not any(p['sources'] for p in c.get(HOME).json()['projects'])
+    assert c.get('/api/documents', params={'q': '项目丙'}).json()['documents'] == []
+
+
+def test_legacy_single_project_and_timeline_are_not_destroyed_by_reclassification(assistant, db):
+    c = assistant.client
+    doc = create(c, '发布窗口')
+    v = doc['versionId']
+    pid = c.post('/api/projects', headers=KEY, json={'name': '历史项目', 'keywords': ['发布窗口']}).json()['project']['id']
+    db.assistant_labels.insert_one({'_id': v, 'project': '旧标签', 'rootId': doc['id'], 'updatedAt': assistant.now()})
+    mark = {'documentId': doc['id'], 'versionId': v, 'kind': 'decision', 'reason': '开始试用'}
+    c.post('/api/projects/' + pid + '/entries', headers=KEY, json=mark).raise_for_status()
+    assert c.get('/api/documents/' + doc['id']).json()['document']['projects'] == ['旧标签', '历史项目']
+    c.post(PROJECTS, json={'versionId': v, 'projects': ['新项目']}).raise_for_status()
+    assert c.get(PROJECTS + '/' + pid).json()['project']['sources'] == []
+    assert db.project_entries.count_documents({'versionId': v, 'projectId': pid}) == 1
+
+
+def test_independent_weekly_time_day_and_catchup(assistant):
+    c, worker = assistant.client, assistant.worker
+    path = '/api/tasks/analysis'
+    for patch in ({'weeklySchedule': '25:30'}, {'weeklyWeekday': True}, {'weeklyWeekday': -1}, {'weeklyWeekday': 7}):
+        assert c.patch(path, json=patch).status_code == 400
+    config = c.patch(path, json={'schedule': '06:00', 'weeklySchedule': '01:15', 'weeklyWeekday': 2}).json()
+    assert config['weeklySchedule'] == '01:15' and config['weeklyWeekday'] == 2
+    assistant.now.return_value = MONDAY + timedelta(hours=4)
+    worker.schedule()
+    assert worker.jobs.distinct('key', {'kind': 'day'}) == ['2027-01-03']
+    assert not worker.jobs.distinct('key', {'kind': 'week'})
+    assistant.now.return_value = MONDAY + timedelta(days=2, minutes=-76)
+    worker.schedule()
+    assert not worker.jobs.distinct('key', {'kind': 'week'})
+    assistant.now.return_value += timedelta(minutes=1)
+    worker.schedule()
+    worker.schedule()
+    assert worker.jobs.distinct('key', {'kind': 'week'}) == ['2026-12-28']
+    assert '2027-01-05' not in worker.jobs.distinct('key', {'kind': 'day'})
+    assistant.now.return_value += timedelta(days=15)
+    worker.schedule()
+    assert set(worker.jobs.distinct('key', {'kind': 'week'})) == {'2026-12-28', '2027-01-04', '2027-01-11'}
+
+
+def test_summary_waits_for_image_only_api_note(assistant, db, monkeypatch):
+    from conftest import upload
+    from test_recommendations import png
+
+    c, worker = assistant.client, assistant.worker
+    assistant.now.return_value = MONDAY - timedelta(hours=4)
+    photo = upload(c, png(), '敏感图片名.png', 'image/png')
+    doc = c.post('/api/ingest', json={'fileIds': [photo['id']]}).json()['document']
+    monkeypatch.setattr(worker.model, 'describe', Mock(return_value='火车票 G331'))
+    assistant.run.side_effect = lambda p: plan(analysis=ANALYSIS, recommendations=[], targetTime=None)
+    assistant.now.return_value = MONDAY
+    worker.schedule()
+    for _ in range(3):
+        assert worker.process_one()
+    assert not db.analysis_runs.count_documents({})
+    assistant.now.return_value += timedelta(seconds=16)
+    assert worker.process_one() and worker.process_one()
+    packets = [call.args[0] for call in assistant.run.call_args_list]
+    assert {p['kind'] for p in packets} == {'day', 'week', 'note'}
+    for payload in packets:
+        assert payload['notes'][0]['id'] == doc['versionId']
+        assert payload['notes'][0]['imageText'] == '火车票 G331'
+        assert '敏感图片名' not in str(payload)
+    assert c.get('/api/documents', params={'q': 'G331'}).json()['documents'][0]['versionId'] == doc['versionId']
+    worker.model.describe.assert_called_once()

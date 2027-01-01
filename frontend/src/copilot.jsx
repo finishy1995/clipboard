@@ -52,9 +52,8 @@ function Suggestions({ items }) {
   return <ol className="suggestions">{items.map((item, i) => <li key={i}>{item}</li>)}</ol>;
 }
 
-function Overview({ data }) {
+function Overview({ data, section, setSection }) {
   const { notify } = useWorkspace();
-  const [section, setSection] = useState('tasks');
   const [tasks, setTasks] = useState(data.tasks);
   const [projects, setProjects] = useState(data.projects);
   useEffect(() => setTasks(data.tasks), [data.tasks]);
@@ -86,6 +85,7 @@ function Overview({ data }) {
 function Threads({ messages, select, close }) {
   const threads = new Map(messages.map(row => [row.threadId, row]));
   return <Modal title="最近对话" onClose={close} className="assistant-threads">
+    <small>每轮对话只保留 24 小时，服务重启后清空。明确保存的画像修改会保留。</small>
     {[...threads.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(row =>
       <button type="button" key={row.threadId} className="project-link" onClick={() => select(row.threadId)}>
         <span>{row.question}<small>{formatShortTime(row.createdAt)}</small></span>
@@ -105,13 +105,13 @@ function ProfileChanges({ changes, profileLink }) {
   </section>;
 }
 
-export function Copilot({ active, revision, onDirty, profileLink }) {
-  const { data, pending } = useRead(active ? '/api/copilot' : null, revision);
+export function Copilot({ active, revision, onDirty, profileLink, children }) {
+  const { data, pending, update, retry } = useRead(active ? '/api/copilot' : null, revision);
+  const [section, setSection] = useState('tasks');
   const { busy, write, error } = useWrite();
   const [input, setInput] = useState('');
   const [threadId, setThreadId] = useState(null);
   const [history, setHistory] = useState(false);
-  const [sent, setSent] = useState([]);
   const editor = useRef();
   const latest = useRef();
 
@@ -121,12 +121,26 @@ export function Copilot({ active, revision, onDirty, profileLink }) {
   }, [active]);
   useEffect(() => {
     if (active && data && threadId) latest.current?.scrollIntoView({ block: 'start' });
-  }, [active, threadId, sent, data]);
+  }, [active, threadId, data]);
+  useEffect(() => {
+    if (!data) return;
+    if (!data.messages.length) setHistory(false);
+    if (!busy && threadId && !data.messages.some(row => row.threadId === threadId)) setThreadId(null);
+    if (!data.messages.length) return;
+    const expiry = row => Date.parse(row.expiresAt) || Date.parse(row.createdAt) + 86400000;
+    const expire = () => {
+      const now = Date.now();
+      if (data.messages.some(row => expiry(row) <= now)) {
+        update(old => ({ ...old, messages: old.messages.filter(row => expiry(row) > now) }));
+      }
+    };
+    const timer = setTimeout(expire, Math.max(0, Math.min(...data.messages.map(expiry)) - Date.now()) + 10);
+    document.addEventListener('visibilitychange', expire);
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', expire); };
+  }, [data, busy, threadId, update]);
 
-  if (!data) return pending;
-  // Prefer freshly checked citations over those received before editing a source.
-  const ids = new Set(data.messages.map(row => row.id));
-  const messages = [...data.messages, ...sent.filter(row => !ids.has(row.id))].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  if (!data) return <><div hidden={!active}>{pending}</div>{children}</>;
+  const messages = data.messages;
   const turns = messages.filter(row => row.threadId === threadId);
   const digest = data.reviews.find(row => row.kind === 'day' && row.suggestions?.length);
 
@@ -135,13 +149,15 @@ export function Copilot({ active, revision, onDirty, profileLink }) {
     if (!question || busy || !data.enabled) return;
     setInput(question);
     write('/api/copilot/ask', { question, ...(threadId ? { threadId } : {}) }, ({ message }) => {
-      setSent(rows => [...rows.filter(row => row.id !== message.id), message]);
+      update(old => ({ ...old, messages: [...old.messages.filter(row => row.id !== message.id), message].slice(-60) }));
       setThreadId(message.threadId);
       setInput('');
+    }).then(failure => {
+      if (failure?.status === 404 && threadId) { setThreadId(null); retry(); }
     });
   }
 
-  return <section className="assistant" aria-labelledby="assistant-heading">
+  return <><section className="assistant" aria-labelledby="assistant-heading">
     <header className="page-heading">
       <h1 id="assistant-heading">助理</h1>
       <div className="actions">
@@ -194,8 +210,10 @@ export function Copilot({ active, revision, onDirty, profileLink }) {
       <Suggestions items={digest.suggestions} />
       <Citations sources={digest.sources} />
     </section>}
-    <Overview data={data} />
     {history && <Threads messages={messages} close={() => setHistory(false)}
       select={id => { setHistory(false); setThreadId(id); }} />}
-  </section>;
+  </section>
+    {children}
+    <Overview {...{ data, section, setSection }} />
+  </>;
 }

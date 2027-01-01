@@ -5,8 +5,8 @@ import { Arrow, Icon, ReadState } from './shared.jsx';
 
 const PAGE_CACHE_LIMIT = 6;
 
-export const Memory = memo(function Memory({ active, revision, actions }) {
-  const [section, setSection] = useState('pinned');
+export const Memory = memo(function Memory({ active, revision, actions, section, navigate, pageUrl }) {
+  const pinned = section === 'pinned';
   const [input, setInput] = useState('');
   const [composing, setComposing] = useState(false);
   const [query, setQuery] = useState('');
@@ -19,10 +19,9 @@ export const Memory = memo(function Memory({ active, revision, actions }) {
   const [attempt, setAttempt] = useState(0);
   const search = useRef();
   const scope = JSON.stringify([revision, query]);
-  const stacks = pagination?.scope === scope ? pagination.stacks : {};
-  const pageStack = stacks[section] || [null];
+  const pageStack = pagination?.scope === scope ? pagination.stack : [null];
   const before = pageStack[pageStack.length - 1];
-  const key = JSON.stringify([section, before]);
+  const key = before;
   const current = cache?.scope === scope ? cache.pages.get(key) : null;
   const error = failure?.scope === scope && failure.key === key ? failure.error : null;
   const loading = !current && !error;
@@ -62,20 +61,26 @@ export const Memory = memo(function Memory({ active, revision, actions }) {
     return () => controller.abort();
   }, [active, attempt, before, current, key, query, section, scope, setCache]);
 
+  if (!active) return null;
+
   function changePage(next) {
-    setPagination({ scope, stacks: { ...stacks, [section]: next } });
-    window.scrollTo(0, 0);
+    setPagination({ scope, stack: next });
+    document.getElementById('memory-heading')?.scrollIntoView({ block: 'start' });
   }
 
-  return <section aria-labelledby="memory-heading">
+  return <section aria-labelledby="memory-heading" className={pinned ? 'assistant-pins' : 'all-memories'}>
     <header className="page-heading">
-      <h1 id="memory-heading">回忆</h1>
-      <div className="segments" role="group" aria-label="回忆视图">
-        <button type="button" aria-pressed={section === 'pinned'} onClick={() => setSection('pinned')}>置顶</button>
-        <button type="button" aria-pressed={section === 'all'} onClick={() => setSection('all')}>全部</button>
-      </div>
+      {pinned ? <>
+        <h2 id="memory-heading"><Icon name="pin" />置顶记忆</h2>
+        <button type="button" className="text-button" onClick={event => navigate(event, 'memory')}>
+          查看全部记忆<Icon name="right" />
+        </button>
+      </> : <>
+        <h1 id="memory-heading">全部记忆</h1>
+        <a href={pageUrl('assistant')} onClick={event => navigate(event, 'assistant')}><Icon name="left" />返回助理</a>
+      </>}
     </header>
-    <form role="search" className="search" onSubmit={event => {
+    <form role="search" hidden={pinned && !input && !current?.documents.length} className="search" onSubmit={event => {
       event.preventDefault();
       if (!composing) {
         setQuery(input.trim());
@@ -84,7 +89,7 @@ export const Memory = memo(function Memory({ active, revision, actions }) {
     }}>
       <div className="search-field">
         <Icon name="search" />
-        <input type="search" ref={search} aria-label="搜索记忆" placeholder="搜索正文、附件和整理结果" maxLength={200}
+        <input type="search" ref={search} aria-label="搜索记忆" placeholder={pinned ? '搜索置顶记忆' : '搜索正文、附件和整理结果'} maxLength={200}
           value={input} onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
           onChange={event => setInput(event.target.value)} />
       </div>

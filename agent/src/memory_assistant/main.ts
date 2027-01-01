@@ -14,7 +14,7 @@ export const buildAgent = app.entrypoint(() => {
     model: process.env.MEMORY_MODEL?.trim() || 'gpt-6.2-sol', apiKey, useResponsesApi: true,
     reasoning: { effort: 'low' }, modelKwargs: { store: false }, maxRetries: 1,
   }));
-  return buildGraph(model, app.getTools(), app.checkpointer() ?? undefined, () => app.finishSession());
+  return buildGraph(model, app.getTools(), undefined, () => app.finishSession());
 });
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) await app.run();

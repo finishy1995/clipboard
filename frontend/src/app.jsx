@@ -18,14 +18,13 @@ import './style.css';
 import './insights.css';
 import './copilot.css';
 
-const PAGES = [['memory', '回忆'], ['record', '记录'], ['assistant', '助理'],
-  ['target', '目标'], ['review', '回顾'], ['settings', '设置']];
+const PAGES = [['assistant', '助理'], ['record', '记录'], ['target', '目标'], ['settings', '设置']];
 const personal = page => page === 'profile' || page === 'events';
 const taskFor = page => TASKS.find(task => page === 'settings-' + task.key);
 
 function currentPage() {
   const page = new URL(location.href).searchParams.get('page');
-  return PAGES.some(([key]) => key === page) || taskFor(page) || personal(page) ? page : 'record';
+  return PAGES.some(([key]) => key === page) || taskFor(page) || personal(page) || ['memory', 'review'].includes(page) ? page : 'record';
 }
 
 function pageUrl(page) {
@@ -40,6 +39,7 @@ function App() {
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [settingsRevision, setSettingsRevision] = useState(0);
   const task = taskFor(page);
+  const tab = task || personal(page) || page === 'review' ? 'settings' : page === 'memory' ? 'assistant' : page;
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState(null);
   const [image, setImage] = useState(null);
@@ -64,7 +64,7 @@ function App() {
   });
   const [formOpen, setFormOpen] = useState(false);
   const formGuard = useRef(null);
-  const workspace = useMemo(() => ({ notify, setImage, setFormOpen, formGuard }), [notify]);
+  const workspace = useMemo(() => ({ notify, setImage, setFormOpen, formGuard, changed }), [notify, changed]);
   const [recent, setRecent] = useState(null);
   const [draft] = useState(() => createComposerDraft(notify, doc => {
     setRecent(doc.manualProcessing === 'recommend' ? doc : null);
@@ -139,7 +139,7 @@ function App() {
         </a>
         <nav className="site-nav" aria-label="主导航">
           {PAGES.map(([key, label]) => <a key={key} href={pageUrl(key)}
-            aria-current={(task || personal(page) ? 'settings' : page) === key ? 'page' : undefined} onClick={event => navigate(event, key)}>
+            aria-current={tab === key ? 'page' : undefined} onClick={event => navigate(event, key)}>
             <Icon name={key} /><span>{label}</span></a>)}
         </nav>
         <div className="site-tools">
@@ -154,19 +154,22 @@ function App() {
       </div>
     </header>
     <main>
-      <div hidden={page !== 'memory'}><Memory active={page === 'memory'} revision={revision} actions={actions} /></div>
       <div hidden={page !== 'record'}>
         <Composer active={page === 'record'} draft={draft} onCamera={setCamera} />
         {recent && <RecentRecommendation key={recent.versionId} doc={recent}
           active={!reviewing} open={actions.recommendations} onReady={() => { changed(); goalWeeks.refresh(); }} />}
         <Questions active={page === 'record'} onDirty={setQuestionDirty} revision={revision} />
       </div>
-      <div hidden={page !== 'assistant'}>
+      <div hidden={tab !== 'assistant'}>
         <Copilot active={page === 'assistant'} revision={revision} onDirty={setAssistantDirty}
-          profileLink={{ href: pageUrl('profile'), onClick: event => navigate(event, 'profile') }} />
+          profileLink={{ href: pageUrl('profile'), onClick: event => navigate(event, 'profile') }}>
+          <Memory active={page === 'assistant'} section="pinned" {...{ revision, actions, navigate, pageUrl }} />
+          <Memory active={page === 'memory'} section="all" {...{ revision, actions, navigate, pageUrl }} />
+        </Copilot>
       </div>
       <div hidden={page !== 'target'}><Goals active={page === 'target'} goalWeeks={goalWeeks} actions={actions} /></div>
-      {page === 'review' && <Review revision={revision} changed={changed} />}
+      {page === 'review' && <Review revision={revision} changed={changed}
+        back={{ href: pageUrl('settings'), onClick: event => navigate(event, 'settings') }} />}
       {personal(page) && <Learning key={page} page={page} revision={revision} changed={changed}
         chatLink={{ href: pageUrl('assistant'), onClick: event => navigate(event, 'assistant') }}
         refreshGoals={goalWeeks.refresh} back={{ href: pageUrl('settings'), onClick: event => navigate(event, 'settings') }} />}

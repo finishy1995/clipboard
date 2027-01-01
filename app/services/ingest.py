@@ -257,6 +257,13 @@ class IngestService:
                                   {'$set': {'status': 'superseded'}})
         base = self.documents.find_one({'_id': doc['previousVersionId']}, {'pinnedAt': 1})
         pinned = base.get('pinnedAt') if base is not None else doc.get('pinnedAt')
+        # Only the sidecar is copied. This also works for edits without a worker and restores.
+        labels = self.documents.database.assistant_labels
+        manual = labels.find_one({'rootId': doc['rootId'], 'manual': True}, sort=[('updatedAt', -1)])
+        if manual:
+            labels.update_one({'_id': doc['_id']}, {'$setOnInsert': {
+                k: manual[k] for k in ('rootId', 'project', 'projects', 'manual', 'updatedAt') if k in manual}},
+                upsert=True)
         activated = self.documents.update_one({'_id': doc['_id'], 'status': 'pending'},
                                               {'$set': {'status': 'active', 'pinnedAt': pinned}})
         if activated.modified_count:
