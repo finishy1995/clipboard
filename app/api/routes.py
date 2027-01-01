@@ -363,6 +363,29 @@ def feedback_response(body: dict) -> JSONResponse:
     return JSONResponse(body, headers={'Cache-Control': 'no-store'})
 
 
+@owner_router.get('/copilot', summary='助理近期对话、行动事项及日周整理')
+def copilot(request: Request):
+    return feedback_response(request.app.state.copilot.overview())
+
+
+@owner_router.post('/copilot/ask', summary='结合笔记、日程和项目提问')
+async def ask_copilot(request: Request):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.copilot.ask, await read_json(request), request.headers.get('idempotency-key')))
+
+
+@owner_router.post('/copilot/projects', summary='校正当前笔记的项目归属')
+async def classify_note(request: Request):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.copilot.state.classify, await read_json(request)))
+
+
+@owner_router.post('/copilot/tasks/{task_id}', summary='修改助理事项状态')
+async def update_copilot_task(task_id: str, request: Request):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.copilot.state.set_status, task_id, await read_json(request)))
+
+
 @router.get('/questions', summary='读取待回答的问题')
 def pending_questions(request: Request, before: str | None = None):
     return feedback_response(request.app.state.feedback.pending(before))
@@ -372,6 +395,8 @@ def pending_questions(request: Request, before: str | None = None):
 async def respond_to_question(question_id: str, request: Request):
     payload = await read_json(request)
     question = await run_in_threadpool(request.app.state.feedback.respond, question_id, payload)
+    if question['status'] == 'answered':
+        request.app.state.recommendations.notify('answer:' + question_id)
     return feedback_response({'question': question})
 
 

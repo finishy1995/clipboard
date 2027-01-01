@@ -1,8 +1,8 @@
-"""Durable, version-scoped recommendations. Only accept() may request a new version."""
+"""Assistant worker. Durable note, answer, memory and period jobs. Only accept() may request a new version."""
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import date, datetime, time, timedelta
 from itertools import batched
 from queue import Empty, Full, Queue
 from threading import Event, Thread
@@ -13,14 +13,21 @@ from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from ..config import Settings
-from ..core import new_id, require, utcnow
+from ..core import ApiError, new_id, require, text_field, text_terms, utcnow
 from ..filestore import FileStore
 from .ingest import IngestService
-from .memory_providers import AtlasMemory, Mem0, RemoteError, recall_context
-from .recommendation_model import RecommendationModel, image_inputs
+from .assistant_state import checked_updates
+from .copilot import Copilot
+from .evidence import identity
+from .memory_providers import RemoteError
+from .recommendation_model import image_inputs
+from .status import StatusService
+from .target_time import parse_target_time
 
 ACTIVE = {'status': 'active', 'source.kind': 'manual', 'source.channel': 'web',
           'manualProcessing': {'$in': ['recommend', 'remember']}}
+NIGHTLY = {'status': 'active', 'source.kind': {'$in': ['manual', 'api']},
+           'manualProcessing': {'$exists': False}}
 RETRIES = (10, 60, 300)
 LEASE = timedelta(minutes=6)
 STALE = '记忆已更新，请刷新后查看当前版本'
@@ -31,12 +38,12 @@ class LostLease(Exception):
 
 
 class Recommendations:
-    def __init__(self, db: Database, store: FileStore, settings: Settings):
+    def __init__(self, db: Database, store: FileStore, settings: Settings, copilot: Copilot,
+                 status: StatusService):
         self.db, self.store, self.settings = db, store, settings
         self.jobs = db.document_recommendations
-        self.model = RecommendationModel(settings.openai_api_key, settings.max_content_bytes)
-        self.aae = AtlasMemory(settings)
-        self.mem0 = Mem0(settings)
+        self.copilot, self.status = copilot, status
+        self.model, self.aae = copilot.model, copilot.aae
         self.stop = Event()
         self.inbox: Queue[str] = Queue(maxsize=256)
         self.threads: list[Thread] = []
@@ -62,12 +69,10 @@ class Recommendations:
             self.notify('')
         for thread in self.threads:
             thread.join(timeout=1)
-        if not any(thread.is_alive() for thread in self.threads):
-            self.mem0.close()
 
-    def _enqueue(self, version_id: str) -> None:
+    def _enqueue(self, version_id: str, kind: str = 'note', key: str = '') -> None:
         self.jobs.update_one({'_id': version_id}, {'$setOnInsert': {
-            'state': 'queued', 'attempts': 0, 'dueAt': utcnow()}}, upsert=True)
+            'kind': kind, 'key': key, 'state': 'queued', 'attempts': 0, 'dueAt': utcnow()}}, upsert=True)
 
     def reconcile(self) -> None:
         # Scan only opted-in current versions. Avoid loading any source text or old results.
@@ -80,22 +85,65 @@ class Recommendations:
                         return
                     if version_id not in saved:
                         self._enqueue(version_id)
+        # The external nightly runner stands down when this worker is enabled. Retain
+        # per-version search and goal indexing for API notes and restored versions.
+        for job in self.jobs.find({'kind': 'day', 'indexesQueued': {'$ne': True}}, {'key': 1}):
+            self._index_period(date.fromisoformat(job['key']))
+            self.jobs.update_one({'_id': job['_id']}, {'$set': {'indexesQueued': True}})
+
+    def _index_period(self, day: date) -> None:
+        start = datetime.combine(day, time.min, self.copilot.zone)
+        bounds = {'$gte': start, '$lt': start + timedelta(days=1)}
+        query = NIGHTLY | {'$or': [{'revisedAt': bounds}, {'createdAt': bounds}]}
+        for rows in batched(self.db.documents.find(query, {'_id': 1}), 256):
+            ids = [doc['_id'] for doc in rows]
+            by_id = {'_id': {'$in': ids}}
+            indexed = {r['_id'] for r in self.db.document_analysis.find(by_id, {'_id': 1})}
+            dated = {r['_id'] for r in self.db.document_target_times.find(by_id, {'_id': 1})}
+            for vid in ids:
+                if vid not in indexed or vid not in dated:
+                    self._enqueue('index:' + vid, 'index', vid)
+
+    def schedule(self) -> None:
+        unanswered = {'status': 'answered', 'processedAt': {'$exists': False}}
+        for row in self.db.assistant_questions.find(unanswered, {'_id': 1}):
+            self._enqueue('answer:' + row['_id'], 'answer', row['_id'])
+        local = utcnow().astimezone(self.copilot.zone)
+        config = self.db.task_settings.find_one({'_id': 'analysis'}) or {}
+        if local.strftime('%H:%M') < config.get('schedule', '02:30'):
+            return
+        yesterday = local.date() - timedelta(days=1)
+        previous = self.jobs.find_one({'kind': 'day'}, {'key': 1}, sort=[('key', -1)])
+        start = date.fromisoformat(previous['key']) if previous else yesterday
+        # Include the latest date again to repair a crash between day and week job creation.
+        for offset in range(min((yesterday - start).days + 1, 8)):
+            day = start + timedelta(days=offset)
+            self._enqueue('day:' + day.isoformat(), 'day', day.isoformat())
+            if day.weekday() == 6:
+                monday = (day - timedelta(days=6)).isoformat()
+                self._enqueue('week:' + monday, 'week', monday)
 
     def _loop(self, repair: bool) -> None:
-        next_repair = 0.0
+        next_repair = next_schedule = 0.0
         busy = repair
         while not self.stop.is_set():
             try:
+                if repair and monotonic() >= next_schedule:
+                    self.schedule()
+                    next_schedule = monotonic() + 30
                 if repair and monotonic() >= next_repair:
                     self.reconcile()
                     next_repair = monotonic() + 300
                 try:
                     version_id = self.inbox.get(timeout=0 if busy else 3)
                     if version_id:
-                        self._enqueue(version_id)
+                        if version_id.startswith('answer:'):
+                            self._enqueue(version_id, 'answer', version_id[7:])
+                        else:
+                            self._enqueue(version_id)
                 except Empty:
                     pass
-                busy = not self.stop.is_set() and self.process_one()
+                busy = not self.stop.is_set() and (self.process_one() or (not repair and self.sync_one()))
             except Exception:
                 # Drivers may include content or credentials in exceptions. Never log them.
                 logging.getLogger(__name__).error('实时整理调度失败，稍后重试')
@@ -111,6 +159,8 @@ class Recommendations:
         if not job:
             return False
         try:
+            if 'startedAt' not in job:
+                self._checkpoint(job, startedAt=now)
             result = self._process(job)
         except LostLease:
             return True
@@ -118,14 +168,21 @@ class Recommendations:
             raise  # Recover by lease expiry after loss of database connectivity.
         except Exception as exc:
             known = isinstance(exc, RemoteError)
-            message = str(exc) if known else '本地记忆或图片处理失败'
+            message = str(exc) if known else '整理结果校验或图片处理失败'
             result = {'state': 'failed', 'message': message}
             if (not known or exc.retry) and job['attempts'] <= len(RETRIES):
                 result.update(state='retrying', dueAt=utcnow() + timedelta(seconds=RETRIES[job['attempts'] - 1]))
+            elif job.get('kind', 'note') != 'note':
+                result.update(state='retrying', dueAt=utcnow() + timedelta(hours=1))
+            if isinstance(exc, ApiError) and exc.status == 409 and job.get('kind') in ('note', 'index'):
+                result = {'state': 'stale'}
         if not self.stop.is_set():
+            if job.get('kind') in ('day', 'week'):
+                self.status.record_analysis_run(result['state'] in ('completed', 'empty'),
+                                                f"copilot:{job['_id']}:{job['attempts']}")
             unset = {'lease': ''}
             if 'dueAt' not in result:
-                unset.update(dueAt='', context='')
+                unset.update(dueAt='', context='', plan='')
             self.jobs.update_one({'_id': job['_id'], 'lease': job['lease']},
                                  {'$set': result | {'updatedAt': utcnow()}, '$unset': unset})
         return True
@@ -140,42 +197,154 @@ class Recommendations:
         job.update(fields)
 
     def _process(self, job: dict) -> dict:
-        current = ACTIVE | {'_id': job['_id']}
+        kind = job.get('kind', 'note')
+        if kind in ('note', 'index'):
+            return self._note(job)
+        if kind == 'answer':
+            return self._answer(job)
+        return self._review(job)
+
+    def _note(self, job: dict) -> dict:
+        indexing = job.get('kind') == 'index'
+        current = NIGHTLY | {'_id': job['key']} if indexing else ACTIVE | {'_id': job['_id']}
         doc = self.db.documents.find_one(current)
         if not doc:
             return {'state': 'stale'}
-        recommending = doc['manualProcessing'] == 'recommend'
-        if recommending and 'imageText' not in job:
-            images, skipped = image_inputs(self.db, self.store, doc)
-            description = self.model.describe(images) if images else ''
-            self._checkpoint(job, imageText=description, skippedImages=skipped)
-        text, image_text = doc.get('content', ''), job.get('imageText', '')
-        source = '\n'.join(filter(None, (text.strip(), '图片识别\n' + image_text if image_text else '')))
-        if not source:
+        recommending = doc.get('manualProcessing') == 'recommend'
+        if 'images' not in job:
+            previous = self.jobs.find_one({'_id': doc.get('previousVersionId')}, {'images': 1, 'skippedImages': 1})
+            if previous and 'images' in previous:
+                # Versions inherit the exact same immutable attachments.
+                self._checkpoint(job, images=previous['images'], skippedImages=previous['skippedImages'])
+            else:
+                parts, skipped = image_inputs(self.db, self.store, doc)
+                images = []
+                for file_id, part in parts:
+                    self._checkpoint(job)
+                    description = self.model.describe([part])
+                    images.append({'fileId': file_id, 'ocrText': description[:30000], 'description': ''})
+                self._checkpoint(job, images=images, skippedImages=skipped)
+        text = doc.get('content', '')
+        image_text = '\n'.join(im['ocrText'] for im in job['images'])[:60000]
+        if not text.strip() and not image_text:
             return {'state': 'skipped', 'message': '没有可整理的文字或可识别的图片'}
-        if recommending and 'context' not in job:
-            query = source
-            if len(source) > 1800 and text.strip() and image_text:
-                query = text.strip()[:1000] + '\n' + image_text[:799]
-            context = recall_context(self.db, self.aae, self.mem0, doc, query)
-            self._checkpoint(job, context=context, recallCount=len(context))
+        if 'plan' not in job:
+            context = []
+            if not indexing:
+                query = '\n'.join([text[:1800], image_text[:1000]]).strip()
+                context, _ = self.copilot.recall(query, doc['rootId'])
+            note = {'id': doc['_id'], 'text': text, 'imageText': image_text,
+                    'capturedAt': doc['capturedAt'].astimezone(self.copilot.zone).isoformat()}
+            manual = self.db.assistant_labels.find_one({'rootId': doc['rootId'], 'manual': True},
+                                                       sort=[('updatedAt', -1)])
+            if manual:
+                note['project'] = manual['project']
+                context.insert(0, '用户明确指定的项目归属：' + (manual['project'] or '无项目'))
+            packet = self.copilot.packet('note', [note], context) | {'recommend': recommending}
+            self._checkpoint(job, recallCount=len(context))
+            output = self.copilot.run(packet)
+            plan = checked_updates(output, packet)
+            plan['recommendations'] = self.model.candidates(text, output) if recommending else []
+            plan['targetTime'] = parse_target_time(output['targetTime'])
+            meta = output['analysis']
+            plan['analysis'] = {'tags': text_terms(meta['tags'], '标签'), 'aliases': text_terms(meta['aliases'], '别名'),
+                                'description': text_field(meta['description'], '描述', 2000)}
+            self._checkpoint(job, plan=plan)
         if not self.db.documents.find_one(current, {'_id': 1}):
             return {'state': 'stale'}
-        # Recall before writing. Each provider can resume independently after a partial failure.
-        if not job.get('aaeSaved'):
-            self.aae.add(doc, source)
-            self._checkpoint(job, aaeSaved=True)
-        if not job.get('mem0Saved'):
-            self.mem0.add(doc, source)
-            self._checkpoint(job, mem0Saved=True)
+        plan = job['plan']
+        analysis = self.copilot.state.feedback.analysis
+        analysis.index_once(doc['rootId'], doc['_id'], plan['analysis'], job['images'])
+        analysis.put_target_time(doc['rootId'], {'versionId': doc['_id'], 'targetTime': plan['targetTime'],
+                                                 'onlyIfPending': True})
+        if indexing:
+            return {'state': 'completed'}
+        self.copilot.state.apply(plan, 'note', job['startedAt'])
+        if manual := self.db.assistant_labels.find_one({'rootId': doc['rootId'], 'manual': True},
+                                                      sort=[('updatedAt', -1)]):
+            self.db.assistant_labels.update_one({'_id': doc['_id']}, {'$setOnInsert': {
+                'project': manual['project'], 'rootId': doc['rootId'], 'manual': True, 'updatedAt': manual['updatedAt']}},
+                upsert=True)
+        result = {'documentId': doc['rootId'], 'syncDueAt': utcnow()}
         if not recommending:
-            return {'state': 'remembered'}
-        items = self.model.recommend(text, image_text, job['context'])
-        if not self.db.documents.find_one(current, {'_id': 1}):
+            return result | {'state': 'pending_sync', 'message': '已整理，等待同步长期记忆。'}
+        if not plan['recommendations']:
+            return result | {'state': 'unchanged', 'message': '已整理，原文可以保留。'}
+        return result | {'state': 'ready', 'recommendations': plan['recommendations']}
+
+    def _answer(self, job: dict) -> dict:
+        feedback = self.copilot.state.feedback
+        row = feedback.questions.find_one({'_id': job['key'], 'status': 'answered'})
+        if not row:
             return {'state': 'stale'}
-        if not items:
-            return {'state': 'unchanged', 'message': '暂时没有比原文更合适的整理方式'}
-        return {'state': 'ready', 'documentId': doc['rootId'], 'recommendations': items}
+        if 'plan' not in job and 'processedAt' not in row:
+            packet = self.copilot.answer(row)
+            output = self.copilot.run(packet)
+            plan = checked_updates(output, packet)
+            # Only an unambiguous single current source can receive a search correction.
+            meta = output.get('analysis') if len(packet['notes']) == 1 and len(row.get('sourceIds', [])) <= 1 else None
+            plan['analysis'] = feedback._result({'analysis': meta, 'observations': []})['analysis']
+            self._checkpoint(job, plan=plan)
+        if 'plan' in job:
+            self.copilot.state.apply(job['plan'], 'answer', job['startedAt'])
+            feedback.process(job['key'], job['plan'])
+        return {'state': 'completed', 'syncDueAt': utcnow()}
+
+    def _review(self, job: dict) -> dict:
+        kind, period = job['kind'], job['key']
+        if 'plan' not in job:
+            packet = self.copilot.period(kind, date.fromisoformat(period))
+            if not any(packet[field] for field in ('notes', 'schedule', 'tasks', 'pending', 'context')):
+                return {'state': 'empty'}
+            plan = checked_updates(self.copilot.run(packet), packet)
+            self._checkpoint(job, plan=plan)
+        plan = job['plan']
+        self.copilot.state.apply(plan, kind, job['startedAt'])
+        fields = {k: plan[k] for k in ('summary', 'suggestions', 'sourceIds')}
+        self.db.assistant_reviews.update_one({'kind': kind, 'date': period}, {'$setOnInsert': fields}, upsert=True)
+        return {'state': 'completed'}
+
+    def sync_one(self) -> bool:
+        """An independent outbox. A failed memory write must never re-run a model or hide its results."""
+        if monotonic() < self.copilot.memory_backoff:
+            return False
+        lease = new_id('sync')
+        now = utcnow()
+        row = self.jobs.find_one_and_update(
+            {'syncDueAt': {'$lte': now}}, {'$set': {'syncLease': lease, 'syncDueAt': now + LEASE}},
+            sort=[('syncDueAt', 1)], return_document=ReturnDocument.AFTER)
+        if not row:
+            return False
+        key = {'_id': row['_id'], 'syncLease': lease}
+        saved = False
+        try:
+            if row.get('kind') == 'answer':
+                answer = self.db.assistant_questions.find_one({'_id': row['key'], 'status': 'answered'})
+                if answer:
+                    reply = ' · '.join(filter(None, (answer['answer'].get('option'), answer['answer'].get('text'))))
+                    text = '问题：' + answer['question'] + '\n我的回答：' + reply
+                    self.aae.remember(row['key'], row['_id'], text, {'question_id': row['key']})
+                    saved = True
+            else:
+                doc = self.db.documents.find_one(ACTIVE | {'_id': row['_id']})
+                if doc:
+                    ocr = '\n'.join(im['ocrText'] for im in row.get('images', []))[:60000]
+                    text = '\n'.join(filter(None, (doc['content'].strip(), '图片识别\n' + ocr if ocr else '')))
+                    self.aae.remember(doc['_id'], doc['_id'], text, {
+                        'document_id': doc['rootId'], 'version_id': doc['_id'], 'version': doc['version']})
+                    saved = True
+        except RemoteError:
+            self.copilot.memory_backoff = monotonic() + 180
+            self.jobs.update_one(key, {'$set': {'syncError': True, 'syncDueAt': now + timedelta(minutes=3)},
+                                       '$unset': {'syncLease': ''}})
+            return True
+        fields = {'aaeSaved': saved}
+        if saved:
+            fields['sourceHash'] = identity(text)
+        if row['state'] == 'pending_sync':
+            fields.update(state='remembered' if saved else 'stale', message='记忆已同步。' if saved else STALE)
+        self.jobs.update_one(key, {'$set': fields, '$unset': {'syncDueAt': '', 'syncLease': '', 'syncError': ''}})
+        return True
 
     def _current(self, doc_id: str) -> dict:
         doc = self.db.documents.find_one({'rootId': doc_id, 'status': 'active'}, {'manualProcessing': 1})

@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["answer", "sourceIds", "searches"],
+  "properties": {
+    "answer": {"type": "string"},
+    "sourceIds": {"type": "array", "items": {"type": "string"}},
+    "searches": {"type": "array", "maxItems": 3, "items": {"type": "string"}}
+  }
+}

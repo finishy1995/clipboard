@@ -303,10 +303,11 @@ def process_answer(api, row, resolve_codex, profile):
     path = ANSWERS + '/' + quote(row['id'], safe='') + '/result'
     result = {}
     if not row['staged']:
-        doc_path = document_path({'id': row['documentId']})
-        current = api.request(doc_path)['document']
         context = {'question': row['question'], 'answer': row['answer'], 'profile': profile}
-        can_update = current['versionId'] == row['versionId']
+        single = row.get('documentId') and len(row.get('sourceIds', [])) <= 1
+        doc_path = document_path({'id': row['documentId']}) if single else None
+        current = api.request(doc_path)['document'] if doc_path else None
+        can_update = current is not None and current['versionId'] == row['versionId']
         if can_update:
             state = api.request(doc_path + '/analysis')
             existing = state['analysis']

@@ -40,7 +40,7 @@ def test_question_answer_permissions_and_private_learning(secured, db):
     assert put_analysis(secured, doc, images=images).status_code == 200
 
     question = ask(secured, doc)
-    assert ask(secured, doc, '新措辞') == question
+    assert ask(secured, doc, '这个数字是什么意思?') == question
     assert secured.get(QUESTIONS).json() == {'questions': [question], 'nextCursor': None}
     assert secured.get(QUESTIONS, headers=ASSISTANT).status_code == 403
     assert secured.get(ANSWERS).status_code == secured.get(PROFILE).status_code == 403
@@ -104,6 +104,17 @@ def test_answer_on_old_version_can_teach_without_rewriting_current_version(secur
     assert apply(secured, question, RESULT).json()['analysisApplied'] is False
     assert db.document_analysis.count_documents({}) == 0
     assert secured.get(PROFILE, headers=ASSISTANT).json()['evidence'][0]['observations'] == [OBSERVATION]
+
+
+@pytest.mark.parametrize('shared', [False, True])
+def test_global_or_shared_answer_cannot_apply_search_fields_to_one_note(secured, db, shared):
+    ids = [create(secured, s)['versionId'] for s in ('甲', '乙')] if shared else []
+    question = secured.post(CREATE, headers=ASSISTANT, json={
+        'question': '这里通常指什么？', 'sourceIds': ids}).json()['question']
+    assert respond(secured, question, action='answer', text='房间号').is_success
+    assert secured.get(ANSWERS, headers=ASSISTANT).json()['answers'][0]['sourceIds'] == ids
+    assert not apply(secured, question, RESULT).json()['analysisApplied']
+    assert db.document_analysis.count_documents({}) == 0
 
 
 def test_answer_replays_staged_plan_after_database_error(secured, monkeypatch):

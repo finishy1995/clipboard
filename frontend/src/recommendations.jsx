@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, documentPath } from './api.js';
 import { DocumentContent, Icon, Modal, ReadState, useWorkspace } from './shared.jsx';
 
 const labels = { note: '精简笔记', idea: '新点子', spec: '产品需求', code: '开发提示词', checklist: '行动清单', excerpt: '图文摘录' };
-const pending = { queued: '等待整理', running: '正在整理…', retrying: '稍后自动重试' };
+const pending = { queued: '等待整理', running: '正在整理…', retrying: '稍后自动重试', pending_sync: '已整理，等待同步长期记忆' };
 const path = doc => documentPath(doc.id) + '/recommendations';
 
 function useResult(doc, active) {
@@ -26,7 +26,8 @@ function useResult(doc, active) {
         }
         setResult(data);
         setError(null);
-        if (pending[data.state]) timer = setTimeout(load, data.state === 'retrying' ? 5000 : 2000);
+        if (pending[data.state]) timer = setTimeout(load, data.state === 'pending_sync' ? 10000 :
+          data.state === 'retrying' ? 5000 : 2000);
       } catch (error) {
         if (!signal.aborted) setError(error);
       }
@@ -45,9 +46,16 @@ function useResult(doc, active) {
   return { result, error, reload: () => { setError(null); setRevision(value => value + 1); } };
 }
 
-export function RecentRecommendation({ doc, active, open }) {
+export function RecentRecommendation({ doc, active, open, onReady }) {
   const { result, error } = useResult(doc, active);
   const state = result?.state;
+  const refreshed = useRef(false);
+  useEffect(() => {
+    if (!refreshed.current && ['ready', 'unchanged'].includes(state)) {
+      refreshed.current = true;
+      onReady();
+    }
+  }, [state, onReady]);
   if (['stale', 'disabled', 'remembered'].includes(state)) return null;
   const label = error ? '查看整理状态' : state === 'ready' ? `查看 ${result.recommendations.length} 份推荐`
     : pending[state] || result?.message || '正在整理…';
@@ -120,7 +128,7 @@ export function RecommendationDialog({ doc, close, changed }) {
         </div>
       </> : <>
         <p role="status">{syncing && ['running', 'queued'].includes(result.state) ? '正在同步已确认的版本…'
-          : pending[result.state] || result.message || (result.state === 'remembered' ? '已同步到两处记忆库。' : '暂无推荐')}</p>
+          : pending[result.state] || result.message || (result.state === 'remembered' ? '记忆已同步。' : '暂无推荐')}</p>
         {result.state === 'failed' && <div className="actions end">
           <button type="button" disabled={busy} onClick={() => submit(false)}>重试</button>
         </div>}

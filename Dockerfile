@@ -20,6 +20,7 @@ RUN addgroup -S app \
 WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
+COPY --chown=app:app agent/prompts/ /app/agent/prompts/
 COPY --chown=app:app app/ /app/app/
 COPY --chown=app:app scripts/ /app/scripts/
 COPY --chown=app:app static/ /app/static/

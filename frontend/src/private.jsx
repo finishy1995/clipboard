@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, documentPath } from './api.js';
-import { formatTime, randomKey } from './format.js';
+import { formatShortTime, formatTime, randomKey } from './format.js';
 import { DocumentContent, Modal, ReadState, useWorkspace } from './shared.jsx';
 
 // Private views live only in memory and discard responses for stale queries.
@@ -97,6 +97,20 @@ export function Source({ item, label = '查看原文' }) {
     <button type="button" className="text-button" onClick={() => setOpen(true)}>{label}</button>
     {open && <Original id={item.documentId} version={item.versionId} close={() => setOpen(false)} />}
   </>;
+}
+
+export function Citations({ sources }) {
+  if (!sources?.length) return null;
+  return <details className="citations">
+    <summary>查看 {sources.length} 条来源</summary>
+    {sources.map((item, i) => <div className="citation" key={item.versionId}>
+      <div className="section-header">
+        <small>{i + 1} · {item.capturedAt ? formatShortTime(item.capturedAt) : '记录'}</small>
+        <Source item={item} />
+      </div>
+      {item.excerpt && <p>{item.excerpt}</p>}
+    </div>)}
+  </details>;
 }
 
 export function Pages({ next, stack, change }) {

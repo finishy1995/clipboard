@@ -23,3 +23,6 @@ tests
 skills
 frontend/node_modules
 static/dist
+agent/node_modules
+agent/dist
+.deploy-backups

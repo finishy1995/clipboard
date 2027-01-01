@@ -189,6 +189,8 @@ class ReviewService:
     def _matches(self, project: dict, before: str | None) -> tuple[list[dict], str | None]:
         words = project['keywords']
         public_aliases = published_aliases(self.db, words)
+        for label in self.db.assistant_labels.find({'project': project['name']}, {'_id': 1}):
+            public_aliases[label['_id']] = [project['name']]
         pattern = {'$regex': '|'.join(re.escape(w) for w in words), '$options': 'i'}
         active = {'status': 'active'}
         if before:

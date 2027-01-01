@@ -73,6 +73,9 @@ class DocumentService:
     def public(self, docs: list[dict]) -> list[dict]:
         ids = list(dict.fromkeys(fid for d in docs for fid in d.get('fileIds', [])))
         files = {f['_id']: f for f in self.files.find({'_id': {'$in': ids}}, FILE_FIELDS)} if ids else {}
+        versions = [d['_id'] for d in docs if d.get('status', 'active') == 'active']
+        labels = {item['_id']: item['project'] for item in self.documents.database.assistant_labels.find(
+            {'_id': {'$in': versions}}, {'project': 1})} if versions and self.settings.api_token_hashes else {}
         zone = ZoneInfo(self.settings.timezone)
         result = []
         for d in docs:
@@ -95,6 +98,8 @@ class DocumentService:
                 result[-1]['searchMatches'] = d['searchMatches']
             if d.get('manualProcessing') and d.get('status', 'active') == 'active':
                 result[-1]['manualProcessing'] = d['manualProcessing']
+            if d.get('status', 'active') == 'active' and (d['_id'] in labels or self.settings.recommendations_configured):
+                result[-1]['project'] = labels.get(d['_id'], '')
         return result
 
     def _active(self, doc_id: str) -> dict:
@@ -129,6 +134,9 @@ class DocumentService:
         words = list(dict.fromkeys(query.split()))
         patterns = {word: {'$regex': re.escape(word), '$options': 'i'} for word in words}
         aliases = published_aliases(self.analysis.database, words)
+        for label in self.analysis.database.assistant_labels.find(
+                {'project': {'$regex': '|'.join(re.escape(w) for w in words), '$options': 'i'}}):
+            aliases.setdefault(label['_id'], []).append(label['project'])
         terms, alias_ids = [], {}
         for word, pattern in patterns.items():
             options = [{field: pattern} for field in SEARCH_FIELDS]

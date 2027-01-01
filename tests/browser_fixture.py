@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import secrets
 import subprocess
 from dataclasses import replace
@@ -65,19 +66,38 @@ def main() -> None:
                         api_token_hashes=hash_token(OWNER), assistant_token_hashes=hash_token(ASSISTANT))
     db = mongomock.MongoClient(tz_aware=True).get_database('browser_smoke')
     if args.recommendations:
-        from app.services.memory_providers import AtlasMemory, Mem0
+        from app.services.memory_providers import AtlasMemory
         from app.services.recommendation_model import RecommendationModel
 
         settings = replace(settings, openai_api_key='fixture', aae_project_id='fixture',
-                           aae_service_account_token='fixture', mem0_dir=root / 'mem0')
-        for provider in (AtlasMemory, Mem0):
-            provider.add = Mock()
-            provider.recall = Mock(return_value=[])
-        RecommendationModel._generate = Mock(return_value={'recommendations': [
-            {'template': 'note', 'content': '周五讨论搜索改进。'},
-            {'template': 'checklist', 'content': '周五\n- 讨论搜索改进'},
-            {'template': 'spec', 'content': '搜索改进\n周五讨论范围。'},
-        ]})
+                           aae_service_account_token='fixture')
+        AtlasMemory.remember = Mock()
+        AtlasMemory.recall = Mock(return_value=[])
+
+        def offline(name, schema, prompt, parts):
+            if name == 'image_description':
+                return {'description': '示例图片'}
+            packet = json.loads(parts[0]['text'])
+            ids = [n['id'] for n in packet['notes'][:1]]
+            if name == 'ask':
+                return {'answer': '周五讨论搜索改进。', 'sourceIds': ids, 'searches': []}
+            output = {'projects': [], 'tasks': [], 'questions': [], 'observations': [], 'resolved': [],
+                      'summary': '整理完毕', 'suggestions': [], 'sourceIds': ids}
+            if name == 'note':
+                output.update(
+                    analysis={'tags': ['搜索'], 'aliases': [], 'description': '讨论搜索改进'}, targetTime=None,
+                    recommendations=[
+                        {'template': 'note', 'content': '周五讨论搜索改进。'},
+                        {'template': 'checklist', 'content': '周五\n- 讨论搜索改进'},
+                        {'template': 'spec', 'content': '搜索改进\n周五讨论范围。'}],
+                    projects=[{'name': '搜索优化', 'summary': '周五讨论', 'sourceIds': ids}],
+                    tasks=[{'id': '', 'title': '准备搜索改进方案', 'project': '搜索优化', 'status': 'open',
+                            'reason': '周五讨论', 'sourceIds': ids}],
+                    questions=[{'question': '要整理搜索场景吗？', 'context': '搜索优化', 'options': ['好', '不用'],
+                                'sourceIds': ids}])
+            return output
+
+        RecommendationModel._generate = Mock(side_effect=offline)
     app = create_app(settings, db, BrowserOss(root / 'mock-objects') if args.oss else None)
     shell_files = {
         '/': ('static/index.html', 'dist/index.html', 'text/html; charset=utf-8'),

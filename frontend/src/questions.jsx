@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, documentPath } from './api.js';
 import { displayContent } from './format.js';
+import { Citations } from './private.jsx';
 import { Arrow, DocumentContent, Icon, ReadState, useWorkspace } from './shared.jsx';
 
 const EMPTY_ANSWER = { option: '', text: '' };
@@ -48,7 +49,7 @@ function QuestionContext({ question, cache }) {
   </div>;
 }
 
-export function Questions({ active, onDirty }) {
+export function Questions({ active, onDirty, revision }) {
   const { notify } = useWorkspace();
   const [questions, setQuestions] = useState([]);
   const [index, setIndex] = useState(0);
@@ -59,6 +60,7 @@ export function Questions({ active, onDirty }) {
   const [error, setError] = useState(null);
   const [sending, setSending] = useState(false);
   const inFlight = useRef(false);
+  const dismissed = useRef(new Set());
   const contextCache = useRef(new Map());
   const heading = useRef();
   const wantsFocus = useRef(false);
@@ -76,7 +78,7 @@ export function Questions({ active, onDirty }) {
     setError(null);
     try {
       const page = await api('/api/questions' + (before ? `?before=${encodeURIComponent(before)}` : ''));
-      setQuestions(list => [...list, ...page.questions]);
+      setQuestions(list => [...list, ...page.questions.filter(q => !dismissed.current.has(q.id))]);
       setCursor(page.nextCursor);
       setLoaded(true);
     } catch (error) {
@@ -88,14 +90,19 @@ export function Questions({ active, onDirty }) {
   }
 
   useEffect(() => {
-    if (active && !loaded) load();
-  }, [active, loaded]);
+    if (active && !questions.length && !cursor) load();
+  }, [active, revision]);
   useEffect(() => {
-    if (!active || loaded) return;
+    if (!active || questions.length || cursor) return;
     const online = () => load();
+    const visible = () => { if (!document.hidden) load(); };
     window.addEventListener('online', online);
-    return () => window.removeEventListener('online', online);
-  }, [active, loaded]);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      window.removeEventListener('online', online);
+      document.removeEventListener('visibilitychange', visible);
+    };
+  }, [active, questions.length, cursor]);
   useEffect(() => {
     if (loaded && index >= questions.length && cursor && !error && active) load(cursor);
     else if (loaded && !loading && index >= questions.length && !cursor) {
@@ -106,6 +113,7 @@ export function Questions({ active, onDirty }) {
     if (active && !loading && wantsFocus.current && (question || !cursor)) {
       wantsFocus.current = false;
       heading.current?.focus({ preventScroll: true });
+      heading.current?.scrollIntoView({ block: 'nearest' });
     }
   }, [active, cursor, loading, question]);
 
@@ -114,6 +122,7 @@ export function Questions({ active, onDirty }) {
   }
 
   function finish(message) {
+    dismissed.current.add(question.id);
     wantsFocus.current = true;
     setQuestions(list => list.filter(item => item.id !== question.id));
     setAnswers(previous => {
@@ -122,6 +131,7 @@ export function Questions({ active, onDirty }) {
       return updated;
     });
     notify(message);
+    if (questions.length === 1 && !cursor) load();
   }
 
   async function respond(action) {
@@ -154,9 +164,16 @@ export function Questions({ active, onDirty }) {
     if (error) setError(null);
   }
 
+  if (!questions.length && !cursor && !error) {
+    return dismissed.current.size > 0 && <div className="actions end">
+      <button type="button" className="text-button" disabled={loading} onClick={() => load()}>
+        <Icon name="refresh" />看看有没有新问题
+      </button>
+    </div>;
+  }
   return <section className="card questions" aria-labelledby="questions-title">
     <div className="section-header">
-      <h2 id="questions-title" ref={!question ? heading : null} tabIndex={-1}><Icon name="sparkle" />待回答的问题</h2>
+      <h2 id="questions-title" ref={!question ? heading : null} tabIndex={-1}><Icon name="sparkle" />助理想问</h2>
       {(questions.length > 0 || cursor) && <div className="actions">
         <Arrow direction="left" label="上一题" disabled={!index || loading || sending}
           onClick={() => setIndex(index - 1)} />
@@ -168,7 +185,10 @@ export function Questions({ active, onDirty }) {
       empty={loaded && !cursor && !loading ? '没有待回答的问题' : undefined} /> :
       <div key={question.id}>
         <h3 className="question-text" ref={heading} tabIndex={-1}>{question.question}</h3>
-        <QuestionContext question={question} cache={contextCache.current} />
+        {question.context && <p className="question-hint">{question.context}</p>}
+        {question.sources?.length ? <Citations sources={question.sources} /> :
+          question.documentId && question.versionId ? <QuestionContext question={question} cache={contextCache.current} /> :
+          null}
         <form onSubmit={event => { event.preventDefault(); respond('answer'); }}>
           <fieldset disabled={sending || loading}>
             {!!question.options.length && <div className="options" role="radiogroup" aria-label="可选回答">

@@ -1,0 +1,264 @@
+"""Assistant context, read-only search tools and owner-specific conversations."""
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, time, timedelta
+from itertools import groupby
+from threading import Lock
+from time import monotonic
+from zoneinfo import ZoneInfo
+
+from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
+
+from ..config import Settings
+from ..core import ApiError, check_idempotency_key, iso, new_id, require, text_field, text_terms, utcnow
+from .assistant_state import AssistantState
+from .documents import DocumentService
+from .evidence import with_sources
+from .google_calendar import document_content
+from .memory_providers import AtlasMemory, RemoteError, recall_context
+from .recommendation_model import RecommendationModel
+from .reviews import KINDS
+
+
+def _excerpt(value: str, size: int, terms: list[str]) -> str:
+    if len(value) <= size:
+        return value
+    for term in terms:
+        offset = value.casefold().find(term.casefold())
+        if offset >= 0:
+            start = max(0, offset - size // 3)
+            return ('…' if start else '') + value[start:start + size] + '…'
+    return value[:size // 2] + '…' + value[-size // 2:]
+
+
+class Copilot:
+    def __init__(self, db: Database, settings: Settings, documents: DocumentService, state: AssistantState):
+        self.db, self.settings, self.documents, self.state = db, settings, documents, state
+        self.zone = ZoneInfo(settings.timezone)
+        self.aae = AtlasMemory(settings)
+        self.model = RecommendationModel(settings.openai_api_key, settings.max_content_bytes)
+        self.memory_backoff = 0.
+        self.messages = db.assistant_messages
+        self.ask_lock = Lock()
+
+    def run(self, packet: dict) -> dict:
+        if self.settings.aae_workspace_id:
+            return self.aae.invoke(packet)
+        return self.model.run(packet)
+
+    def recall(self, query: str, exclude: str = '') -> tuple[list[str], list[str]]:
+        if monotonic() >= self.memory_backoff:
+            try:
+                return recall_context(self.db, self.aae, query, exclude)
+            except RemoteError:
+                # A not-yet-provisioned Memory runtime must not block local tools or model calls.
+                self.memory_backoff = monotonic() + 180
+        return [], []
+
+    def _notes(self, ids: list[str], terms: list[str] | None = None) -> list[dict]:
+        if not ids:
+            return []
+        ids = list(dict.fromkeys(ids))
+        query = {'_id': {'$in': ids}}
+        docs = {d['_id']: d for d in self.db.documents.find(
+            query | {'status': 'active', 'source.kind': {'$ne': 'garmin'}},
+            {'content': 1, 'capturedAt': 1, 'source.kind': 1})}
+        analysis = {a['_id']: a for a in self.db.document_analysis.find(query)}
+        labels = {a['_id']: a['project'] for a in self.db.assistant_labels.find(query)}
+        targets = {a['_id']: a['targetTime']['value'] for a in self.db.document_target_times.find(query)
+                   if a.get('targetTime')}
+        notes = []
+        size = max(200, min(3000, 36000 // len(ids)))
+        for vid in ids:
+            if not (doc := docs.get(vid)):
+                continue
+            meta = analysis.get(vid, {})
+            note = {'id': vid, 'text': _excerpt(document_content(doc), size, terms or []),
+                    'capturedAt': doc['capturedAt'].astimezone(self.zone).isoformat()}
+            ocr = '\n'.join(im.get('ocrText', '') or im.get('description', '') for im in meta.get('images', []))
+            if ocr:
+                note['imageText'] = _excerpt(ocr, size, terms or [])
+            if meta.get('description'):
+                note['description'] = _excerpt(meta['description'], min(300, size), terms or [])
+            if vid in labels:
+                note['project'] = labels[vid]
+            if vid in targets:
+                note['target'] = targets[vid]
+            if note['text'] or note.get('imageText') or note.get('description'):
+                notes.append(note)
+        return notes
+
+    def _schedule(self, today: date, start: date | None) -> list[dict]:
+        dates = {today + timedelta(days=i) for i in range(8)}
+        if start:
+            dates.update(start + timedelta(days=i) for i in range(min(7, (today - start).days)))
+        rows = []
+        # Use the same calendar view as the owner, including manually postponed goals.
+        for _, week in groupby(sorted(dates), key=lambda d: d.isocalendar()[:2]):
+            for doc in self.documents._target_documents(list(week)):
+                text = doc.get('eventText') or doc['content']
+                if not text or text.startswith('已取消：') or doc.get('eventKind') == 'original':
+                    continue
+                row = {'id': doc['versionId'], 'text': text[:400], 'target': doc['targetTime']['value']}
+                if row not in rows:
+                    rows.append(row)
+        return sorted(rows, key=lambda s: (s['target'] < today.isoformat(), s['target']))[:40]
+
+    def packet(self, kind: str, notes: list[dict], hints: list[str], start: date | None = None) -> dict:
+        now = utcnow().astimezone(self.zone)
+        state = self.state
+        projects = [{'name': p['name'], 'summary': p['summary'][:500]} for p in state.project_list()[:30]]
+        current = state.task_list()[:60]
+        tasks = [{k: t[k] for k in ('id', 'title', 'project', 'status', 'reason')} for t in current]
+        pending = [] if kind == 'ask' else [
+            {'id': q['_id'], 'question': q['question']} for q in self.db.assistant_questions.find(
+                {'status': 'pending'}, {'question': 1}).sort('_id', -1).limit(30)]
+        profile = []
+        for evidence in state.feedback.profile(None)['evidence']:
+            for item in evidence['observations']:
+                profile.append(f"{item['context']}：{item['value']}")
+        context = list(hints)
+        if kind == 'ask':
+            # An old, unfinished commitment may be absent from keyword search and recent notes.
+            seen = {note['id'] for note in notes}
+            sources = [t['sources'][0]['versionId'] for t in current if t['status'] in ('open', 'waiting')]
+            notes.extend(self._notes([vid for vid in sources if vid not in seen][:20]))
+        if kind in ('day', 'week', 'ask'):
+            reviews = list(self.db.assistant_reviews.find().sort('date', -1).limit(8))
+            refs = [v for review in reviews for v in review.get('sourceIds', [])]
+            current_ids = {row['_id'] for row in self.db.documents.find(
+                {'status': 'active', '_id': {'$in': refs}}, {'_id': 1})} if refs else set()
+            for review in reviews:
+                if any(v not in current_ids for v in review.get('sourceIds', [])):
+                    continue
+                context.append(review['date'] + ' 整理线索：' + review['summary'][:700])
+            for item in self.db.profile_items.find({'status': 'pending'}).sort('_id', -1).limit(8):
+                context.append('未经确认的观察，仅供参考：' + item['context'] + ' ' + item['value'])
+        payload = {'kind': kind, 'now': now.isoformat(), 'notes': notes, 'tasks': tasks, 'projects': projects,
+                   'schedule': self._schedule(now.date(), start) if kind in ('day', 'week', 'ask') else [],
+                   'profile': profile[:50], 'pending': pending, 'context': context}
+        if start:
+            payload['period'] = start.isoformat()
+        return payload
+
+    def period(self, kind: str, start: date) -> dict:
+        since = datetime.combine(start, time.min, self.zone)
+        until = since + timedelta(days=1 if kind == 'day' else 7)
+        # Cover edits to old notes too. A user can record yesterday's events after midnight.
+        bounds = {'$gte': since, '$lt': until}
+        query = {'status': 'active', 'source.kind': {'$nin': ['google_calendar', 'garmin']},
+                 '$or': [{'capturedAt': bounds}, {'revisedAt': bounds}]}
+        ids = [d['_id'] for d in self.db.documents.find(query, {'_id': 1}).sort('revisedAt', -1).limit(201)]
+        notes = self._notes(ids[:200][::-1])
+        hints, _ = self.recall(' '.join(n['text'][:80] for n in notes)[:2000])
+        if len(ids) > 200:
+            hints.insert(0, '本周期只提供最近 200 条，答复请注明范围。')
+        return self.packet(kind, notes, hints, start)
+
+    def answer(self, row: dict) -> dict:
+        text = ' · '.join(filter(None, (row['answer'].get('option'), row['answer'].get('text'))))
+        notes = self._notes(row.get('sourceIds') or ([row['versionId']] if row.get('versionId') else []))
+        hints, _ = self.recall(row['question'] + ' ' + text)
+        if len(notes) == 1:
+            meta = self.db.document_analysis.find_one({'_id': notes[0]['id']})
+            if meta:
+                hints.append('当前检索信息：' + ' '.join([*meta['tags'], *meta['aliases'], meta['description']]))
+        return self.packet('answer', notes, hints) | {'feedback': {'question': row['question'], 'answer': text}}
+
+    def _search(self, terms: list[str]) -> list[str]:
+        ids = []
+        for term in terms:
+            if re.fullmatch(r'\d{4}-\d{2}-\d{2}', term):
+                try:
+                    begin = datetime.combine(date.fromisoformat(term), time.min, self.zone)
+                    for row in self.db.documents.find({'status': 'active', 'capturedAt': {
+                            '$gte': begin, '$lt': begin + timedelta(days=1)}}, {'_id': 1}).limit(10):
+                        ids.append(row['_id'])
+                except ValueError:
+                    pass
+            page = self.documents.latest_page(term, limit=8, include_pinned=True, include_status=False)
+            ids.extend(d['versionId'] for d in page['documents'])
+        return ids
+
+    def _ask(self, question: str, history: list[dict]) -> dict:
+        hints, ids = self.recall(question)
+        terms = re.findall(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{1,29}|[\u4e00-\u9fff]{2,30}', question)[:3]
+        ids += self._search(terms)
+        ids += [v for m in history for v in m['sourceIds']]
+        marks = list(self.db.project_entries.find().sort('createdAt', -1).limit(12))
+        ids += [mark['versionId'] for mark in marks]
+        ids += [d['_id'] for d in self.db.documents.find(
+            {'status': 'active', 'source.kind': {'$nin': ['garmin', 'google_calendar']}},
+            {'_id': 1}).sort('revisedAt', -1).limit(8)]
+        packet = self.packet('ask', self._notes(ids, terms), hints)
+        ids = [n['id'] for n in packet['notes']]
+        for mark in marks:
+            if mark['versionId'] in ids:
+                packet['context'].append(
+                    f"用户项目标记 {mark['projectName']} {KINDS[mark['kind']]}（{mark['versionId']}）"
+                    f" 依据 {mark['reason'][:300]} 后续 {mark['nextStep'][:300]}")
+        packet.update(question=question, extended=False, history=[
+            {'question': m['question'], 'answer': m['answer'][:2000]} for m in reversed(history)])
+        result = self.run(packet)
+        searches = text_terms(result.get('searches', []), '检索词')[:3]
+        if searches:
+            # The only secondary tool the runtime can request is bounded literal search.
+            terms = [s[:30] for s in searches]
+            packet.update(extended=True, notes=self._notes(self._search(terms) + ids, terms))
+            result = self.run(packet)
+        answer = text_field(result.get('answer'), '回复', 16000, required=True)
+        sources = text_terms(result.get('sourceIds'), '引文')
+        seen = {n['id'] for n in packet['notes'] + packet['schedule']}
+        require(not result.get('searches') and all(v in seen for v in sources), '助理的引用无法核对')
+        count = self.db.documents.count_documents({'status': 'active', '_id': {'$in': sources}})
+        require(count == len(sources), '引用版本已变化')
+        return {'answer': answer, 'sourceIds': sources}
+
+    def ask(self, payload: dict, key: str | None) -> dict:
+        key = check_idempotency_key(key)
+        require(key, '缺少 Idempotency-Key')
+        require(self.settings.recommendations_configured, '助理尚未配置', 503)
+        question = text_field(payload.get('question'), '提问', 2000, required=True)
+        parent = text_field(payload.get('threadId', ''), '对话 ID', 100)
+        with self.ask_lock:
+            row = self.messages.find_one({'requestId': key})
+            if not row:
+                history = list(self.messages.find({'threadId': parent}).sort('createdAt', -1).limit(5)) if parent else []
+                require(not parent or history, '找不到这段对话', 404)
+                try:
+                    reply = self._ask(question, history)
+                except RemoteError as exc:
+                    raise ApiError(502, str(exc)) from None
+                except ApiError:
+                    raise ApiError(502, '助理答复未能核对，请稍后再试') from None
+                row = reply | {'_id': new_id('msg'), 'threadId': parent or new_id('chat'), 'question': question,
+                               'requestId': key, 'parent': parent, 'createdAt': utcnow()}
+                try:
+                    self.messages.insert_one(row)
+                except DuplicateKeyError:
+                    row = self.messages.find_one({'requestId': key})
+            require(row and row['question'] == question and row['parent'] == parent, '该请求已用于不同的提问', 409)
+        return {'message': self._messages([row])[0]}
+
+    def _messages(self, rows: list[dict]) -> list[dict]:
+        return [{'id': m['_id'], 'threadId': m['threadId'], 'createdAt': iso(m['createdAt']),
+                 'question': m['question'], 'answer': m['answer'], 'sources': m['sources']}
+                for m in with_sources(self.db, rows)]
+
+    def overview(self) -> dict:
+        enabled = self.settings.recommendations_configured
+        message = ''
+        if not enabled:
+            message = '配置好模型和 AAE 项目后即可向助理提问。'
+        elif self.memory_backoff > monotonic() or self.db.document_recommendations.find_one(
+                {'syncError': True}, {'_id': 1}):
+            message = 'AAE 长期记忆暂不可用。可继续用原始记录、项目和日程问答，待同步内容会自动重试。'
+        elif self.db.document_recommendations.find_one({'kind': {'$in': ['day', 'week', 'answer']},
+                                                       'state': 'retrying'}, {'_id': 1}):
+            message = '有整理任务暂未完成，正在后台重试。'
+        rows = list(self.messages.find().sort('createdAt', -1).limit(60))
+        return {'enabled': enabled, 'message': message, 'messages': self._messages(rows[::-1]),
+                'reviews': self.state.review_list(), 'projects': self.state.project_list(),
+                'tasks': self.state.task_list()}

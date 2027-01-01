@@ -1,0 +1,68 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "suggestions", "sourceIds", "projects", "tasks", "questions", "resolved", "observations"],
+  "properties": {
+    "summary": {"type": "string"},
+    "suggestions": {"type": "array", "items": {"type": "string"}},
+    "sourceIds": {"type": "array", "items": {"type": "string"}},
+    "projects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "summary", "sourceIds"],
+        "properties": {
+          "name": {"type": "string"},
+          "summary": {"type": "string"},
+          "sourceIds": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "project", "status", "reason", "sourceIds"],
+        "properties": {
+          "id": {"type": "string"},
+          "title": {"type": "string"},
+          "project": {"type": "string"},
+          "status": {"type": "string", "enum": ["open", "waiting", "paused", "done", "cancelled"]},
+          "reason": {"type": "string"},
+          "sourceIds": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["question", "options", "sourceIds", "context"],
+        "properties": {
+          "question": {"type": "string"},
+          "options": {"type": "array", "items": {"type": "string"}},
+          "sourceIds": {"type": "array", "items": {"type": "string"}},
+          "context": {"type": "string"}
+        }
+      }
+    },
+    "resolved": {"type": "array", "items": {"type": "string"}},
+    "observations": {
+      "type": "array",
+      "maxItems": 12,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "context", "value"],
+        "properties": {
+          "key": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"},
+          "context": {"type": "string"},
+          "value": {"type": "string"}
+        }
+      }
+    }
+  }
+}

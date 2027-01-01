@@ -20,7 +20,9 @@ from .db import connect, ensure_indexes
 from .filestore import FileStore
 from .oss import OssStore
 from .services.analysis import AnalysisService
+from .services.assistant_state import AssistantState
 from .services.calendar_worker import CalendarWorker
+from .services.copilot import Copilot
 from .services.documents import DocumentService
 from .services.feedback import FeedbackService
 from .services.ingest import IngestService
@@ -69,15 +71,18 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         ensure_indexes(state.db)
         attachments = oss if oss is not None else OssStore(settings.oss) if settings.oss else None
         state.uploads = UploadService(state.db, state.store, settings, attachments)
-        state.recommendations = Recommendations(state.db, state.store, settings)
-        state.ingest = IngestService(state.db, state.store, state.uploads, settings, state.recommendations.notify)
         state.documents = DocumentService(state.db, settings)
         state.analysis = AnalysisService(state.db)
         state.feedback = FeedbackService(state.db, state.analysis)
         state.reviews = ReviewService(state.db, settings)
+        memory = AssistantState(state.db, state.feedback, state.reviews)
+        state.copilot = Copilot(state.db, settings, state.documents, memory)
+        state.ingest = IngestService(state.db, state.store, state.uploads, settings,
+                                     lambda vid: state.recommendations.notify(vid))
         state.calendar = CalendarWorker(state.db, settings, state.ingest, state.analysis)
         state.tasks = TaskSettings(state.db, state.calendar, settings)
         state.status = StatusService(state.db, state.store, settings, state.calendar)
+        state.recommendations = Recommendations(state.db, state.store, settings, state.copilot, state.status)
         state.ingest.finish_pending()
         state.uploads.expire()
         state.calendar.start()

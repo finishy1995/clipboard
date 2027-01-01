@@ -106,6 +106,13 @@ class AnalysisService:
         require(result.matched_count, '目标时间已变化，请刷新后重试', 409)
         return {'versionId': version_id, 'targetTimeAnalyzed': True, 'targetTime': target}
 
+    def index_once(self, doc_id: str, version: str, fields: dict, images: list[dict]) -> None:
+        """The local worker has already decoded the attached rasters. Never replace owner feedback."""
+        current = self.target(doc_id, version)
+        require(all(img['fileId'] in current['fileIds'] for img in images), '图片没有关联到当前记录')
+        self.analysis.update_one({'_id': version}, {'$setOnInsert': fields | {
+            'images': images, 'updatedAt': utcnow()}}, upsert=True)
+
     def put(self, doc_id: str, payload: dict) -> dict:
         current = self.target(doc_id, payload.get('versionId'))
         fields = {

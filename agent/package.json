@@ -1,0 +1,28 @@
+{
+  "name": "memory-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/memory_assistant/main.js",
+  "engines": {
+    "node": ">=24.22.3",
+    "npm": ">=11.10.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/memory_assistant/main.js",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "smoke": "npm run build && node test/smoke.mjs"
+  },
+  "dependencies": {
+    "@langchain/core": "^1.2.11",
+    "@langchain/langgraph": "^1.4.15",
+    "@langchain/openai": "^1.4.7",
+    "@mongodb-js/agent-engine-sdk-langgraph": "0.11.20",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3"
+  }
+}

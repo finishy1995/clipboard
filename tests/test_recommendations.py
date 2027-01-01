@@ -19,7 +19,7 @@ from pymongo.errors import ServerSelectionTimeoutError
 from app.config import Settings, _token_hashes
 from app.core import utcnow
 from app.main import create_app
-from app.services.memory_providers import AtlasMemory, Mem0, RemoteError
+from app.services.memory_providers import AtlasMemory, RemoteError
 from app.services.recommendation_model import RecommendationModel
 from app.services.recommendations import Recommendations
 from conftest import upload
@@ -30,6 +30,11 @@ CONFIG = dict(api_token_hashes=_token_hashes('test-owner'), assistant_token_hash
 OWNER = {'Authorization': 'Bearer test-owner'}
 WEB = {'X-Memory-Client': 'web'}
 CHOICES = [{'template': 'note', 'content': '整理稿一'}, {'template': 'idea', 'content': '整理稿二'}]
+
+
+@pytest.fixture(autouse=True)
+def no_external_http(monkeypatch):
+    monkeypatch.setattr(requests.Session, 'request', Mock(side_effect=AssertionError('unexpected network')))
 
 
 def response(data, code=200):
@@ -52,7 +57,21 @@ def path(doc):
     return f"/api/documents/{doc['id']}/recommendations"
 
 
-def setup_providers(monkeypatch, log, *, local_mem0=False):
+def structured_result(packet):
+    ids = [note['id'] for note in packet['notes']]
+    if packet['kind'] == 'ask':
+        return {'answer': '请先看这条记录', 'sourceIds': ids[:1], 'searches': []}
+    result = {'summary': '整理完成', 'sourceIds': ids, 'suggestions': [], 'projects': [], 'tasks': [],
+              'questions': [], 'observations': [], 'resolved': []}
+    if packet['kind'] == 'note':
+        result.update(analysis={'tags': ['出行'], 'aliases': ['列车'], 'description': '出行记录'},
+                      targetTime=None, recommendations=CHOICES if packet['recommend'] else [])
+    if packet['kind'] == 'answer':
+        result['analysis'] = None
+    return result
+
+
+def setup_providers(monkeypatch, log):
     def post(url, **kwargs):
         data = kwargs['json']
         assert kwargs['allow_redirects'] is False
@@ -68,29 +87,27 @@ def setup_providers(monkeypatch, log, *, local_mem0=False):
             return response({'acknowledged': True})
         assert url == 'https://api.openai.com/v1/responses'
         assert kwargs['headers']['Authorization'] == 'Bearer fixture-openai'
-        assert data['model'] == 'gpt-6.2-sol' and data['reasoning'] == {'effort': 'high'}
+        name = data['text']['format']['name']
+        assert data['model'] == 'gpt-6.2-sol'
+        assert data['reasoning'] == {'effort': 'low' if name == 'ask' else 'medium'}
         assert data['store'] is False and data['text']['format']['strict']
         parts = data['input'][0]['content']
-        if data['text']['format']['name'] == 'image_description':
+        if name == 'image_description':
             assert all(p['image_url'].startswith('data:image/jpeg;base64,') for p in parts)
             log.append(('vision', len(parts)))
             return generated({'description': '车票 G1234'})
-        log.append(('recommend', json.loads(parts[0]['text'])))
-        assert data['text']['format']['schema']['properties']['recommendations']['maxItems'] == 3
-        return generated({'recommendations': CHOICES})
-
-    def recall(self, query):
-        log.append(('mem0-recall', query))
-        return [{'memory': '同一份记忆'}, {'memory': '本地参考'},
-                {'memory': '别人的记忆', 'user_id': 'other'}]
-
-    def add(self, doc, content):
-        log.append(('mem0-add', content))
+        packet = json.loads(parts[0]['text'])
+        assert packet['kind'] == name and data['instructions']
+        log.append((name, packet))
+        result = structured_result(packet)
+        schema = data['text']['format']['schema']
+        assert schema['additionalProperties'] is False
+        assert set(schema['required']) == set(schema['properties']) == set(result)
+        if name == 'note':
+            assert schema['properties']['recommendations']['maxItems'] == 3
+        return generated(result)
 
     monkeypatch.setattr(requests, 'post', post)
-    if not local_mem0:
-        monkeypatch.setattr(Mem0, 'recall', recall)
-        monkeypatch.setattr(Mem0, 'add', add)
 
 
 @pytest.fixture
@@ -127,21 +144,31 @@ def test_manual_recall_before_import_owner_confirmation_and_rollback(manual):
     assert not log
     c.patch(f'/api/documents/{root}/pin', json={'pinned': True})
     run(worker)
-    assert [op for op, _ in log] == ['vision', 'aae-recall', 'mem0-recall', 'aae-add', 'mem0-add', 'recommend']
+    assert [op for op, _ in log] == ['vision', 'aae-recall', 'note']
     assert log[0][1] == 1
     assert '车次' in log[1][1] and 'G1234' in log[1][1]
-    assert log[3][1]['content'] == log[4][1] == log[1][1]
-    assert log[3][1]['idempotency_key'] == root
-    assert log[-1][1]['相关历史记忆'] == ['同一份记忆', '旧约定', '本地参考']
+    packet = log[-1][1]
+    assert packet['context'] == ['同一份记忆', '旧约定']
+    assert packet['recommend'] and packet['notes'][0]['text'] == '车次'
+    assert packet['notes'][0]['imageText'] == '车票 G1234'
+    assert worker.sync_one() and not worker.sync_one()
+    turns = [data for op, data in log if op == 'aae-add']
+    assert [(row['role'], row['content'], row['idempotency_key']) for row in turns] == [
+        ('user', '车次\n图片识别\n车票 G1234', root), ('assistant', '已收录。', root + ':receipt')]
+    assert all(row['session_id'] == root and row['metadata'] == {
+        'document_id': root, 'version_id': root, 'version': 1} for row in turns)
     assert all(v not in str(log) for v in ('private.pdf', '敏感图片名', 'unrelated contents', '整理稿一'))
     assert not worker.process_one()
     result = c.get(url)
     assert result.headers['cache-control'] == 'no-store'
-    assert '本地参考' not in result.text
+    assert '旧约定' not in result.text and result.json()['recallCount'] == 2
     items = result.json()['recommendations']
     assert [item['content'] for item in items] == ['整理稿一', '整理稿二']
     assert c.get('/api/documents', params={'q': '整理稿一'}).json()['documents'] == []
-    assert worker.db.document_analysis.count_documents({}) == 0
+    analysis = worker.db.document_analysis.find_one({'_id': root})
+    assert analysis['tags'] == ['出行'] and analysis['aliases'] == ['列车']
+    assert analysis['images'] == [{'fileId': photo['id'], 'ocrText': '车票 G1234', 'description': ''}]
+    assert '整理稿' not in str(analysis)
     assert worker.db.documents.count_documents({}) == 1
     assert c.get(f'/api/documents/{root}').json()['document']['content'] == '车次'
 
@@ -161,8 +188,13 @@ def test_manual_recall_before_import_owner_confirmation_and_rollback(manual):
     versions = c.get(f'/api/documents/{root}/versions').json()['versions']
     assert [v['content'] for v in versions] == ['整理稿二', '车次']
     run(worker)
-    assert log[-1] == ('mem0-add', '整理稿二')
-    assert sum(op == 'recommend' for op, _ in log) == 1
+    assert c.get(url).json()['state'] == 'pending_sync'
+    assert [data['recommend'] for op, data in log if op == 'note'] == [True, False]
+    assert sum(op == 'vision' for op, _ in log) == 1
+    assert worker.sync_one()
+    assert log[-2][1]['content'] == '整理稿二\n图片识别\n车票 G1234'
+    assert log[-2][1]['metadata'] == {'document_id': root, 'version_id': new['versionId'], 'version': 2}
+    assert log[-1][1]['idempotency_key'] == new['versionId'] + ':receipt'
     assert c.get(url).json()['state'] == 'remembered'
     restored = c.post(f'/api/documents/{root}/versions/{root}/restore', json={'baseVersionId': new['versionId']})
     assert restored.json()['document']['content'] == '车次'
@@ -221,7 +253,10 @@ def test_stale_and_foreign_selection_never_overwrite_manual_edit(manual):
     assert worker.process_one()
     assert c.get(path(first)).json()['versionId'] == response.json()['document']['versionId']
     assert c.get(path(first)).json()['state'] == 'ready'
-    assert sum(op == 'recommend' for op, _ in log) == 3
+    assert sum(op == 'note' for op, _ in log) == 3
+    assert worker.sync_one()
+    assert worker.jobs.find_one({'_id': first['id']})['aaeSaved'] is False
+    assert not any(op == 'aae-add' for op, _ in log)
 
 
 def test_recall_excludes_the_same_record_superseded_and_nonmanual_sources(manual, monkeypatch):
@@ -232,12 +267,37 @@ def test_recall_excludes_the_same_record_superseded_and_nonmanual_sources(manual
                  json={'content': '修正', 'baseVersionId': old['id']}).json()['document']
     external = c.post('/api/ingest', json={'content': '外部数据'}).json()['document']
     keep = create(c, '另一条记忆', key='newer-source')
-    rows = [{'memory': doc['content'], 'metadata': {'version_id': doc['versionId'], 'document_id': doc['id']}}
+    rows = [{'content': doc['content'], 'metadata': {'version_id': doc['versionId'], 'document_id': doc['id']}}
             for doc in (first, old, external, new, keep)]
-    monkeypatch.setattr(worker.mem0, 'recall', lambda query: rows)
+    rows.extend([{'content': '他人记忆', 'user_id': 'other'}, {'content': '他人记忆', 'metadata': {'user_id': 'other'}},
+                 {'content': '修正'}, {'content': '无效', 'metadata': {'version_id': 'missing'}}])
+    monkeypatch.setattr(worker.aae, 'recall', lambda query: rows)
     worker._enqueue(first['id'])
     assert worker.process_one()
-    assert log[-1][1]['相关历史记忆'] == ['同一份记忆', '旧约定', '修正', '另一条记忆']
+    assert log[-1][1]['context'] == ['修正', '另一条记忆']
+
+
+def test_extracted_memories_match_actual_cited_turn_and_disappear_after_edit(manual, monkeypatch):
+    c, worker, log = manual
+    first = create(c, '栗树项目测试样本 5917')
+    run(worker)
+    assert worker.sync_one()
+    sent = next(data['content'] for op, data in log if op == 'aae-add')
+
+    def cited(role, text):
+        return {'contextual_metadata': {'cited_text': [{'cited_idx': 0, 'cited_text': {
+            'role': role, 'content': text}}]}}
+
+    rows = [{'source': 'episodic', 'content': '原始事件', 'metadata': {'session_id': first['versionId']}},
+            {'source': 'semantic', 'content': '有依据', 'metadata': cited('user', sent)},
+            {'source': 'procedural', 'content': '不完整', 'metadata': cited('user', sent[:-1])},
+            {'source': 'semantic', 'content': '错误角色', 'metadata': cited('assistant', sent)}]
+    monkeypatch.setattr(worker.aae, 'recall', lambda query: rows)
+    assert worker.copilot.recall('栗树') == (['原始事件', '有依据'], [first['versionId']])
+    assert worker.copilot.recall('栗树', first['id']) == ([], [])
+    assert c.post(f"/api/documents/{first['id']}/versions", headers=WEB, json={
+        'baseVersionId': first['versionId'], 'content': '编号变更'}).status_code == 201
+    assert worker.copilot.recall('栗树') == ([], [])
 
 
 def test_no_credentials_no_network_and_owner_only_access(make_client, monkeypatch):
@@ -255,43 +315,109 @@ def test_no_credentials_no_network_and_owner_only_access(make_client, monkeypatc
         assert c.request(method, url + suffix, headers={'Authorization': 'Bearer test-helper'}).status_code == 403
         assert c.request(method, url + suffix, headers={'Authorization': ''}).status_code == 401
     assert not post.called
-    monkeypatch.setenv('OPENAI_API_KEY', '  fixture-openai  ')
-    monkeypatch.setenv('AAE_SERVICE_ACCOUNT_TOKEN', 'fixture-aae')
-    monkeypatch.setenv('API_TOKENS', 'test-owner')
+    monkeypatch.setattr('app.config.os.environ', {
+        'OPENAI_API_KEY': '  fixture-openai  ', 'AAE_SERVICE_ACCOUNT_TOKEN': 'fixture-aae',
+        'API_TOKENS': 'test-owner', 'AAE_WORKSPACE_ID': '  workspace  '})
     settings = Settings.from_env()
     assert settings.openai_api_key == 'fixture-openai'
+    assert settings.aae_workspace_id == 'workspace'
     assert 'fixture-openai' not in repr(settings) and 'fixture-aae' not in repr(settings)
 
 
-def test_retry_recovers_expired_lease_and_partial_import(manual, monkeypatch):
+def test_retry_recovers_expired_lease_and_resumes_checked_plan(manual, monkeypatch):
     c, worker, log = manual
     doc = create(c)
     worker.reconcile()
     job = {'_id': doc['id']}
     worker.jobs.update_one(job, {'$set': {'state': 'running', 'lease': 'lost', 'dueAt': utcnow() - timedelta(seconds=1)}})
     with monkeypatch.context() as patch:
-        patch.setattr(worker.mem0, 'add', Mock(side_effect=OSError('private error')))
+        patch.setattr(worker.copilot.state, 'apply', Mock(side_effect=OSError('private error')))
         assert worker.process_one()
         assert not worker.process_one()
         assert c.get(path(doc)).json()['state'] == 'retrying'
         assert 'private error' not in str(worker.jobs.find_one(job))
+        assert 'plan' in worker.jobs.find_one(job) and 'plan' not in c.get(path(doc)).json()
+        assert not worker.sync_one()
     worker.jobs.update_one(job, {'$set': {'dueAt': utcnow()}})
     assert worker.process_one()
     assert c.get(path(doc)).json()['state'] == 'ready'
-    assert sum(op == 'aae-add' for op, _ in log) == sum(op == 'aae-recall' for op, _ in log) == 1
-    assert 'context' not in worker.jobs.find_one(job)
+    assert [op for op, _ in log] == ['aae-recall', 'note']
+    assert 'plan' not in worker.jobs.find_one(job)
+    assert worker.sync_one() and not worker.sync_one()
+    assert worker.jobs.find_one(job)['aaeSaved']
 
 
-def test_broken_recall_does_not_silently_generate_and_owner_can_retry(manual, monkeypatch):
+def test_unprovisioned_memory_keeps_notes_and_qa_available_then_resumes_sync(manual, monkeypatch):
+    c, worker, log = manual
+    doc = create(c)
+    post = requests.post
+    calls = []
+
+    def unavailable(url, **kwargs):
+        if '/memory/' in url:
+            calls.append(url)
+            return response({'error': 'private runtime error'}, 404)
+        return post(url, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(requests, 'post', unavailable)
+        run(worker)
+        assert c.get(path(doc)).json()['state'] == 'ready'
+        assert log[-1][1]['context'] == []
+        assert not worker.sync_one()
+        overview = c.get('/api/copilot')
+        assert overview.json()['enabled'] and '暂不可用' in overview.json()['message']
+        assert 'private runtime error' not in overview.text
+        asked = c.post('/api/copilot/ask', json={'question': '手写内容在哪？'},
+                       headers={'Idempotency-Key': 'ask-00001'})
+        assert asked.status_code == 200
+        assert asked.json()['message']['sources'][0]['versionId'] == doc['versionId']
+        assert len(calls) == 1 and calls[0].endswith('/memory/context')
+    worker.copilot.memory_backoff = 0
+    assert worker.sync_one() and not worker.sync_one()
+    assert [op for op, _ in log] == ['note', 'ask', 'aae-add', 'aae-add']
+    assert c.get('/api/copilot').json()['message'] == ''
+
+
+def test_missing_receipt_replays_same_turn_keys_without_regenerating(manual, monkeypatch):
+    c, worker, log = manual
+    doc = create(c)
+    run(worker)
+    key = {'_id': doc['versionId']}
+    post = requests.post
+
+    def missing_receipt(url, **kwargs):
+        res = post(url, **kwargs)
+        return response({'acknowledged': False}) if kwargs['json'].get('role') == 'assistant' else res
+
+    with monkeypatch.context() as patch:
+        patch.setattr(requests, 'post', missing_receipt)
+        assert worker.sync_one() and not worker.sync_one()
+    row = worker.jobs.find_one(key)
+    assert row['syncError'] and row['syncDueAt'] > utcnow() and 'syncLease' not in row
+    assert c.get(path(doc)).json()['state'] == 'ready'
+    worker.jobs.update_one(key, {'$set': {'syncDueAt': utcnow()}})
+    assert not worker.sync_one()
+    worker.copilot.memory_backoff = 0
+    assert worker.sync_one() and not worker.process_one() and not worker.sync_one()
+    assert [op for op, _ in log] == ['aae-recall', 'note'] + ['aae-add'] * 4
+    assert log[2:4] == log[4:]
+    row = worker.jobs.find_one(key)
+    assert row['aaeSaved'] and all(k not in row for k in ('syncError', 'syncLease', 'syncDueAt'))
+
+
+def test_failed_model_does_not_publish_and_owner_can_retry(manual, monkeypatch):
     c, worker, log = manual
     doc = create(c)
     url = path(doc)
     with monkeypatch.context() as patch:
-        patch.setattr(requests, 'post', lambda *a, **kw: response({'error': 'sensitive'}, 401))
+        post = requests.post
+        patch.setattr(requests, 'post', lambda url, **kw: response({'error': 'sensitive'}, 401)
+                      if url.endswith('/responses') else post(url, **kw))
         run(worker)
         failure = c.get(url)
         assert failure.json()['state'] == 'failed' and 'sensitive' not in failure.text
-        assert not log
+        assert [op for op, _ in log] == ['aae-recall'] and not worker.sync_one()
     assert c.post(url + '/retry', json={'baseVersionId': 'wrong'}).status_code == 409
     body = {'baseVersionId': doc['versionId']}
     assert c.post(url + '/retry', json=body).status_code == 200
@@ -317,21 +443,21 @@ def test_ambiguous_insert_recovered_without_duplicate_jobs(manual, monkeypatch):
     assert c.post('/api/ingest', headers=headers, json={'content': '原文'}).status_code == 200
     worker.reconcile()
     assert not worker.process_one()
-    assert sum(op == 'recommend' for op, _ in log) == 1
+    assert sum(op == 'note' for op, _ in log) == 1
 
 
 def test_real_worker_does_not_block_or_publish_after_edit(settings, db, monkeypatch):
     log, started, release = [], threading.Event(), threading.Event()
     setup_providers(monkeypatch, log)
-    original = RecommendationModel.recommend
+    original = RecommendationModel.run
 
-    def slow(self, text, *args):
-        if text == '第一版':
+    def slow(self, packet):
+        if packet['kind'] == 'note' and packet['notes'][0]['text'] == '第一版':
             started.set()
             assert release.wait(5)
-        return original(self, text, *args)
+        return original(self, packet)
 
-    monkeypatch.setattr(RecommendationModel, 'recommend', slow)
+    monkeypatch.setattr(RecommendationModel, 'run', slow)
     with TestClient(create_app(replace(settings, **CONFIG), db), headers=OWNER) as c:
         doc = create(c, '第一版')
         try:
@@ -348,6 +474,8 @@ def test_real_worker_does_not_block_or_publish_after_edit(settings, db, monkeypa
                 break
             time.sleep(.02)
         assert db.document_recommendations.find_one({'_id': doc['id']})['state'] == 'stale'
+        assert not db.document_analysis.find_one({'_id': doc['id']})
+        assert all(data['metadata']['version_id'] == new['versionId'] for op, data in log if op == 'aae-add')
         result = c.get(path(doc)).json()
         assert result['versionId'] == new['versionId'] and result['state'] == 'ready'
         assert db.documents.count_documents({'rootId': doc['id']}) == 2
@@ -355,88 +483,128 @@ def test_real_worker_does_not_block_or_publish_after_edit(settings, db, monkeypa
 
 @pytest.mark.parametrize('items', [CHOICES * 2, [None], [{'template': 'bad', 'content': 'abc'}],
                                    [{'template': 'code', 'content': '  '}], [{'template': 'note', 'content': '字' * 15}]])
-def test_invalid_output_is_not_published(monkeypatch, items):
+def test_invalid_output_is_not_published(items):
     model = RecommendationModel('fixture', 20)
-    monkeypatch.setattr(model, '_generate', lambda *args: {'recommendations': items})
     with pytest.raises(RemoteError):
-        model.recommend('原文', '', [])
+        model.candidates('原文', {'recommendations': items})
 
 
-def test_duplicate_or_unchanged_outputs_omitted(monkeypatch):
+def test_duplicate_or_unchanged_outputs_omitted():
     model = RecommendationModel('fixture', 128)
-    monkeypatch.setattr(model, '_generate', lambda *args: {'recommendations': [
-        *CHOICES, {'template': 'code', 'content': '整理稿二'}]})
-    assert len(model.recommend('整理稿一', '', [])) == 1
+    output = {'recommendations': [*CHOICES, {'template': 'code', 'content': '整理稿二'}]}
+    assert len(model.candidates('整理稿一', output)) == 1
 
 
 def test_aae_oauth_refresh_does_not_send_secrets_to_model(settings, monkeypatch):
     atlas = AtlasMemory(replace(settings, aae_project_id='project', aae_client_id='id', aae_client_secret='value'))
     post = Mock(side_effect=[response({'access_token': 'access', 'expires_in': 1200}),
-                             response({'selected_memories': []}), response({'acknowledged': True})])
+                             response({'selected_memories': []}), response({'acknowledged': True}),
+                             response({'acknowledged': True})])
     monkeypatch.setattr(requests, 'post', post)
     assert atlas.recall('记录') == []
-    atlas.add({'_id': 'version', 'rootId': 'record', 'version': 1}, '这是原文')
+    atlas.remember('version', 'version', '这是原文', {'document_id': 'record', 'version_id': 'version'})
     assert post.call_args_list[0].kwargs['auth'] == ('id', 'value')
     assert post.call_args_list[1].kwargs['headers']['Authorization'] == 'Bearer access'
-    assert post.call_count == 3
+    assert post.call_count == 4
 
 
-@pytest.fixture
-def local_directory(tmp_path, monkeypatch):
-    directory = tmp_path / 'mem0'
-    monkeypatch.setenv('MEM0_DIR', str(directory))
-    monkeypatch.setenv('MEM0_TELEMETRY', 'false')
-    from mem0.embeddings.openai import OpenAIEmbedding
-
-    monkeypatch.setattr(OpenAIEmbedding, 'embed', lambda *args, **kwargs: [1.] + [0.] * 1535)
-    return directory
-
-
-def test_embedded_mem0_persists_and_replays_without_network(local_directory, settings):
-    directory = local_directory
-    cfg = replace(settings, mem0_dir=directory, **CONFIG)
-    doc = {'_id': 'version', 'rootId': 'root', 'version': 1}
-    for _ in range(2):
-        local = Mem0(cfg)
-        try:
-            local.add(doc, '测试' * 1000)
-            rows = local.recall('测试')
-            assert len(rows) == 2 and {row['metadata']['part'] for row in rows} == {0, 1}
-            assert all(row['metadata']['version_id'] == doc['_id'] for row in rows)
-            local.user = 'another-owner'
-            assert not local.recall('测试')
-        finally:
-            local.close()
-    assert (directory / 'history.sqlite').is_file()
-
-
-def test_restart_after_setup_recalls_only_the_accepted_version(local_directory, settings, db, monkeypatch):
+def test_restart_after_setup_recalls_only_the_accepted_version(settings, db, monkeypatch):
     log = []
-    setup_providers(monkeypatch, log, local_mem0=True)
-    config = replace(settings, mem0_dir=local_directory, **CONFIG)
+    setup_providers(monkeypatch, log)
+    monkeypatch.setattr(Recommendations, 'start', lambda self: None)
+    config = replace(settings, **CONFIG)
     with TestClient(create_app(replace(config, aae_project_id=''), db), headers=OWNER) as c:
         doc = create(c)
         assert c.get(path(doc)).json()['state'] == 'unconfigured' and not log
 
-    def await_result(c, doc, state):
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            result = c.get(path(doc)).json()
-            if result['state'] == state:
-                return result
-            time.sleep(.03)
-        pytest.fail(f'等待 {state} 超时，实际状态为 {result["state"]}')
-
     with TestClient(create_app(config, db), headers=OWNER) as c:
-        first = await_result(c, doc, 'ready')
+        worker = c.app.state.recommendations
+        run(worker)
+        assert worker.sync_one()
+        first = c.get(path(doc)).json()
         selected = first['recommendations'][0]['id']
         assert c.post(path(doc) + '/accept', json={'baseVersionId': doc['id'],
                                                    'recommendationId': selected}).status_code == 201
-        await_result(c, doc, 'remembered')
+        run(worker)
+        assert c.get(path(doc)).json()['state'] == 'pending_sync'
+
+    with TestClient(create_app(config, db), headers=OWNER) as c:
+        worker = c.app.state.recommendations
+        assert worker.sync_one()
+        assert c.get(path(doc)).json()['state'] == 'remembered'
+        rows = [data for op, data in log if op == 'aae-add' and data['role'] == 'user']
+        assert [row['content'] for row in rows] == ['原始手写内容', '整理稿一']
+        monkeypatch.setattr(worker.aae, 'recall', lambda query: rows)
         next_doc = create(c, '相关的另一条记录', key='new-record-2')
-        await_result(c, next_doc, 'ready')
-        assert log[-1][1]['相关历史记忆'] == ['同一份记忆', '旧约定', '整理稿一']
+        run(worker)
+        assert c.get(path(next_doc)).json()['state'] == 'ready'
+        assert log[-1][1]['context'] == ['整理稿一']
         assert '整理稿二' not in str(log)
+
+
+def test_workspace_uses_structured_invocation_and_isolated_sessions(make_client, monkeypatch):
+    monkeypatch.setattr(Recommendations, 'start', lambda self: None)
+    invocations = []
+
+    def post(url, **kwargs):
+        assert kwargs['headers']['Authorization'] == 'Bearer fixture-aae'
+        if url.endswith('/memory/context'):
+            return response({'selected_memories': []})
+        assert url == 'https://agentengine.mongodb.com/api/v1/projects/project/workspaces/workspace/invoke'
+        assert kwargs['allow_redirects'] is False and kwargs['timeout'][1] == 180
+        data = kwargs['json']
+        assert 'fixture-' not in data['message']
+        packet = json.loads(data['message'])
+        invocations.append((data['session_id'], packet))
+        return response({'success': True, 'status': 'completed', 'response': json.dumps(structured_result(packet))})
+
+    monkeypatch.setattr(requests, 'post', post)
+    c = make_client(**CONFIG, aae_workspace_id='workspace')
+    c.headers.update(OWNER)
+    doc = create(c)
+    run(c.app.state.recommendations)
+    assert c.get(path(doc)).json()['state'] == 'ready'
+    result = c.post('/api/copilot/ask', json={'question': '原文在哪？'}, headers={'Idempotency-Key': 'ask-00001'})
+    assert result.status_code == 200
+    assert [packet['kind'] for _, packet in invocations] == ['note', 'ask']
+    assert invocations[0][0] != invocations[1][0]
+    assert invocations[0][1]['notes'][0]['id'] == doc['versionId']
+
+
+@pytest.mark.parametrize('data', [
+    {'success': False, 'response': '{}'}, {'status': 'running', 'response': '{}'},
+    {'success': True, 'status': 'completed', 'response': 'not-json'}, {'response': '[]'}])
+def test_workspace_rejects_failed_or_incomplete_invocation(settings, monkeypatch, data):
+    atlas = AtlasMemory(replace(settings, **CONFIG, aae_workspace_id='workspace'))
+    monkeypatch.setattr(requests, 'post', lambda *args, **kwargs: response(data))
+    with pytest.raises(RemoteError):
+        atlas.invoke({'kind': 'ask', 'question': '测试'})
+
+
+def test_answer_sync_only_sends_confirmed_reply_with_receipt(manual):
+    c, worker, log = manual
+    question = c.app.state.feedback.create({
+        'question': '要优先提醒吗？', 'options': ['是', '否'], 'context': '尚未确认的推断'})
+    qid = question['id']
+    body = {'action': 'answer', 'option': '是', 'text': '请提前一天'}
+    assert c.post(f'/api/questions/{qid}/response', json=body).status_code == 200
+    worker._enqueue(worker.inbox.get_nowait(), 'answer', qid)
+    assert worker.process_one() and worker.sync_one() and not worker.sync_one()
+    assert [op for op, _ in log] == ['aae-recall', 'answer', 'aae-add', 'aae-add']
+    assert log[1][1]['feedback'] == {'question': question['question'], 'answer': '是 · 请提前一天'}
+    turns = [data for op, data in log if op == 'aae-add']
+    assert [(row['role'], row['content'], row['idempotency_key']) for row in turns] == [
+        ('user', '问题：要优先提醒吗？\n我的回答：是 · 请提前一天', 'answer:' + qid),
+        ('assistant', '已收录。', 'answer:' + qid + ':receipt')]
+    assert all(row['session_id'] == qid and row['metadata'] == {'question_id': qid} for row in turns)
+
+
+@pytest.mark.parametrize('kind', ['day', 'week'])
+def test_shared_contract_for_background_model_calls(manual, kind):
+    _, worker, log = manual
+    packet = {'kind': kind, 'notes': []}
+    assert worker.copilot.run(packet) == structured_result(packet)
+    assert log == [(kind, packet)]
 
 
 @pytest.mark.integration
@@ -461,4 +629,4 @@ def test_mongo_one_claim_and_one_confirmation_under_contention(settings, real_db
         assert sorted(r.status_code for r in responses) == [200, 201, 409, 409]
         assert real_db.documents.count_documents({}) == 2
         assert real_db.documents.count_documents({'status': 'active'}) == 1
-        assert sum(op == 'recommend' for op, _ in log) == 1
+        assert sum(op == 'note' for op, _ in log) == 1

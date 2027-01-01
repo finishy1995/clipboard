@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["analysis"],
+  "properties": {
+    "analysis": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tags", "aliases", "description"],
+          "properties": {
+            "tags": {"type": "array", "maxItems": 50, "items": {"type": "string"}},
+            "aliases": {"type": "array", "maxItems": 50, "items": {"type": "string"}},
+            "description": {"type": "string"}
+          }
+        },
+        {"type": "null"}
+      ]
+    }
+  }
+}

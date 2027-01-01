@@ -1,0 +1,431 @@
+"""Offline contract and recovery tests for the owner's assistant and its worker."""
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from pymongo.errors import AutoReconnect
+
+from app.config import _token_hashes
+from app.services.memory_providers import RemoteError
+from app.services.recommendations import Recommendations
+from test_analysis import ASSISTANT, OWNER, analysis_path, create, put_analysis
+
+HOME = '/api/copilot'
+ASK = HOME + '/ask'
+PROJECTS = HOME + '/projects'
+TASKS = HOME + '/tasks/'
+KEY = {'Idempotency-Key': 'test-copilot-01'}
+MONDAY = datetime(2027, 1, 3, 18, 30, tzinfo=timezone.utc)  # 02:30 Monday in Shanghai
+OBSERVATION = {'key': 'delivery-habit', 'context': '交付前', 'value': '习惯先确认范围'}
+ANALYSIS = {'tags': ['交付'], 'aliases': ['范围'], 'description': '确认交付范围'}
+
+
+@pytest.fixture
+def assistant(make_client, monkeypatch):
+    monkeypatch.setattr(Recommendations, 'start', lambda self: None)
+    monkeypatch.setattr('requests.post', lambda *a, **kw: pytest.fail('不允许联网'))
+    now = Mock(return_value=MONDAY - timedelta(minutes=1))
+    for module in ('copilot', 'recommendations', 'assistant_state', 'ingest'):
+        monkeypatch.setattr(f'app.services.{module}.utcnow', now)
+    c = make_client(api_token_hashes=_token_hashes('test-owner'),
+                    assistant_token_hashes=_token_hashes('test-assistant'),
+                    openai_api_key='fixture', aae_service_account_token='fixture',
+                    aae_project_id='fixture', aae_workspace_id='offline')
+    c.headers.update(OWNER)
+    state = c.app.state
+    provider = state.copilot.aae
+    run, recall, remember = Mock(), Mock(return_value=[]), Mock()
+    monkeypatch.setattr(provider, 'invoke', lambda data: run(deepcopy(data)))
+    monkeypatch.setattr(provider, 'recall', recall)
+    monkeypatch.setattr(provider, 'remember', remember)
+    return SimpleNamespace(client=c, worker=state.recommendations, now=now, run=run, recall=recall, remember=remember)
+
+
+def plan(**overrides):
+    return {'summary': '确认交付范围', 'suggestions': ['发出清单'], 'sourceIds': [], 'questions': [],
+            'projects': [], 'tasks': [], 'observations': [], 'resolved': []} | overrides
+
+
+def question(c, text, *docs):
+    response = c.post('/api/assistant/questions', headers=ASSISTANT, json={
+        'question': text, 'options': ['是', '否'], 'sourceIds': [d['versionId'] for d in docs],
+        'context': '项目交付'})
+    assert response.status_code == 200, response.text
+    return response.json()['question']['id']
+
+
+def edit(c, doc):
+    response = c.post(f"/api/documents/{doc['id']}/versions", json={
+        'baseVersionId': doc['versionId'], 'content': '更正后的内容'})
+    assert response.status_code == 201, response.text
+    return response.json()['document']
+
+
+def test_owner_only_and_disabled_state(make_client):
+    c = make_client(api_token_hashes=_token_hashes('test-owner'),
+                    assistant_token_hashes=_token_hashes('test-assistant'))
+    for method, path in [('GET', HOME), ('POST', ASK), ('POST', PROJECTS), ('POST', TASKS + 'any')]:
+        assert c.request(method, path).status_code == 401
+        assert c.request(method, path, headers=ASSISTANT).status_code == 403
+    response = c.get(HOME, headers=OWNER)
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.json()['enabled'] is False
+    assert c.post(ASK, json={'question': '你好'}, headers=OWNER | KEY).status_code == 503
+
+
+def test_followup_provenance_and_idempotent_retry(assistant):
+    c = assistant.client
+    doc = create(c, '项目代号 QZM，需要准备迁移报告', captured='2026-08-09T12:00:00+08:00')
+    for i in range(9):
+        create(c, f'其他记录 {i}')
+    reply = {'answer': '准备迁移报告', 'searches': [], 'sourceIds': [doc['versionId']]}
+    assistant.run.side_effect = [{'searches': ['QZM']}, reply, reply]
+    body = {'question': '代号是什么？'}
+    assert c.post(ASK, json=body).status_code == 400
+    response = c.post(ASK, json=body, headers=KEY)
+    assert response.status_code == 200, response.text
+    assert response.headers['cache-control'] == 'no-store'
+    msg = response.json()['message']
+    assert msg['answer'] == reply['answer']
+    assert msg['sources'] == [{'documentId': doc['id'], 'versionId': doc['versionId'],
+                               'excerpt': doc['content'], 'capturedAt': doc['capturedAt']}]
+    first, second = [call.args[0] for call in assistant.run.call_args_list]
+    assert first['extended'] is False and second['extended'] is True
+    assert doc['versionId'] not in {n['id'] for n in first['notes']}
+    assert doc['versionId'] in {n['id'] for n in second['notes']}
+    assert c.post(ASK, json=body, headers=KEY).json() == response.json()
+    followup = {'question': '还要做什么？', 'threadId': msg['threadId']}
+    assert c.post(ASK, json=followup, headers=KEY).status_code == 409
+    another = {'Idempotency-Key': 'test-followup'}
+    assert c.post(ASK, json=followup | {'threadId': 'missing'}, headers=another).status_code == 404
+    assistant.now.return_value += timedelta(seconds=1)
+    next_msg = c.post(ASK, json=followup, headers=another).json()['message']
+    assert next_msg['threadId'] == msg['threadId']
+    assert assistant.run.call_count == 3
+    last = assistant.run.call_args.args[0]
+    assert last['history'] == [body | {'answer': msg['answer']}]
+    assert doc['versionId'] in {n['id'] for n in last['notes']}
+    assert c.get(HOME).json()['messages'] == [msg, next_msg]
+    edit(c, doc)
+    assert all(not row['sources'] for row in c.get(HOME).json()['messages'])
+
+
+@pytest.mark.parametrize('failure', ['fabricated', 'not-shown', 'superseded', 'repeat-search'])
+def test_rejects_unverifiable_replies_without_creating_a_turn(assistant, failure):
+    c = assistant.client
+    doc = create(c, '候选来源', captured='2026-01-01T00:00:00Z')
+    if failure == 'not-shown':
+        for i in range(10):
+            create(c, f'新记录 {i}')
+
+    def reply(packet):
+        if failure == 'superseded':
+            edit(c, doc)
+        return {'answer': '未核实的结果', 'sourceIds': ['missing' if failure == 'fabricated' else doc['versionId']],
+                'searches': ['重复搜索'] if failure == 'repeat-search' else []}
+
+    assistant.run.side_effect = reply
+    response = c.post(ASK, headers=KEY, json={'question': '现在做什么？'})
+    assert response.status_code == 502 and '未核实' not in response.text
+    assert c.get(HOME).json()['messages'] == []
+    assert assistant.run.call_count == (2 if failure == 'repeat-search' else 1)
+
+
+def test_memory_outage_keeps_local_sources_and_schedule_available(assistant):
+    c = assistant.client
+    doc = create(c, '原定周五交付')
+    target = {'precision': 'day', 'value': '2027-01-05'}
+    assert c.put(f"/api/documents/{doc['id']}/target-time", headers=ASSISTANT, json={
+        'versionId': doc['versionId'], 'targetTime': target}).status_code == 200
+    assistant.recall.side_effect = RemoteError('模拟连接错误')
+    assistant.run.return_value = {'answer': '核对交付时间', 'searches': [], 'sourceIds': [doc['versionId']]}
+    for i in range(2):
+        response = c.post(ASK, headers={'Idempotency-Key': f'outage-{i}'}, json={'question': '本周还有什么？'})
+        assert response.status_code == 200 and response.json()['message']['sources'][0]['excerpt'] == doc['content']
+    assistant.recall.assert_called_once()
+    assert assistant.run.call_args.args[0]['schedule'][0]['target'] == target['value']
+    assert c.get(HOME).json()['message']
+
+
+def test_daily_weekly_windows_revisit_analyzed_notes_and_cancel_obsolete_questions(assistant, db):
+    c, worker = assistant.client, assistant.worker
+    first = create(c, '周一', captured='2026-12-27T16:00:00Z')
+    last = create(c, '周日', captured='2027-01-03T15:59:59Z')
+    create(c, '下周一', captured='2027-01-03T16:00:00Z')
+    old = create(c, '旧笔记', captured='2025-01-01T12:00:00Z')
+    assistant.now.return_value = MONDAY - timedelta(hours=4)
+    revised = edit(c, old)
+    assert put_analysis(c, last, **ANALYSIS).status_code == 200
+    qid = question(c, '已经交付了吗？', last)
+    assistant.run.return_value = plan(sourceIds=[last['versionId']], resolved=[qid], observations=[OBSERVATION])
+    assistant.now.return_value = MONDAY - timedelta(seconds=1)
+    worker.schedule()
+    assert not worker.process_one()
+    assistant.now.return_value = MONDAY
+    worker.schedule()
+    worker.schedule()
+    assert worker.process_one() and worker.process_one()
+    worker.schedule()
+    assert not worker.process_one()
+    packets = {p.args[0]['kind']: p.args[0] for p in assistant.run.call_args_list}
+    assert packets['day']['period'] == '2027-01-03'
+    assert packets['week']['period'] == '2026-12-28'
+    day_ids = {last['versionId'], revised['versionId']}
+    assert {n['id'] for n in packets['day']['notes']} == day_ids
+    assert {n['id'] for n in packets['week']['notes']} == day_ids | {first['versionId']}
+    reviews = c.get(HOME).json()['reviews']
+    assert [r['kind'] for r in reviews] == ['day', 'week']
+    assert all(r['sources'][0]['versionId'] == last['versionId'] and r['suggestions'] == ['发出清单'] for r in reviews)
+    assert db.analysis_runs.count_documents({'ok': True}) == 2
+    assert not c.get('/api/questions').json()['questions']
+    assert question(c, '已经交付了吗?', last) == qid
+    assert db.assistant_questions.find_one({'_id': qid})['status'] == 'resolved'
+    assert db.profile_items.count_documents({'status': 'pending'}) == 1
+    assert not c.get('/api/assistant/profile', headers=ASSISTANT).json()['evidence']
+
+
+def test_period_checkpoint_survives_interruption_without_repeating_the_model(assistant, db, monkeypatch):
+    c, worker = assistant.client, assistant.worker
+    doc = create(c, '安排回访', captured='2027-01-04T03:00:00+08:00')
+    assistant.now.return_value = MONDAY + timedelta(days=1)
+    assistant.run.return_value = plan(sourceIds=[doc['versionId']], questions=[
+        {'question': '需要提醒吗？', 'context': '', 'options': [], 'sourceIds': [doc['versionId']]}])
+    worker.schedule()
+    with monkeypatch.context() as patch:
+        patch.setattr(db.assistant_reviews, 'update_one', Mock(side_effect=AutoReconnect()))
+        with pytest.raises(AutoReconnect):
+            worker.process_one()
+    assert db.assistant_questions.count_documents({}) == 1
+    assistant.now.return_value += timedelta(minutes=7)
+    worker.schedule()
+    assert worker.process_one() and not worker.process_one()
+    assistant.run.assert_called_once()
+    assert db.assistant_questions.count_documents({}) == 1
+    assert len(c.get(HOME).json()['reviews']) == 1
+
+
+def test_schedule_repairs_interrupted_week_and_backfills_missed_days(assistant, monkeypatch):
+    worker = assistant.worker
+    assistant.now.return_value = MONDAY
+    enqueue = worker._enqueue
+
+    def stop_at_week(version_id, kind, key):
+        if kind == 'week':
+            raise AutoReconnect()
+        enqueue(version_id, kind, key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, '_enqueue', stop_at_week)
+        with pytest.raises(AutoReconnect):
+            worker.schedule()
+    assistant.now.return_value += timedelta(days=16)
+    for _ in range(4):
+        worker.schedule()
+    assert worker.jobs.count_documents({'kind': 'day'}) == 17
+    assert set(worker.jobs.distinct('key', {'kind': 'week'})) == {'2026-12-28', '2027-01-04', '2027-01-11'}
+
+
+def test_unknown_question_reference_retries_review_without_partial_writes(assistant, db):
+    c, worker = assistant.client, assistant.worker
+    doc = create(c, '安排回访', captured='2027-01-04T10:00:00+08:00')
+    assistant.now.return_value = MONDAY + timedelta(days=1)
+    ids = [doc['versionId']]
+    valid = plan(sourceIds=ids, projects=[{'name': '回访', 'summary': '计划中', 'sourceIds': ids}])
+    bad_question = {'question': '确认时间吗？', 'context': '', 'options': [], 'sourceIds': ['unseen']}
+    assistant.run.side_effect = [valid | {'questions': [bad_question]}, valid]
+    worker.schedule()
+    assert worker.process_one() and not worker.process_one()
+    assert db.analysis_runs.count_documents({'ok': False}) == 1
+    for collection in (db.assistant_reviews, db.assistant_labels, db.assistant_questions):
+        assert collection.count_documents({}) == 0
+    assistant.now.return_value += timedelta(minutes=1)
+    assert worker.process_one()
+    home = c.get(HOME).json()
+    assert len(home['reviews']) == len(home['projects']) == 1
+
+
+def test_manual_corrections_survive_new_inference_and_reject_old_sources(assistant, db):
+    c, worker = assistant.client, assistant.worker
+    doc = create(c, '确认交付范围', captured='2027-01-03T12:00:00+08:00')
+    ids = [doc['versionId']]
+    task = {'id': '', 'title': '准备报告', 'reason': '客户需要', 'project': '测试', 'status': 'open', 'sourceIds': ids}
+    result = plan(sourceIds=ids, projects=[{'name': '测试', 'summary': '讨论中', 'sourceIds': ids}], tasks=[task])
+    assistant.run.return_value = result
+    assistant.now.return_value = MONDAY
+    worker.schedule()
+    assert worker.process_one()
+    home = c.get(HOME).json()
+    [item] = home['tasks']
+    assert item['sources'] == home['projects'][0]['sources']
+    assert item['sources'][0]['versionId'] == ids[0]
+    path = TASKS + item['id']
+    assert c.post(path, json={'status': 'invalid'}).status_code == 400
+    assert c.post(TASKS + 'missing', json={'status': 'open'}).status_code == 404
+    assert c.post(path, json={'status': 'paused'}).json()['task']['status'] == 'paused'
+    manual = {'versionId': ids[0], 'project': '上线准备'}
+    assert c.post(PROJECTS, json=manual).json() == {'project': '上线准备'}
+    assistant.now.return_value += timedelta(minutes=1)
+    assistant.run.return_value = result | {'tasks': [task | {'id': item['id'], 'status': 'done'}]}
+    assert worker.process_one() and not worker.process_one()
+    home = c.get(HOME).json()
+    assert len(home['reviews']) == 2
+    [current] = home['tasks']
+    assert current['status'] == 'paused'
+    assert current['project'] == manual['project']
+    by_name = {p['name']: p for p in home['projects']}
+    assert by_name[manual['project']]['sources'] == current['sources']
+    assert by_name['测试']['sources'] == [] and not by_name['测试']['summary']
+    assert db.assistant_labels.find_one({'_id': ids[0]})['project'] == manual['project']
+    assert c.post(PROJECTS, json=manual | {'project': ''}).json() == {'project': ''}
+    edit(c, doc)
+    assert c.post(PROJECTS, json=manual).status_code == 409
+    assert not c.get(HOME).json()['tasks']
+    assert db.documents.find_one({'_id': ids[0]})['content'] == doc['content']
+
+
+@pytest.mark.parametrize('scope', ['none', 'single', 'multi', 'multi-edited', 'stale'])
+def test_answer_jobs_run_before_daily_schedule_and_only_correct_unambiguous_sources(assistant, db, scope):
+    c, worker = assistant.client, assistant.worker
+    first, second = create(c, '测试甲'), create(c, '测试乙')
+    primary = question(c, '需要提醒吗？', first)
+    extra = question(c, '给谁交付？', first)
+    shared = question(c, '两个任务有关联吗？', first, second)
+    general = question(c, '通常会核对范围吗？')
+    assert shared == question(c, '两个任务有关联吗?', second, first)
+    questions = {q['id']: q for q in c.get('/api/questions').json()['questions']}
+    assert len(questions) == 4
+    assert questions[general]['documentId'] is None
+    assert [s['versionId'] for s in questions[shared]['sources']] == [first['versionId'], second['versionId']]
+    if scope in ('stale', 'multi-edited'):
+        edit(c, first)
+    qid = {'none': general, 'single': primary, 'stale': primary, 'multi': shared, 'multi-edited': shared}[scope]
+    answer = {'action': 'answer', 'option': '是', 'text': '交付前先确认范围'}
+    assert c.post(f'/api/questions/{qid}/response', json=answer).status_code == 200
+    assert worker.inbox.get_nowait() == 'answer:' + qid
+    assistant.run.return_value = plan(analysis=ANALYSIS, observations=[OBSERVATION])
+    worker.schedule()  # Recover even if the immediate notification was lost.
+    assert worker.process_one()
+    worker.schedule()
+    assert not worker.process_one()
+    packet = assistant.run.call_args.args[0]
+    assert packet['kind'] == 'answer' and packet['feedback']['answer'] == '是 · 交付前先确认范围'
+    if scope in ('stale', 'multi-edited'):
+        assert first['versionId'] not in {n['id'] for n in packet['notes']}
+    assert db.document_analysis.count_documents({}) == (1 if scope == 'single' else 0)
+    if scope == 'single':
+        assert c.get(analysis_path(first)).json()['analysis']['tags'] == ANALYSIS['tags']
+    assert db.assistant_questions.find_one({'_id': extra})['status'] == 'pending'
+    assert c.get('/api/assistant/profile', headers=ASSISTANT).json()['evidence'][0]['observations'] == [OBSERVATION]
+    assert worker.sync_one() and not worker.sync_one()
+    assistant.remember.assert_called_once()
+    assert packet['feedback']['answer'] in assistant.remember.call_args.args[2]
+
+
+def test_nightly_indexes_api_and_restored_versions_without_memory_or_overwriting_targets(assistant, db):
+    c, worker = assistant.client, assistant.worker
+    assistant.now.return_value = MONDAY - timedelta(hours=4)
+    original = create(c, '还原原始任务')
+    newer = edit(c, original)
+    restored = c.post(f"/api/documents/{original['id']}/versions/{original['versionId']}/restore",
+                      json={'baseVersionId': newer['versionId']}).json()['document']
+    api = create(c, '单独上传的任务', captured='2026-02-22T08:00:00+08:00')
+    target = {'precision': 'day', 'value': '2027-01-08'}
+    assert c.put(f"/api/documents/{api['id']}/target-time", headers=ASSISTANT, json={
+        'versionId': api['versionId'], 'targetTime': target}).is_success
+    assistant.now.return_value = MONDAY
+    worker.schedule()
+    worker.reconcile()
+    worker.reconcile()
+    assert set(worker.jobs.distinct('key', {'kind': 'index'})) == {api['versionId'], restored['versionId']}
+    assistant.run.side_effect = lambda p: plan(analysis=ANALYSIS, recommendations=[], targetTime=None)
+    for _ in range(4):
+        assert worker.process_one()
+    assert not worker.process_one() and not worker.sync_one()
+    assert db.document_analysis.count_documents({}) == 2
+    assert db.document_target_times.find_one({'_id': api['versionId']})['targetTime'] == target
+    assert not db.document_analysis.find_one({'_id': original['versionId']})
+    assistant.remember.assert_not_called()
+
+
+def test_next_step_can_cite_old_task_and_keep_correct_project_case(assistant):
+    c = assistant.client
+    original = create(c, '只有十分钟也能完成的事情', captured='2026-01-01T09:00:00+08:00')
+    ids = [original['versionId']]
+    c.post('/api/projects', headers=KEY, json={'name': 'Atlas', 'keywords': ['测试']}).raise_for_status()
+    state = c.app.state.copilot.state
+    state.apply(plan(projects=[{'name': 'atlas', 'sourceIds': ids, 'summary': '准备中'}],
+                     tasks=[{'id': '', 'title': '复核订单', 'reason': '要交付', 'sourceIds': ids,
+                             'project': 'Atlas', 'status': 'open'}]), 'day', assistant.now())
+    for i in range(10):
+        create(c, f'新的记事 {i}')
+    projects = c.get(HOME).json()['projects']
+    assert len(projects) == 1 and projects[0]['name'] == 'Atlas' and projects[0]['summary'] == '准备中'
+    assert c.get('/api/documents', params={'q': 'Atlas'}).json()['documents'][0]['versionId'] == ids[0]
+    assistant.run.side_effect = [{'searches': ['找不到的内容']},
+                                 {'answer': '先复核订单', 'sourceIds': ids, 'searches': []}]
+    response = c.post(ASK, headers=KEY, json={'question': '现在做什么？'})
+    assert response.json()['message']['sources'][0]['versionId'] == ids[0]
+
+
+def test_project_decisions_and_review_hints_follow_active_versions(assistant, db):
+    c = assistant.client
+    original = create(c, '测试备忘')
+    project = c.post('/api/projects', headers=KEY, json={'name': '归档', 'keywords': ['备忘']}).json()['project']
+    row = {'documentId': original['id'], 'versionId': original['versionId'], 'kind': 'paused',
+           'reason': '暂时缺货', 'nextStep': '等待库存'}
+    c.post(f"/api/projects/{project['id']}/entries", headers=KEY, json=row).raise_for_status()
+    db.assistant_reviews.insert_one({'kind': 'day', 'date': '2027-01-02', 'sourceIds': [original['versionId']],
+                                      'summary': '复查物料', 'suggestions': []})
+    assistant.run.return_value = {'answer': '待核实', 'sourceIds': [], 'searches': []}
+    def ask(key):
+        c.post(ASK, headers={'Idempotency-Key': key}, json={'question': '今天做什么？'}).raise_for_status()
+        return ' '.join(assistant.run.call_args.args[0]['context'])
+
+    before = ask('before-edit')
+    assert '暂时缺货' in before and '复查物料' in before
+    edit(c, original)
+    after = ask('after-edit')
+    assert '暂时缺货' not in after and '复查物料' not in after
+
+
+@pytest.mark.integration
+def test_real_mongo_migrates_questions_and_replays_concurrent_jobs(settings, real_db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    monkeypatch.setattr(Recommendations, 'start', lambda self: None)
+    conf = replace(settings, api_token_hashes=_token_hashes('test-owner'),
+                   assistant_token_hashes=_token_hashes('test-assistant'))
+    collection = real_db.assistant_questions
+    collection.create_index('versionId', unique=True, name='question_version')
+    with TestClient(create_app(conf, real_db), headers=OWNER) as c:
+        doc = create(c, '老记录')
+        first = question(c, '已经做好了吗？', doc)
+        collection.update_one({'_id': first}, {'$unset': {'sourceIds': '', 'identity': ''}})
+        assert c.post(f'/api/questions/{first}/response', json={'action': 'answer', 'text': '办好了'}).is_success
+        collection.create_index('versionId', unique=True, name='question_version')
+    with TestClient(create_app(conf, real_db), headers=OWNER) as c:
+        assert 'question_version' not in collection.index_information()
+        assert question(c, '已经做好了吗？', doc) == first
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: question(c, '需要跟进吗？', doc), range(8)))
+        assert len(set(results)) == 1 and first not in results
+        assert collection.count_documents({}) == 2
+        assert collection.find_one({'_id': first})['answer']['text'] == '办好了'
+        assert question(c, '以后怎么叫你？') != question(c, '还要补充什么？')
+        state = c.app.state.copilot.state
+        ids = [doc['versionId']]
+        update = plan(projects=[{'name': 'Atlas', 'sourceIds': ids, 'summary': '完成'}],
+                      tasks=[{'id': '', 'title': '检查结果', 'reason': '要交付', 'sourceIds': ids,
+                              'project': 'Atlas', 'status': 'open'}])
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda _: state.apply(update, 'day', MONDAY), range(8)))
+        assert len(state.project_list()) == len(state.task_list()) == 1

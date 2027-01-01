@@ -28,8 +28,8 @@ async function api(context, endpoint, { method = 'GET', assistant = false, data 
   return response.json();
 }
 
-async function prepare(browser, viewport = { width: 1200, height: 900 }) {
-  const context = await browser.newContext({ viewport, permissions: ['camera'], timezoneId: 'America/Los_Angeles' });
+async function prepare(browser, viewport = { width: 1200, height: 900 }, serviceWorkers = 'allow') {
+  const context = await browser.newContext({ viewport, serviceWorkers, permissions: ['camera'], timezoneId: 'America/Los_Angeles' });
   const health = await context.request.get(BASE + '/health');
   assert.equal(health.headers()['x-memory-browser-fixture'], fs.readFileSync(path.join(FIXTURE, 'fixture-id'), 'utf8'),
     'Browser writes must target the fixture in MEMORY_SMOKE_FIXTURE_DIR');
@@ -985,6 +985,146 @@ async function recommendations(browser) {
   await page.keyboard.press('Escape');
   await nav(page, '记录').click();
   await page.locator('.recent-recommendation').waitFor({ state: 'hidden' });
+  // Use the real owner routes and background worker. Only the remote model and
+  // memory provider are stubbed by --recommendations in the fixture process.
+  await nav(page, '助理').click();
+  await button(page, '今天先做什么？').click();
+  await page.locator('.assistant-turn pre').getByText('周五讨论搜索改进。').waitFor();
+  await page.locator('.assistant-turn summary').click();
+  await page.locator('.assistant-turn').getByText('周五 - 讨论搜索改进', { exact: false }).first().waitFor();
+  const task = page.getByRole('checkbox', { name: '完成准备搜索改进方案' });
+  await task.click();
+  await page.locator('.past-tasks > summary').click();
+  await page.getByLabel('准备搜索改进方案的状态').selectOption('waiting');
+  await task.waitFor();
+  await button(page, '项目').click();
+  await page.locator('.assistant-overview').getByText('搜索优化', { exact: true }).waitFor();
+  await shot(page, 'assistant-live-api.png');
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
+// Keep agent requests offline. Source and history reads go through the real, isolated API.
+async function assistant(browser) {
+  const { page, context, errors } = await prepare(browser, { width: 320, height: 760 }, 'block');
+  const { document: note } = await api(context, '/api/ingest', { method: 'POST', data: { content: '测试甲 明天讨论迁移' } });
+  const { document: other } = await api(context, '/api/ingest', { method: 'POST', data: { content: '测试乙 周五交付 ' + Date.now() } });
+  const sources = [note, other].map(doc => ({ documentId: doc.id, versionId: doc.versionId,
+    excerpt: doc.content, capturedAt: doc.capturedAt }));
+  await api(context, '/api/documents/' + note.id + '/versions', { method: 'POST',
+    data: { content: '测试甲 已改期', baseVersionId: note.versionId } });
+  const questions = [
+    { id: 'first', question: '你最常用哪个名称？', context: '用于识别项目简称', options: ['候选甲', '候选乙'] },
+    { id: 'next', question: '两条记录属于同一项目吗？', options: [], sources },
+  ];
+  const submitted = [], asks = [], messages = [];
+  const task = { id: 'plan', title: '确认会议日期', project: '客户迁移', status: 'open', reason: '会议时间有变化', sources };
+  let project = '待确认项目';
+  const overview = { enabled: true, message: '', messages, tasks: [task],
+    projects: [{ name: '客户迁移', summary: '等待客户确认', sources }],
+    reviews: [
+      { kind: 'day', date: '2027-01-03', summary: '会议改期', suggestions: ['核对日程'], sources },
+      { kind: 'week', date: '2026-12-28', summary: '本周已交付测试报告', suggestions: [], sources },
+    ] };
+  await page.route('**/api/questions', route => route.fulfill({ json: { questions, nextCursor: null } }));
+  await page.route('**/api/questions/*/response', route => {
+    submitted.push(route.request().postDataJSON());
+    return route.fulfill({ json: { question: questions.shift() } });
+  });
+  await page.route('**/api/documents?*', async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const doc of json.documents) if (doc.id === other.id) doc.project = project;
+    await route.fulfill({ response, json });
+  });
+  await page.route('**/api/copilot', route => route.fulfill({ json: overview }));
+  await page.route('**/api/copilot/projects', route => {
+    const body = route.request().postDataJSON();
+    assert.equal(body.versionId, other.versionId);
+    project = body.project;
+    return route.fulfill({ json: { project } });
+  });
+  await page.route('**/api/copilot/tasks/plan', route => {
+    task.status = route.request().postDataJSON().status;
+    return route.fulfill({ json: { task } });
+  });
+  await page.route('**/api/copilot/ask', route => {
+    const req = route.request();
+    const json = req.postDataJSON();
+    asks.push({ ...json, key: req.headers()['idempotency-key'] });
+    if (asks.length === 1) return route.fulfill({ status: 503, json: { error: '暂时无法问答' } });
+    const message = { id: String(asks.length), threadId: json.threadId || 'thread-' + asks.length, question: json.question,
+      answer: '第' + messages.length + '轮，先确认会议日期。', createdAt: note.capturedAt, sources };
+    messages.push(message);
+    return route.fulfill({ json: { message } });
+  });
+  await page.goto(BASE);
+  await page.getByRole('radio', { name: '候选甲' }).check();
+  await button(page, '提交回答').click();
+  await heading(page, '两条记录属于同一项目吗？').waitFor();
+  await page.locator('.questions .citations summary').click();
+  assert.equal(await page.locator('.questions .citation').count(), 2);
+  await page.locator('#answer-text').fill('是的');
+  await button(page, '提交回答').click();
+  await button(page, '看看有没有新问题').waitFor();
+  assert.equal(submitted[0].option, '候选甲');
+  assert.equal(submitted[1].text, '是的');
+  questions.push({ id: 'extra', question: '还有其他别名吗？', options: [] });
+  await button(page, '看看有没有新问题').click();
+  await heading(page, '还有其他别名吗？').waitFor();
+  await editor(page).fill('保留记录草稿');
+  await nav(page, '助理').click();
+  await page.getByText('核对日程').waitFor();
+  await shot(page, 'assistant-mobile.png');
+  const prompt = page.getByRole('textbox', { name: '问助理' });
+  await button(page, '今天先做什么？').click();
+  await page.getByText('暂时无法问答').waitFor();
+  assert.equal(await prompt.inputValue(), '今天先做什么？');
+  await button(page, '发送').click();
+  await page.getByText('第0轮，先确认会议日期。').waitFor();
+  assert.ok(asks[0].key);
+  assert.deepEqual(asks[0], asks[1]);
+  await page.locator('.assistant-turn .citations summary').click();
+  await button(page.locator('.assistant-turn'), '查看原文').first().click();
+  const old = page.getByRole('dialog', { name: '引用的历史版本' });
+  await old.getByText('测试甲 明天讨论迁移').waitFor();
+  await page.keyboard.press('Escape');
+  await prompt.fill('什么时间？');
+  await nav(page, '记录').click();
+  assert.equal(await editor(page).inputValue(), '保留记录草稿');
+  await page.goBack();
+  await prompt.focus();
+  assert.equal(await prompt.inputValue(), '什么时间？');
+  await prompt.press('Control+Enter');
+  await page.getByText('第1轮，先确认会议日期。').waitFor();
+  assert.equal(asks[2].threadId, 'thread-2');
+  await button(page, '新对话').click();
+  await button(page, '最近对话').click();
+  await page.getByRole('dialog').getByText('什么时间？').click();
+  await page.getByText('第0轮，先确认会议日期。').waitFor();
+  await page.getByRole('checkbox', { name: '完成确认会议日期' }).click();
+  await page.locator('.past-tasks > summary').click();
+  assert.equal(task.status, 'done');
+  await page.getByLabel('确认会议日期的状态').selectOption('waiting');
+  await page.getByRole('checkbox', { name: '完成确认会议日期' }).waitFor();
+  assert.equal(task.status, 'waiting');
+  await button(page, '项目').click();
+  await page.getByText('等待客户确认').waitFor();
+  await button(page, '每天').click();
+  await page.getByText('会议改期').waitFor();
+  await button(page, '每周').click();
+  await page.getByText('本周已交付测试报告').waitFor();
+  for (const width of [320, 393, 432, 651, 760, 830, 1024]) {
+    await page.setViewportSize({ width, height: 830 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+  }
+  await shot(page, 'assistant-desktop.png');
+  await clickMemory(page, other.content);
+  await button(entry(page, other.content), project).click();
+  await page.getByRole('dialog').getByLabel('项目名称').fill('客户迁移');
+  await button(page.getByRole('dialog'), '保存').click();
+  await button(entry(page, other.content), '客户迁移').waitFor();
+  assert.equal(project, '客户迁移');
   assert.deepEqual(errors, []);
   await context.close();
 }
@@ -994,6 +1134,11 @@ async function run() {
   const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || 'chrome',
     args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   try {
+    if (process.env.MEMORY_SMOKE_ASSISTANT_ONLY === '1') {
+      await assistant(browser);
+      process.stdout.write('助理问答、来源核对、项目和事项纠正、连续答题通过\n');
+      return;
+    }
     if (process.env.MEMORY_SMOKE_RECOMMENDATIONS_ONLY === '1') {
       await recommendations(browser);
       process.stdout.write('整理推荐预览、保留原文、确认采用及版本历史通过\n');
@@ -1025,6 +1170,8 @@ async function run() {
     process.stdout.write('单图回执重放、并行上传中断与重试通过\n');
     await privateWorkflows(browser);
     process.stdout.write('个人画像、历史整理、分钟延期、回顾和项目追踪通过\n');
+    await assistant(browser);
+    process.stdout.write('助理问答、来源核对、项目和事项纠正、连续答题通过\n');
   } finally {
     await browser.close();
     shellMode('current');

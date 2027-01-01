@@ -1,0 +1,82 @@
+# Memory 的 AAE 助理
+
+这个目录是一个 TypeScript / LangGraph 工作区。主应用只向云端发出请求，云端工具不需要连接私人服务器。主应用仍负责计时、重试、版本核对和写入。部署此工作区后，在主应用配置 `AAE_WORKSPACE_ID` 才会调用它。
+
+## 本地验证
+
+在 `agent/` 下使用 Node.js 24.22.3 及以上、npm 11.10 及以上。前端仍按主项目使用 Node.js 22。
+
+```sh
+npm ci --ignore-scripts --no-fund --no-audit
+npm test
+npm run smoke
+```
+
+- `npm test` 在内存中模拟模型传输，验证真实 LangChain 的工具参数、响应格式和全部五种任务。覆盖并发读取隔离、未授权的工具、无效引用、二次检索和长输入。
+- `npm run smoke` 只用随机回环端口、临时凭据和虚构笔记，启动实际 SDK 入口。模拟编排器回复模型结果，检查工具调度、回传证据和最终 JSON。不会连接数据库、实际模型或云端。
+- 这两项测试均不验证云上镜像、托管工作流持久化、记忆提取或召回质量。
+
+## 云端设置
+
+### 1. 绑定工作区
+
+按 [AAE 安装和登录](https://www.mongodb.com/docs/agentengine/build/install-authenticate/) 安装 CLI。在当前 `agent/` 目录执行下列命令，确认绑定的是用于 Memory 的那个项目。已有对应工作区时可在 `init` 时指定 `--workspace-id`。
+
+```sh
+agentengine auth login
+agentengine init
+```
+
+在 AAE 确认项目已连接 Atlas，所需的 `MONGODB_URI`、`VOYAGE_API_KEY` 和 `LLM_API_KEY` 已在项目私有配置中设置。若确需新增模型凭据，使用交互式 `agentengine secret set LLM_API_KEY --project-scope`，避免将值写入命令行或项目文件。工作区需能够调用 OpenAI Responses API、工具和结构化输出。默认使用 `gpt-6.2-sol`。如需换模型，设置 `MEMORY_MODEL`，并在 `agent.yaml` 的两个 `secrets` 列表中同时添加该名称，再重新部署。
+
+### 2. 核对项目记忆服务
+
+先运行 `agentengine memory status`。若已有可用服务并启用了所需提取类型，沿用现有设置。否则按 [项目级 Memory 配置](https://www.mongodb.com/docs/agentengine/add-features/memory/)准备专用的 `project-config.yaml`。配置对整个 AAE 项目生效，有现有配置时保留原来的嵌入模型、维度及其他设置。下列片段仅说明这里用到的字段。
+
+```yaml
+memory:
+  voyage:
+    model: voyage-4-large
+    dimension: 1024
+  extraction_llm:
+    provider: openai
+    api_key_secret: LLM_API_KEY
+  extraction:
+    enabled: [semantic, episodic, procedural, taxonomic]
+```
+
+仅需变更项目配置时，指定准备好的配置文件，等待服务就绪。
+
+```sh
+agentengine memory configure "$PROJECT_CONFIG_PATH"
+agentengine memory apply --wait
+agentengine memory status
+```
+
+`agent.yaml` 保持 `features.memory: false`。每个工作区请求都含调度指令、候选笔记和已有推断。Memory 主应用主动调用同一项目的记忆接口，在用户范围内召回并选择性写入，避免平台把这些请求整包当成日常对话进行提取。平台仍可能保存执行检查点和追踪数据。长期提取在后台完成，写入成功仅表示已接收，效果要通过后续召回来验证。详见 [Memory 提取机制](https://www.mongodb.com/docs/agentengine/add-features/memory-extraction/)。
+
+### 3. 部署并验证
+
+[构建目录](https://www.mongodb.com/docs/agentengine/deploy/agent-image/)应为 `agent/`。先检查所选工作区、Atlas 连接和所需变更。下面的命令会[构建并部署](https://www.mongodb.com/docs/agentengine/cli/agentengine_deploy/)当前目录的代码，随后用虚构资料发起一次真实的模型调用。
+
+```sh
+agentengine deploy --build
+agentengine invoke '{"kind":"ask","now":"2027-01-01T10:00:00+08:00","question":"那份练习材料做到哪了？","notes":[{"id":"example1","capturedAt":"2027-01-01T09:00:00+08:00","text":"练习材料初稿完成，等同事反馈。"}]}' --json
+```
+
+检查答复中的 `sourceIds` 是否包含 `example1`，且没有把等待反馈说成全部完成。主应用需要同一项目的服务账号、项目 ID 和工作区 ID，具体变量见[主文档](../README.md)。切换前保留上一个可用构建 ID。如果需要回退本工作区，核对 ID 后运行 `agentengine deploy --build-id "$PREVIOUS_BUILD_ID"`。回退不会撤销已有的记忆写入。
+
+## 运行协议
+
+主应用用 [invoke](https://www.mongodb.com/docs/agentengine/deploy/invoke-agent/) 提交 `message`，内容是一个 JSON 字符串。成功时 `response` 也是 JSON 字符串。每次请求单独运行，历史由主应用显式携带。成功后调用 `finishSession()` 释放占用。单个输入校验上限为 2 MiB，仍受平台和模型实际限制。
+
+| kind | 主要输入 | 输出约定 |
+|---|---|---|
+| `ask` | 问题、近期对话、可读取的资料 | [ask.json](prompts/ask.json) |
+| `note` | 当前笔记、图片识别和可选的改写请求 | [review.json](prompts/review.json) 加 [note.json](prompts/note.json) |
+| `day`、`week` | 当地周期起始日期、笔记和日程 | [review.json](prompts/review.json) |
+| `answer` | 用户回答和可选的原始笔记 | [review.json](prompts/review.json) 加 [answer.json](prompts/answer.json) |
+
+首次问答中，模型先看简短目录，从 `read_notes`、`read_projects`、`read_schedule` 中选用本次有资料的工具。工具在 Agent 沙箱读取当前请求的笔记、事项与日程，不接受网址、凭据和任意查询。模型调用走工具沙箱。若原始证据不足，可通过 `searches` 请求主应用补查最多三个关键词。第二次请求带 `extended: true`，直接依据补充后的资料答复。
+
+每次只输出结构化结果。来源 ID 必须来自本次读取的笔记或日程。模型只能提出整理建议和待答问题，记录改写仍需所有者在 Memory 明确采用。

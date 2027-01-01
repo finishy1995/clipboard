@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { createRoot } from 'react-dom/client';
 import { createComposerDraft } from './composer-draft.js';
 import { Composer } from './composer.jsx';
+import { Copilot } from './copilot.jsx';
 import { useDocumentActions } from './document-card.jsx';
 import { Goals, useGoalWeeks } from './goals.jsx';
 import { Memory } from './memory.jsx';
@@ -15,8 +16,10 @@ import { Settings, TASKS } from './settings.jsx';
 import { SystemStatus } from './status.jsx';
 import './style.css';
 import './insights.css';
+import './copilot.css';
 
-const PAGES = [['memory', '回忆'], ['record', '记录'], ['target', '目标'], ['review', '回顾'], ['settings', '设置']];
+const PAGES = [['memory', '回忆'], ['record', '记录'], ['assistant', '助理'],
+  ['target', '目标'], ['review', '回顾'], ['settings', '设置']];
 const personal = page => page === 'profile' || page === 'events';
 const taskFor = page => TASKS.find(task => page === 'settings-' + task.key);
 
@@ -41,6 +44,7 @@ function App() {
   const [notice, setNotice] = useState(null);
   const [image, setImage] = useState(null);
   const [questionDirty, setQuestionDirty] = useState(false);
+  const [assistantDirty, setAssistantDirty] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editDirty, setEditDirty] = useState(false);
   const [camera, setCamera] = useState(false);
@@ -73,7 +77,7 @@ function App() {
   });
   const install = useInstall();
   const updates = useShellUpdates(Boolean(draftBusy ||
-    questionDirty || settingsDirty || editing || camera || statusOpen || installHelp || image || formOpen));
+    questionDirty || assistantDirty || settingsDirty || editing || camera || statusOpen || installHelp || image || formOpen));
 
   useEffect(() => {
     draft.restore();
@@ -96,11 +100,11 @@ function App() {
   }, [draft]);
 
   useEffect(() => {
-    if (!formOpen && !settingsDirty && !questionDirty && !editDirty && draftBusy !== 'saving') return;
+    if (!formOpen && !settingsDirty && !questionDirty && !assistantDirty && !editDirty && draftBusy !== 'saving') return;
     const warn = event => { event.preventDefault(); event.returnValue = true; };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [settingsDirty, editDirty, questionDirty, draftBusy, formOpen]);
+  }, [settingsDirty, editDirty, questionDirty, assistantDirty, draftBusy, formOpen]);
 
   function navigate(event, next) {
     if (event.button !== 0 || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -154,8 +158,11 @@ function App() {
       <div hidden={page !== 'record'}>
         <Composer active={page === 'record'} draft={draft} onCamera={setCamera} />
         {recent && <RecentRecommendation key={recent.versionId} doc={recent}
-          active={page === 'record' && !reviewing} open={actions.recommendations} />}
-        <Questions active={page === 'record'} onDirty={setQuestionDirty} />
+          active={!reviewing} open={actions.recommendations} onReady={() => { changed(); goalWeeks.refresh(); }} />}
+        <Questions active={page === 'record'} onDirty={setQuestionDirty} revision={revision} />
+      </div>
+      <div hidden={page !== 'assistant'}>
+        <Copilot active={page === 'assistant'} revision={revision} onDirty={setAssistantDirty} />
       </div>
       <div hidden={page !== 'target'}><Goals active={page === 'target'} goalWeeks={goalWeeks} actions={actions} /></div>
       {page === 'review' && <Review revision={revision} changed={changed} />}

@@ -19,7 +19,7 @@
 1. 在隔离环境运行测试（见 README“测试与验证”）。生产应用、数据库、凭据和数据卷都不能作为测试目标。
 2. 从生产宿主机只读检查容器、健康状态和记录数量。
 3. 运行一次 `scripts/backup_memory.py`，并把 `Dockerfile`、`.dockerignore`、`AGENTS.md`、`README.md`、
-   `app`、`scripts`、`static`、`frontend`（如存在）和 `tests` 的版本化文件备份到 `.deploy-backups/<时间戳>/`。
+   `app`、`agent/prompts`、`scripts`、`static`、`frontend`（如存在）和 `tests` 的版本化文件备份到 `.deploy-backups/<时间戳>/`。
 4. 只更新程序文件，不覆盖 `compose.yaml`、`.env`、部署备份或数据卷。首次上线 v0.1.0 时，把生产 `compose.yaml`
    的镜像标签改为 `memory:latest`，之后发版不再修改。
 5. `docker compose up -d --build clipboard`，只重建应用服务。
@@ -27,18 +27,21 @@
    然后打上版本标签供回滚：`docker tag memory:latest memory:v$(python3 -c 'import app; print(app.__version__)')`。
 7. 从生产宿主机只读检查 `/service-worker.js` 的缓存名和 `/api/health/storage`。公网和最终验收由用户负责。
 
-### 实时整理推荐（开发分支，待部署）
+### AAE 个人助理（开发分支，应用待上线）
 
-- 配置项见 README「实时整理推荐」。只在服务器私有 `.secrets/memory.env` 设置 OpenAI 密钥、AAE 项目和服务账号。
-  长期运行建议用服务账号的客户端 ID 和密钥换取短期令牌。确认 AAE Memory 运行环境已就绪，启用了语义和事件提取，
-  并为本实例分配独立的 `MEMORY_USER_ID`。配置 OpenAI 后，新手动记录会留下处理请求，补齐 AAE 配置重启后将处理积压的当前版本。
-- 继续只运行一个 uvicorn 进程。Mem0 OSS 嵌入应用，首次使用时在 `MEM0_DIR` 初始化本地 Qdrant 和 SQLite。
-  目录应为应用用户独占、可写且持久化，默认在 `/data/hot/mem0`。不对外监听，不连接 Mem0 Platform，向量由 OpenAI 计算。
-  原有异地备份的文件路径不包括这个目录，需在停写且应用已关闭时另行备份或恢复整个目录。不可让多个进程同时打开同一目录。
-- 应用启动时为手动任务和到期时间建索引，`document_recommendations` 纳入数据库备份。原始记录不做批量回填。
-  部署前在隔离环境验证生成、确认、断网重试及双路记忆写入。部署后仅做既有宿主机只读检查，公网和实际记录验收由所有者进行。
-- 回滚时保留任务集合和 Mem0 目录，切回上一版应用镜像。旧版忽略新增标记，确认过的内容仍是普通历史版本链。
-  回滚不会撤销已发送到外部服务的内容。夜间整理和日历、Garmin 服务不需要变更。
+- 为 AAE Memory 配置专用数据库用户，授权范围按项目需求单独核对。
+  用虚构数据验证接收、跨会话召回和引用核对。
+  未部署云端工作区或生产应用。AAE 接口返回的集群信息未包含备份开关，上线前需核实 Atlas Cloud Backup 的状态、保留周期及可恢复性。
+- 服务器私有配置见 README「个人助理」。使用稳定的 `MEMORY_USER_ID` 和 AAE 服务账号。应用的 `MONGO_URI` 仍指向自己的记录库。
+  AAE 项目的 `MONGODB_URI` 独立配置。本地增加一个 URI 不会触发切换或迁移。后续更换集群前应核对连接、备份和存量记忆。
+- 上线镜像必须包括 `agent/prompts/`，保留单 uvicorn 进程。默认应用调用模型，AAE 提供长期记忆。
+  需要使用云端工具时，先按 [Agent 部署说明](agent/README.md) 验证工作区，再设置 `AAE_WORKSPACE_ID`。
+  删除这一项即可切回应用调用模型。不要将服务器私有目录或整个仓库上传到工作区。
+- 内置助理配置完整后，旧整理脚本的 `--scheduled` 自动跳过。检查既有定时入口，避免同时运行未带该参数的旧脚本。日历和 Garmin 不变。
+  应用新增集合随现有整库备份导出。隔离试用入口仅用于开发，使用临时存储，不参与生产备份。
+- **回滚注意**　启动时将 `assistant_questions` 旧的按版本唯一索引换为按问题内容和来源去重，保留旧问题和回答。
+  一旦同一版本有多个问题或有多道无来源题，旧镜像重建 `question_version` 会失败。回滚前在独立恢复库验证，旧版本程序需保留新索引逻辑并兼容无来源的问题。
+  也可以先停用内置助理配置、保留当前应用版本。不得为回滚删除问题或版本。回滚应用不会撤销云端已接收的内容。
 
 ### 启用 Dot 整理
 

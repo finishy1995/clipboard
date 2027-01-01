@@ -21,7 +21,7 @@ class TaskSettings:
         local = utcnow().astimezone(self.calendar.zone)
         schedule = self._analysis_time()
         midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
-        due = (local.strftime('%H:%M') >= schedule and
+        due = (not self.config.recommendations_configured and local.strftime('%H:%M') >= schedule and
                self.db.analysis_runs.find_one({'finishedAt': {'$gte': midnight}}, {'_id': 1}) is None)
         return {'due': due, 'schedule': schedule}
 

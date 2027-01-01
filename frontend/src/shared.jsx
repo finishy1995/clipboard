@@ -7,6 +7,8 @@ export const useWorkspace = () => useContext(Workspace);
 
 export function Icon({ name }) {
   const paths = {
+    assistant: 'M6 18 3 21V7a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H6Z M8 11h.1m3.9 0h.1m3.9 0h.1',
+    send: 'M12 20V4 m-7 7 7-7 7 7',
     review: 'M4 4h16v16H4z M8 15v-3 M12 15V8 M16 15v-5',
     project: 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M12 11v6m-3-3h6',
     memory: 'M12 3 3 7.5l9 4.5 9-4.5z M3 12l9 4.5 9-4.5 M3 16.5 12 21l9-4.5',

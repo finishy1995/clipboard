@@ -3,6 +3,7 @@ import { api, documentPath } from './api.js';
 import { byteLength, formatShortTime, formatTime, randomKey } from './format.js';
 import { MAX_TEXT_BYTES } from './composer-draft.js';
 import { Postpone } from './postpone.jsx';
+import { Editor, useRead, useWrite } from './private.jsx';
 import { ProjectEditor } from './projects.jsx';
 import { RecommendationDialog } from './recommendations.jsx';
 import { DocumentContent, Highlight, Icon, Modal, ReadState, useWorkspace } from './shared.jsx';
@@ -132,6 +133,25 @@ function Edit({ edit, setEdit, close, changed }) {
   </Modal>;
 }
 
+function Classification({ doc, close, saved }) {
+  const [project, setProject] = useState(doc.project);
+  const dirty = project.trim() !== doc.project;
+  const { data } = useRead('/api/copilot');
+  const { busy, write, error } = useWrite();
+  return <Editor title="调整项目归属" onClose={close} disabled={!dirty} {...{ dirty, busy, error }}
+    submit={() => write('/api/copilot/projects', { versionId: doc.versionId, project: project.trim() }, saved)}>
+    {doc.content && <p className="private-quote">{doc.content.slice(0, 140)}</p>}
+    <label>项目名称
+      <input list="assistant-projects" maxLength={80} value={project} onChange={e => setProject(e.target.value)}
+        placeholder="输入或选择项目" />
+    </label>
+    <datalist id="assistant-projects">
+      {data?.projects.map(item => <option key={item.name} value={item.name} />)}
+    </datalist>
+    <small>助理会采用你的选择。留空可取消这条记忆的归类。</small>
+  </Editor>;
+}
+
 export const DocumentCard = memo(function DocumentCard({ doc, query, actions, targetZone }) {
   const { notify } = useWorkspace();
   const target = Boolean(targetZone);
@@ -143,6 +163,9 @@ export const DocumentCard = memo(function DocumentCard({ doc, query, actions, ta
       <time dateTime={doc.capturedAt} title={formatTime(doc.capturedAt)}>{formatShortTime(doc.capturedAt)}</time>
       {doc.editedAt && <span title={formatTime(doc.editedAt)}>编辑于 {formatShortTime(doc.editedAt)}</span>}
       {doc.pinned && <span className="pin-badge"><Icon name="pin" />已置顶</span>}
+      {!target && typeof doc.project === 'string' && <button type="button" className="project-badge"
+        title="调整项目归属" onClick={() => actions.classify(doc)}>
+        {doc.project || '未归类'}<Icon name="edit" /></button>}
     </header>
     {target && doc.eventText && <p className="event-hint">{doc.eventText}</p>}
     {target && doc.eventKind === 'plan' ? <details><summary>查看原日记</summary><DocumentContent doc={doc} /></details> :
@@ -177,6 +200,7 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
   const [recommendations, setRecommendations] = useState(null);
   const [pinning, setPinning] = useState(null);
   const [mark, setMark] = useState(null);
+  const [classifying, setClassifying] = useState(null);
   const { updateDocument, refresh } = goalWeeks;
   const changed = useCallback(doc => {
     // Editing either side of a rebooking can change a different card's event state.
@@ -211,6 +235,7 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
     edit: doc => setEditing({ doc, text: doc.content }),
     postpone: setPostponing,
     mark: setMark,
+    classify: setClassifying,
     history: setHistory,
     recommendations: setRecommendations,
     pinning,
@@ -220,6 +245,12 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
     actions,
     reviewing: Boolean(recommendations),
     dialogs: <>
+      {classifying && <Classification doc={classifying} close={() => setClassifying(null)}
+        saved={({ project }) => {
+          setClassifying(null);
+          invalidateMemory();
+          notify(project ? '已调整项目归属' : '已取消归类');
+        }} />}
       {recommendations && <RecommendationDialog key={recommendations.versionId} doc={recommendations}
         close={() => setRecommendations(null)} changed={changed} />}
       {mark && <ProjectEditor record={mark} close={() => setMark(null)}

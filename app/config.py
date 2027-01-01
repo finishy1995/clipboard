@@ -48,7 +48,7 @@ class Settings:
     aae_service_account_token: str = field(default='', repr=False)
     aae_client_id: str = ''
     aae_client_secret: str = field(default='', repr=False)
-    mem0_dir: Path | None = None
+    aae_workspace_id: str = ''
     memory_user_id: str = 'memory-owner'
 
     @property
@@ -73,13 +73,15 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> 'Settings':
+        # Preserve the mixed-case field names used in the private launch configuration.
+        aae = {name.upper(): value.strip() for name, value in os.environ.items() if name.startswith('AAE_')}
         return cls(
             openai_api_key=os.environ.get('OPENAI_API_KEY', '').strip(),
-            aae_project_id=os.environ.get('AAE_PROJECT_ID', '').strip(),
-            aae_service_account_token=os.environ.get('AAE_SERVICE_ACCOUNT_TOKEN', '').strip(),
-            aae_client_id=os.environ.get('AAE_CLIENT_ID', '').strip(),
-            aae_client_secret=os.environ.get('AAE_CLIENT_SECRET', '').strip(),
-            mem0_dir=Path(os.environ['MEM0_DIR']) if os.environ.get('MEM0_DIR') else None,
+            aae_project_id=aae.get('AAE_PROJECT_ID', ''),
+            aae_service_account_token=aae.get('AAE_SERVICE_ACCOUNT_TOKEN', ''),
+            aae_client_id=aae.get('AAE_CLIENT_ID', ''),
+            aae_client_secret=aae.get('AAE_CLIENT_SECRET', ''),
+            aae_workspace_id=aae.get('AAE_WORKSPACE_ID', ''),
             memory_user_id=os.environ.get('MEMORY_USER_ID', 'memory-owner').strip(),
             google_calendar_id=os.environ.get('GOOGLE_CALENDAR_ID', '').strip(),
             google_calendar_credentials=os.environ.get('GOOGLE_CALENDAR_CREDENTIALS', ''),

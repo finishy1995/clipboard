@@ -63,8 +63,23 @@ def ensure_indexes(db: Database) -> None:
     _index(documents, 'manual_processing', [('manualProcessing', ASCENDING), ('_id', ASCENDING)],
            partialFilterExpression=ACTIVE | {'manualProcessing': {'$exists': True}})
     _index(db.document_recommendations, 'recommendation_due', [('dueAt', ASCENDING)], sparse=True)
-    _index(db.assistant_questions, 'question_version', [('versionId', ASCENDING)], unique=True)
+    _index(db.document_recommendations, 'memory_sync_due', [('syncDueAt', ASCENDING)], sparse=True)
+    _index(db.document_recommendations, 'memory_source_hash', [('sourceHash', ASCENDING)], sparse=True)
+    _index(db.document_recommendations, 'period_jobs', [('kind', ASCENDING), ('key', DESCENDING)])
+    # Older questions keep their ids and answers. An individual version can now
+    # contribute to many questions, including ones shared across several notes.
+    _index(db.assistant_questions, 'question_identity', [('identity', ASCENDING)], unique=True, sparse=True)
+    if 'question_version' in db.assistant_questions.index_information():
+        db.assistant_questions.drop_index('question_version')
+    _index(db.assistant_questions, 'question_source', [('versionId', ASCENDING), ('question', ASCENDING)])
     _index(db.assistant_questions, 'question_status', [('status', ASCENDING), ('_id', DESCENDING)])
+    _index(db.assistant_messages, 'message_request', [('requestId', ASCENDING)], unique=True)
+    _index(db.assistant_messages, 'message_thread', [('threadId', ASCENDING), ('createdAt', DESCENDING)])
+    _index(db.assistant_labels, 'label_name', [('project', ASCENDING)])
+    _index(db.assistant_labels, 'label_root', [('rootId', ASCENDING), ('updatedAt', DESCENDING)])
+    _index(db.assistant_tasks, 'task_identity', [('identity', ASCENDING)], unique=True)
+    _index(db.assistant_tasks, 'task_status', [('status', ASCENDING), ('updatedAt', DESCENDING)])
+    _index(db.assistant_reviews, 'review_period', [('kind', ASCENDING), ('date', DESCENDING)], unique=True)
     _index(db.profile_items, 'profile_request_id', [('requestId', ASCENDING)], unique=True, sparse=True)
     _index(db.review_projects, 'project_request_id', [('idempotencyKey', ASCENDING)], unique=True)
     _index(db.project_entries, 'entry_request_id', [('idempotencyKey', ASCENDING)], unique=True)

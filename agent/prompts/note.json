@@ -1,0 +1,44 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["analysis", "targetTime", "recommendations"],
+  "properties": {
+    "analysis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tags", "aliases", "description"],
+      "properties": {
+        "tags": {"type": "array", "maxItems": 50, "items": {"type": "string"}},
+        "aliases": {"type": "array", "maxItems": 50, "items": {"type": "string"}},
+        "description": {"type": "string"}
+      }
+    },
+    "targetTime": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["precision", "value"],
+          "properties": {
+            "precision": {"type": "string", "enum": ["month", "week", "day", "hour", "minute"]},
+            "value": {"type": "string"}
+          }
+        },
+        {"type": "null"}
+      ]
+    },
+    "recommendations": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["template", "content"],
+        "properties": {
+          "template": {"type": "string", "enum": ["note", "idea", "spec", "code", "checklist", "excerpt"]},
+          "content": {"type": "string"}
+        }
+      }
+    }
+  }
+}
