@@ -9,6 +9,7 @@ from pathlib import Path
 from .oss import OssConfig
 
 MB = 1024 * 1024
+RECOMMENDATION_MODEL = 'gpt-6.2-sol'
 
 
 def _int(name: str, default: int) -> int:
@@ -42,8 +43,22 @@ class Settings:
     oss: OssConfig | None = None
     google_calendar_credentials: str = ''
     google_calendar_id: str = ''
+    openai_api_key: str = field(default='', repr=False)
+    aae_project_id: str = ''
+    aae_service_account_token: str = field(default='', repr=False)
+    aae_client_id: str = ''
+    aae_client_secret: str = field(default='', repr=False)
+    mem0_dir: Path | None = None
+    memory_user_id: str = 'memory-owner'
+
+    @property
+    def recommendations_configured(self) -> bool:
+        return bool(self.openai_api_key and self.aae_project_id and self.memory_user_id
+                    and (self.aae_service_account_token or (self.aae_client_id and self.aae_client_secret)))
 
     def __post_init__(self) -> None:
+        if self.openai_api_key and not self.api_token_hashes:
+            raise ValueError('实时整理推荐需要配置 API_TOKENS')
         if self.google_calendar_credentials and not self.api_token_hashes:
             raise ValueError('Google 日历同步需要配置 API_TOKENS')
         if self.assistant_token_hashes and not self.api_token_hashes:
@@ -59,6 +74,13 @@ class Settings:
     @classmethod
     def from_env(cls) -> 'Settings':
         return cls(
+            openai_api_key=os.environ.get('OPENAI_API_KEY', '').strip(),
+            aae_project_id=os.environ.get('AAE_PROJECT_ID', '').strip(),
+            aae_service_account_token=os.environ.get('AAE_SERVICE_ACCOUNT_TOKEN', '').strip(),
+            aae_client_id=os.environ.get('AAE_CLIENT_ID', '').strip(),
+            aae_client_secret=os.environ.get('AAE_CLIENT_SECRET', '').strip(),
+            mem0_dir=Path(os.environ['MEM0_DIR']) if os.environ.get('MEM0_DIR') else None,
+            memory_user_id=os.environ.get('MEMORY_USER_ID', 'memory-owner').strip(),
             google_calendar_id=os.environ.get('GOOGLE_CALENDAR_ID', '').strip(),
             google_calendar_credentials=os.environ.get('GOOGLE_CALENDAR_CREDENTIALS', ''),
             mongo_uri=os.environ.get('MONGO_URI', ''),

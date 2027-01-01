@@ -243,7 +243,7 @@ export function createComposerDraft(notify, onSave) {
       for (const item of files) if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       await queue(() => draftStore.clear());
       update({ text: '', files: [] });
-      onSave();
+      onSave(document);
       notify(files.length ? `已存入 Memory（${files.length} 个文件）` : '记忆已存入 Memory');
       return true;
     } catch (error) {

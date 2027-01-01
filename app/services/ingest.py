@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import BinaryIO
@@ -48,11 +49,28 @@ def parse_captured_at(raw: object) -> datetime | None:
 
 
 class IngestService:
-    def __init__(self, db: Database, store: FileStore, uploads: UploadService, settings: Settings):
+    def __init__(self, db: Database, store: FileStore, uploads: UploadService, settings: Settings,
+                 notify_recommendations: Callable[[str], None] | None = None):
         self.documents, self.files = db.documents, db.files
         self.store, self.uploads, self.settings = store, uploads, settings
+        self.notify_recommendations = notify_recommendations
         # Bound lock memory and serialize retries before allocating or claiming attachments.
         self._create_locks = [threading.Lock() for _ in range(64)]
+
+    def _request_recommendations(self, doc: dict) -> None:
+        # Persist intent in the same insert as the version. Never change it as the job progresses.
+        source = doc['source']
+        if not self.settings.openai_api_key or source['kind'] != 'manual' or source['channel'] != 'web':
+            return
+        # A later web edit must not opt a calendar or imported record into model processing.
+        if doc['version'] > 1 and not self.documents.find_one(
+                {'_id': doc['rootId'], 'source.kind': 'manual', 'source.channel': 'web'}, {'_id': 1}):
+            return
+        doc['manualProcessing'] = 'recommend'
+
+    def _notify(self, doc: dict) -> None:
+        if doc.get('manualProcessing') and self.notify_recommendations:
+            self.notify_recommendations(doc['_id'])
 
     def existing(self, key: str | None) -> dict | None:
         return self.documents.find_one({'source.clientRequestId': key}) if key else None
@@ -125,12 +143,14 @@ class IngestService:
             revisedAt=captured or now,
             source=dict(kind=kind, channel=channel, clientRequestId=key),
             userTags=[], derived=fresh_derived())
+        self._request_recommendations(doc)
         try:
             self.documents.insert_one(doc)
         except DuplicateKeyError:
             if (found := self.existing(key)) is not None:
                 return self._replay_ingest(found, content, file_ids), False
             raise
+        self._notify(doc)
         return doc, True
 
     @staticmethod
@@ -163,7 +183,8 @@ class IngestService:
         return [rows[fid]['originalName'] for fid in file_ids]
 
     def revise(self, root_id: str, content: object, base_version_id: object, *, key: str | None = None,
-               channel: str = 'api', kind: str = 'api', restored_from: str | None = None) -> tuple[dict, bool]:
+               channel: str = 'api', kind: str = 'api', restored_from: str | None = None,
+               recommendation_id: str | None = None) -> tuple[dict, bool]:
         """Appends a new version with new text; the base version stays untouched apart from its status.
 
         Returns (version, created). Unchanged text creates nothing and returns the current version.
@@ -197,6 +218,11 @@ class IngestService:
             previousVersionId=current['_id'], restoredFromVersionId=restored_from, revisedAt=now,
             source=dict(kind=kind, channel=channel, clientRequestId=key),
             userTags=list(current.get('userTags', [])), derived=fresh_derived())
+        if recommendation_id:
+            doc['source']['recommendationId'] = recommendation_id
+            doc['manualProcessing'] = 'remember'
+        elif not restored_from:
+            self._request_recommendations(doc)
         try:
             self.documents.insert_one(doc)
         except DuplicateKeyError:
@@ -231,8 +257,10 @@ class IngestService:
                                   {'$set': {'status': 'superseded'}})
         base = self.documents.find_one({'_id': doc['previousVersionId']}, {'pinnedAt': 1})
         pinned = base.get('pinnedAt') if base is not None else doc.get('pinnedAt')
-        self.documents.update_one({'_id': doc['_id'], 'status': 'pending'},
-                                  {'$set': {'status': 'active', 'pinnedAt': pinned}})
+        activated = self.documents.update_one({'_id': doc['_id'], 'status': 'pending'},
+                                              {'$set': {'status': 'active', 'pinnedAt': pinned}})
+        if activated.modified_count:
+            self._notify(doc)
 
     def _replay(self, found: dict, root_id: str, content: str, base_version_id: str) -> dict:
         require(found.get('rootId') == root_id and found.get('content') == content

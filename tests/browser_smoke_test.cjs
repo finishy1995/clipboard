@@ -953,11 +953,52 @@ async function privateWorkflows(browser) {
   await context.close();
 }
 
+async function recommendations(browser) {
+  const { page, context, errors } = await prepare(browser, { width: 320, height: 760 });
+  await page.goto(BASE);
+  const raw = '嗯，周五，周五讨论一下那个搜索改进。';
+  await editor(page).fill(raw);
+  await button(page, '记录').click();
+  await waitDraft(page, '');
+  await button(page, '查看 3 份推荐').click();
+  const dialog = page.getByRole('dialog', { name: '整理推荐' });
+  await dialog.getByText('查看原记录', { exact: false }).click();
+  await dialog.getByText(raw, { exact: true }).waitFor();
+  await button(dialog, '产品需求').click();
+  assert.equal(await dialog.locator('.recommendation-preview').textContent(), '搜索改进\n周五讨论范围。');
+  assert.equal(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  await shot(page, 'recommendations-mobile.png');
+  await button(dialog, '保留原文').click();
+  await clickMemory(page, raw);
+  const card = entry(page, raw);
+  assert.equal(await button(card, '历史版本').count(), 0);
+  await button(card, '整理推荐').click();
+  await button(dialog, '行动清单').click();
+  await button(dialog, '确认采用').click();
+  await dialog.waitFor({ state: 'detached' });
+  const updated = entry(page, '周五 - 讨论搜索改进');
+  await button(updated, '历史版本').click();
+  const history = page.getByRole('dialog', { name: '历史版本' });
+  await history.getByText(raw, { exact: true }).waitFor();
+  assert.equal(await history.locator('.version').count(), 2);
+  assert.equal(await button(updated, '整理推荐').count(), 0);
+  await page.keyboard.press('Escape');
+  await nav(page, '记录').click();
+  await page.locator('.recent-recommendation').waitFor({ state: 'hidden' });
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
 async function run() {
   if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true });
   const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || 'chrome',
     args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   try {
+    if (process.env.MEMORY_SMOKE_RECOMMENDATIONS_ONLY === '1') {
+      await recommendations(browser);
+      process.stdout.write('整理推荐预览、保留原文、确认采用及版本历史通过\n');
+      return;
+    }
     if (OSS_ONLY) {
       await ossUpload(browser);
       process.stdout.write('模拟 OSS 直传、断点确认和签名下载通过\n');

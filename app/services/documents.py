@@ -30,7 +30,7 @@ SEARCH_WINDOW = 96
 MAX_ANALYSIS_IDS = 128
 TARGET_ORDER = {'month': 0, 'week': 1, 'day': 2, 'hour': 3, 'minute': 3}
 # Skip internal fields and duplicate file names when reading lists and calendars.
-PUBLIC_FIELDS = {'_id': 1, 'rootId': 1, 'version': 1, 'content': 1, 'fileIds': 1, 'capturedAt': 1,
+PUBLIC_FIELDS = {'_id': 1, 'rootId': 1, 'version': 1, 'content': 1, 'fileIds': 1, 'capturedAt': 1, 'manualProcessing': 1,
                  'createdAt': 1, 'pinnedAt': 1, 'source.kind': 1, 'source.channel': 1}
 PAGE_FIELDS = PUBLIC_FIELDS | {'revisedAt': 1}
 SEARCH_PROJECTION = PAGE_FIELDS | {f'_analysis.{field}': 1 for field in ANALYSIS_FIELDS}
@@ -93,6 +93,8 @@ class DocumentService:
             })
             if d.get('searchMatches'):
                 result[-1]['searchMatches'] = d['searchMatches']
+            if d.get('manualProcessing') and d.get('status', 'active') == 'active':
+                result[-1]['manualProcessing'] = d['manualProcessing']
         return result
 
     def _active(self, doc_id: str) -> dict:

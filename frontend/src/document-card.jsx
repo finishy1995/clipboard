@@ -4,6 +4,7 @@ import { byteLength, formatShortTime, formatTime, randomKey } from './format.js'
 import { MAX_TEXT_BYTES } from './composer-draft.js';
 import { Postpone } from './postpone.jsx';
 import { ProjectEditor } from './projects.jsx';
+import { RecommendationDialog } from './recommendations.jsx';
 import { DocumentContent, Highlight, Icon, Modal, ReadState, useWorkspace } from './shared.jsx';
 
 async function copyText(text) {
@@ -158,6 +159,8 @@ export const DocumentCard = memo(function DocumentCard({ doc, query, actions, ta
         catch (error) { notify(error.message, true); }
       }}><Icon name="copy" />复制</button>}
       <button type="button" onClick={() => edit(doc)}><Icon name="edit" />编辑</button>
+      {doc.manualProcessing && <button type="button" onClick={() => actions.recommendations(doc)}>
+        <Icon name="sparkle" />{doc.manualProcessing === 'remember' ? '记忆同步' : '整理推荐'}</button>}
       {!target && <button type="button" onClick={() => actions.mark({ documentId: doc.id, versionId: doc.versionId,
         excerpt: doc.content.slice(0, 140) })}><Icon name="project" />加入项目</button>}
       {doc.version > 1 && <button type="button" onClick={() => history(doc)}><Icon name="history" />历史版本</button>}
@@ -171,6 +174,7 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
   const [editing, setEditing] = useState(null);
   const [postponing, setPostponing] = useState(null);
   const [history, setHistory] = useState(null);
+  const [recommendations, setRecommendations] = useState(null);
   const [pinning, setPinning] = useState(null);
   const [mark, setMark] = useState(null);
   const { updateDocument, refresh } = goalWeeks;
@@ -182,8 +186,8 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
     invalidateMemory();
   }, [goalWeeks.weeks, refresh, updateDocument, invalidateMemory]);
   useEffect(() => {
-    onEditing(Boolean(editing || history || pinning || postponing));
-  }, [editing, history, pinning, postponing, onEditing]);
+    onEditing(Boolean(editing || history || pinning || postponing || recommendations));
+  }, [editing, history, pinning, postponing, recommendations, onEditing]);
   useEffect(() => {
     onEditDirty(Boolean(editing && editing.text !== editing.doc.content));
   }, [editing, onEditDirty]);
@@ -208,12 +212,16 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
     postpone: setPostponing,
     mark: setMark,
     history: setHistory,
+    recommendations: setRecommendations,
     pinning,
     togglePin,
   }), [pinning, togglePin]);
   return {
     actions,
+    reviewing: Boolean(recommendations),
     dialogs: <>
+      {recommendations && <RecommendationDialog key={recommendations.versionId} doc={recommendations}
+        close={() => setRecommendations(null)} changed={changed} />}
       {mark && <ProjectEditor record={mark} close={() => setMark(null)}
         saved={(id, keepOpen) => { if (!keepOpen) setMark(null); }} />}
       {postponing && <Postpone {...postponing} close={() => setPostponing(null)}

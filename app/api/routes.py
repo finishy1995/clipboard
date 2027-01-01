@@ -149,6 +149,8 @@ def _write_response(state, write, *args, receipt: bool = False, **kwargs) -> JSO
     doc, created = write(*args, **kwargs)
     if receipt:
         result = {'id': doc['rootId'], 'versionId': doc['_id']}
+        if doc.get('manualProcessing') == 'recommend':
+            result['manualProcessing'] = 'recommend'
     else:
         result = state.documents.public([doc])[0]
     return JSONResponse({'document': result}, status_code=201 if created else 200)
@@ -285,6 +287,24 @@ def target_week(request: Request, date: str | None = None):
 
 
 # ===== 整理 =====
+
+@owner_router.get('/documents/{doc_id}/recommendations', summary='查看当前手动记忆的整理推荐')
+def recommendations(doc_id: str, request: Request):
+    return feedback_response(request.app.state.recommendations.get(doc_id))
+
+
+@owner_router.post('/documents/{doc_id}/recommendations/retry', summary='重试失败的实时整理')
+async def retry_recommendations(doc_id: str, request: Request):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.recommendations.retry, doc_id, await read_json(request)))
+
+
+@owner_router.post('/documents/{doc_id}/recommendations/accept', summary='确认一份推荐并追加新版本', status_code=201)
+async def accept_recommendation(doc_id: str, request: Request):
+    state = request.app.state
+    return await run_in_threadpool(_write_response, state, state.recommendations.accept, state.ingest,
+                                   doc_id, await read_json(request), request.headers.get('idempotency-key'))
+
 
 @analysis_router.get('/documents/{doc_id}/analysis', summary='读取当前版本的整理结果')
 def get_analysis(doc_id: str, request: Request):

@@ -24,6 +24,9 @@
   浏览器前进和后退可切换页面，搜索、目标周、草稿和答题进度在本次打开期间保留。
 - 「记录」的「日记模板」使用 `frontend/src/dates.js` 中的模板，自动填入日期、星期并定位光标。
   「拍照」用后置摄像头拍 JPEG（最长边 1280 px），与当前文字及已选附件一同保存。保存成功仍留在「记录」。
+- 启用实时整理后，「记录」页显示刚保存的手动记忆的整理进度。在这里或「回忆」卡片的「整理推荐」中可对照原文，
+  切换最多三份整理稿。点「保留原文」或关闭窗口不修改记录。只有点「确认采用」，才用选中稿的完整文字生成新版本。
+  原文保留在「历史版本」，图片、其他附件、记录时间和置顶状态沿用。确认后的「记忆同步」可查看写入结果。
 - 输入区下方一次显示一道待答题，翻到当前批末尾时再取下一页。题干旁显示提问所对应版本的摘录，可展开原文和附件。
   可选一个答案、补充文字或只填文字；翻题保留本次输入，提交后自动前进。
 - 在「记录」页停留 1 秒后，网页会低优先级预读服务器时区的本周目标，离线、页面隐藏或浏览器报告省流量模式时跳过。
@@ -61,7 +64,7 @@
   备份与记忆整理始终开启。日历同步可关闭，可按日历名称排除，服务器仍需配置 Google 凭据。
 - PWA：可安装到主屏幕，离线时只显示应用外壳，不缓存用户内容。
 
-整理由外部助手调用 API 执行。应用自身不运行模型或定时整理 worker。
+实时整理推荐由应用在后台执行。夜间的搜索标签、图片索引、目标时间和提问仍由外部助手调用 API 执行，两个流程独立。
 
 ## 目录
 
@@ -74,6 +77,9 @@
 | `app/oss.py` | 阿里云 OSS V4 上传与下载签名、对象元数据查询 |
 | `app/services/documents.py` | 列表、搜索、时间线、目标日历、历史版本、置顶 |
 | `app/services/analysis.py` | 当前版本的整理结果、目标时间与追加式思考 |
+| `app/services/recommendations.py` | 手动记录的异步任务、进度、失败重试与确认采用 |
+| `app/services/recommendation_model.py` | 图片识别与结构化整理稿 |
+| `app/services/memory_providers.py` | AAE Memory 与本地 Mem0 的写入及召回 |
 | `app/services/events.py` | 识别日记计划与车票时间，预览及确认历史调整 |
 | `app/services/learning.py` | 个人画像、学习证据纠正和按版本发布的检索别名 |
 | `app/services/reviews.py` | 周报、月报、项目关联和时间线 |
@@ -92,6 +98,7 @@
 数据：MongoDB `memory` 库的 `documents`（记录）、`files`（文件元数据）、`upload_sessions`（上传会话）、`backup_runs`（备份运行记录，只追加）、
 `status_incidents`（数据库与文件存储故障，只更新 `resolvedAt`）、`alert_acks`（已收到的告警，只追加）、
 `document_analysis`（每个版本的可搜索整理字段）、`document_target_times`（每个版本的目标时间）、`document_analysis_notes`（只追加的思考）、
+`document_recommendations`（按版本保存的处理状态、图片识别文本、记忆写入进度和待确认稿）、
 `assistant_questions`（整理提问、回答状态及学习证据）、`profile_items`（所有者补充、纠正和检索关联）、
 `review_projects`（跟踪项目）、`project_entries`（项目标记，只追加）、`analysis_runs`（整理执行结果，只追加）、`task_settings`（备份与整理设置）；
 本地附件字节位于数据卷 `lan-clipboard-8016-data` 的 `/data/hot/files`，multipart 临时文件在 `/data/hot/spool`。
@@ -121,7 +128,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | 方法与路径 | 作用 |
 | --- | --- |
 | `POST /api/ingest` | 记录一条。JSON `{content, fileIds, capturedAt?}` 或 multipart `content` + `files`。OSS 启用后 multipart 只接受图片 |
-| `POST /api/ingest?receipt=true` | 网页保存使用简短回执 `{document: {id, versionId}}`，省去正文和附件回传。首次写入为 201，同一幂等键重放为 200。省略参数仍返回完整记录 |
+| `POST /api/ingest?receipt=true` | 网页保存使用简短回执 `{document: {id, versionId}}`，已请求实时整理时另带 `manualProcessing: "recommend"`。首次写入为 201，同一幂等键重放为 200。省略参数仍返回完整记录 |
 | `POST /api/uploads` | 创建上传会话 `{filename, size, mimeType}`，根据配置和文件类型返回本地分片参数或 OSS 签名 |
 | `HEAD /api/uploads/{id}` | 通过 `Upload-Offset` 查询本地分片偏移或 OSS 已确认的字节数 |
 | `PATCH /api/uploads/{id}` | 追加分片，需要 `Upload-Offset` 请求头 |
@@ -137,6 +144,9 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/documents?section=all&pinned_page=true&q=&limit=20` | 一次读取全部与置顶首屏，额外的 `pinnedPage` 含 `documents` 和 `nextCursor`，可用置顶分页接口续读 |
 | `GET /api/documents/{id}` | 单条记录的当前版本 |
 | `GET /api/documents/{id}/analysis` | 返回当前 `versionId` 和 `analysis`，尚未整理时后者为 `null` |
+| `GET /api/documents/{id}/recommendations` | 所有者查看当前版本的 `versionId`、`state` 和 `recommendations`。每个候选包含 `id`、`template`、`content` |
+| `POST /api/documents/{id}/recommendations/accept` | 所有者提交 `{baseVersionId, recommendationId}` 采用该版本的一份推荐。服务端取出成稿，经现有版本写入路径追加。支持 `Idempotency-Key` |
+| `POST /api/documents/{id}/recommendations/retry` | 所有者用 `{baseVersionId}` 重新排队当前版本的失败任务 |
 | `PUT /api/documents/{id}/analysis` | 按 `versionId` 替换该版本的可搜索整理字段 |
 | `GET /api/documents/{id}/target-time` | 读取当前版本的目标时间，返回 `{versionId, targetTimeAnalyzed, targetTime}` |
 | `PUT /api/documents/{id}/target-time` | 通过 `{versionId, targetTime, onlyIfPending?}` 设置或清除当前版本的目标时间 |
@@ -240,6 +250,37 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
 相同键提交不同正文或附件返回 409，multipart 重放还会核对文件名、类型、内容摘要和顺序。
 启动时清理过期上传，之后创建会话时最多每分钟扫描一次。每次读写仍单独校验会话是否过期。
 
+## 实时整理推荐
+
+**范围**　网页和 PWA 使用 `X-Memory-Client: web`。只处理来源为 `manual/web` 的手动新建及其网页文字编辑。
+普通 API、其他渠道、Google 日历、Garmin 和导入的旧记录都不参加。在网页修改外部来源的记录也不触发。
+开启时不批量导入历史记录。回滚沿用原有版本流程。确认采用的版本只同步已确认的文字，不再生成推荐。
+
+**顺序**
+
+1. 原文和附件按现有流程提交，版本插入时一并记录处理意图。保存回执无需等待模型，关闭浏览器也能继续。
+2. 仅从当前记录挂载的本地图片中提取可见文字和画面描述。先校验、缩小到最长边 1800 像素并重新编码，去除原文件元数据。
+   支持常见静态 JPEG、PNG、WebP、GIF、AVIF、TIFF 和 BMP，单图最多 4000 万像素，转码后合计最多 18 MiB。
+   未能识别的图片会提示核对。音视频、PDF、其他非图片和 OSS 文件均跳过，文件名、签名地址和原始对象不会送给模型。
+   只有其他附件时仍保存记录，任务显示 `skipped`。
+3. 先用本次文字和图片识别内容查询 [Atlas Agent Engine Memory](https://www.mongodb.com/docs/api/doc/agentengine/operation/operation-post-api-v1-projects-parameter-memory-context)
+   与 [Mem0 OSS](https://docs.mem0.ai/open-source/configuration)。只在服务端指定的个人范围内召回，排除可辨识的同一记录和失效版本，
+   去重后每边最多三段，每段最多 800 字符。历史记忆只供理解本次输入，候选稿不进入记忆库或普通搜索。
+4. 将本次手动记录的正文和图片识别文本写入两个记忆库。AAE 用版本 ID 作为幂等键[记录用户轮次](https://www.mongodb.com/docs/api/doc/agentengine/operation/operation-post-api-v1-projects-parameter-memory-turns)，
+   收到确认后由项目的提取器异步形成长期记忆。Mem0 使用本地 Python SDK、嵌入式 Qdrant 和 SQLite，按版本分段去重，`infer=False` 直接保存。
+   不使用 Mem0 托管 API。向量计算调用 OpenAI 的 `text-embedding-3-small`，会发送待向量化的文本。
+5. [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) 使用 Responses API、`reasoning.effort=high` 和 `store=false`，
+   分别完成图片识别与带召回上下文的整理。按内容选择精简笔记、新点子、产品需求、开发提示词、行动清单或图文摘录。
+   通常只给一份，最多三份。与原文相同、重复或没有有效改进的结果不展示。
+6. 采用时校验记录、原版本和候选编号。保存只接受服务器已生成的选中稿。原文在别处改动过时返回 409，
+   同一确认请求重放不会重复生成版本。夜间整理会按新版本独立运行。
+
+**恢复**　一个 uvicorn 进程内有两个后台线程。每个版本最多一个任务，认领时设置六分钟租约，每个阶段完成后续期。
+启动及每五分钟核对仍有效的请求，补回丢失的通知。模型或网络临时失败后按 10、60、300 秒间隔重试，
+已确认的记忆写入会跳过。处理结束后清除临时召回上下文。失败不会更改原文，可从卡片手动重试。
+`queued`、`running`、`retrying` 表示进行中，`ready` 可预览，`unchanged` 没有更合适的稿子，`remembered` 表示确认稿已同步。
+`disabled` 表示未请求，`unconfigured` 等待补齐配置，`failed` 表示需要处理错误。
+
 ## Dot 整理
 
 使用 `ASSISTANT_API_TOKENS` 配置独立的 Bearer 凭据。它可读取当前记录和已挂载的附件、读写整理结果和追加思考，
@@ -339,13 +380,20 @@ skill 按主题和适用范围汇总已确认的样本，例如同一场景下 1
 | `MEMORY_OSS_CNAME` | `false` | `true` 时将端点作为桶的自定义域名使用 |
 | `MEMORY_OSS_ACCESS_KEY_ID`、`MEMORY_OSS_ACCESS_KEY_SECRET`、`MEMORY_OSS_SECURITY_TOKEN` | 空 | 附件专用凭据，只放私有配置。使用临时凭据时设置安全令牌 |
 | `ASSISTANT_API_TOKENS` | 空 | 逗号分隔的助手 Bearer 凭据；启用时须配置不同的 `API_TOKENS` |
+| `OPENAI_API_KEY` | 空 | 在私有 `.secrets/memory.env` 中设置，需同时配置所有者 `API_TOKENS`。留空时新记录不请求实时整理 |
+| `AAE_PROJECT_ID` | 空 | 已启用独立 Memory 运行环境和长期记忆提取的 AAE 项目 |
+| `AAE_CLIENT_ID`、`AAE_CLIENT_SECRET` | 空 | AAE 服务账号凭据，服务端通过 OAuth 获取并更新访问令牌 |
+| `AAE_SERVICE_ACCOUNT_TOKEN` | 空 | 可替代以上凭据的服务账号访问令牌，设置后优先使用，过期需更新 |
+| `MEMORY_USER_ID` | `memory-owner` | 两个记忆库共用的单用户标识，多个实例共用项目时分别指定独立值 |
+| `MEM0_DIR` | `HOT_ROOT` 同级的 `mem0` | Mem0 OSS 本地专用可写目录，容器内默认为 `/data/hot/mem0`。无需 Mem0 云端账号或监听端口 |
 | `GOOGLE_CALENDAR_CREDENTIALS` | 空 | 容器内 Google 日历 OAuth 凭据文件路径，留空关闭 worker |
 | `GOOGLE_CALENDAR_ID` | 空 | 指定单个日历 ID，留空则遍历账号的可读日历列表 |
 | `TIMEZONE` | `Asia/Shanghai` | 时间线、目标日历和目标时间整理使用此时区 |
 | `HOT_DISK_MIN_FREE_MB` | `1024` | `/api/health/storage` 中 `lowSpace` 的阈值，也是首页“磁盘空间不足”告警的阈值 |
 | `BACKUP_MAX_AGE_HOURS` | `30` | 超过这么多小时没有成功的异地备份时，首页显示警告 |
 
-`.secrets/memory.env` 保存专用账号的 `MONGO_URI`；应用通过外部网络 `mongodb-shared` 连接 `mongodb:27017`。
+`.secrets/memory.env` 保存专用账号的 `MONGO_URI`，由 Compose 的 `env_file` 注入。应用通过外部网络 `mongodb-shared` 连接 `mongodb:27017`。
+已配置 OpenAI 但尚缺 AAE 时，手动记录仍正常保存，处理请求等待配置。补齐后重启应用，自动处理仍为当前版本的请求。
 
 ## 运行
 
@@ -584,6 +632,8 @@ BASE_URL=http://127.0.0.1:18349 MEMORY_SMOKE_FIXTURE_DIR=/path/to/fixture \
 脚本使用 Chrome（可用 `PLAYWRIGHT_CHANNEL` 指定）和全新的浏览器上下文，覆盖五页导航与前进后退、后台任务折叠和设置、日历时间展示、搜索、置顶、编辑、历史、
 单图回执丢失后的重放、并行上传中断和恢复、压缩、虚拟摄像头、断点续传、题目上下文和分页、键盘、周历跳转、目标延期、离线启动和旧版草稿升级。
 设置 `MEMORY_SMOKE_REVIEW_ONLY=1` 可单跑历史时间校正、分钟延期、别名应用与停用、周报月报、项目时间线和引用版本。默认包含该流程。
+使用新的临时目录并加 `--recommendations` 启动 fixture，浏览器命令加 `MEMORY_SMOKE_RECOMMENDATIONS_ONLY=1` 可验证三份推荐切换、保留原文、确认采用与版本历史。使用模拟模型和记忆服务。
+单测 `tests/test_recommendations.py` 还会在临时目录实际打开并重新打开 Mem0 OSS，用固定测试向量验证本地持久化，不请求外部服务。
 可设置 `SCREENSHOT_DIR` 保存截图。视口覆盖 320、393、432 px 及桌面。真机 Safari 和 Android 的安装、触控和安全区需要另行验收。
 还可新建一个临时目录，用 `--oss` 启动 fixture，并给浏览器命令加 `MEMORY_SMOKE_OSS_ONLY=1`。它通过模拟附件桶
 验证浏览器直传、确认请求中断后的恢复和下载。

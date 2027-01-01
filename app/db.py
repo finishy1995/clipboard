@@ -60,6 +60,9 @@ def ensure_indexes(db: Database) -> None:
     _index(db.upload_sessions, 'status_expires', [('status', ASCENDING), ('expiresAt', ASCENDING)])
     _index(db.document_analysis_notes, 'analysis_note_key', [('idempotencyKey', ASCENDING)], unique=True)
     _index(db.document_analysis_notes, 'analysis_notes_version', [('versionId', ASCENDING), ('_id', DESCENDING)])
+    _index(documents, 'manual_processing', [('manualProcessing', ASCENDING), ('_id', ASCENDING)],
+           partialFilterExpression=ACTIVE | {'manualProcessing': {'$exists': True}})
+    _index(db.document_recommendations, 'recommendation_due', [('dueAt', ASCENDING)], sparse=True)
     _index(db.assistant_questions, 'question_version', [('versionId', ASCENDING)], unique=True)
     _index(db.assistant_questions, 'question_status', [('status', ASCENDING), ('_id', DESCENDING)])
     _index(db.profile_items, 'profile_request_id', [('requestId', ASCENDING)], unique=True, sparse=True)

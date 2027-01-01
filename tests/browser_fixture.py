@@ -5,7 +5,9 @@ import argparse
 import hashlib
 import secrets
 import subprocess
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import mongomock
 import uvicorn
@@ -45,6 +47,7 @@ def main() -> None:
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--fixture-dir', type=Path, required=True)
     parser.add_argument('--oss', action='store_true', help='Simulate a private attachment bucket')
+    parser.add_argument('--recommendations', action='store_true', help='Use offline recommendation fixtures')
     args = parser.parse_args()
     root = args.fixture_dir.resolve()
     hot = root / 'hot'
@@ -61,6 +64,20 @@ def main() -> None:
                         oss=OSS_CONFIG if args.oss else None, oss_upload_mode='enabled' if args.oss else 'legacy',
                         api_token_hashes=hash_token(OWNER), assistant_token_hashes=hash_token(ASSISTANT))
     db = mongomock.MongoClient(tz_aware=True).get_database('browser_smoke')
+    if args.recommendations:
+        from app.services.memory_providers import AtlasMemory, Mem0
+        from app.services.recommendation_model import RecommendationModel
+
+        settings = replace(settings, openai_api_key='fixture', aae_project_id='fixture',
+                           aae_service_account_token='fixture', mem0_dir=root / 'mem0')
+        for provider in (AtlasMemory, Mem0):
+            provider.add = Mock()
+            provider.recall = Mock(return_value=[])
+        RecommendationModel._generate = Mock(return_value={'recommendations': [
+            {'template': 'note', 'content': '周五讨论搜索改进。'},
+            {'template': 'checklist', 'content': '周五\n- 讨论搜索改进'},
+            {'template': 'spec', 'content': '搜索改进\n周五讨论范围。'},
+        ]})
     app = create_app(settings, db, BrowserOss(root / 'mock-objects') if args.oss else None)
     shell_files = {
         '/': ('static/index.html', 'dist/index.html', 'text/html; charset=utf-8'),

@@ -24,6 +24,7 @@ from .services.calendar_worker import CalendarWorker
 from .services.documents import DocumentService
 from .services.feedback import FeedbackService
 from .services.ingest import IngestService
+from .services.recommendations import Recommendations
 from .services.reviews import ReviewService
 from .services.status import StatusService
 from .services.tasks import TaskSettings
@@ -68,7 +69,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         ensure_indexes(state.db)
         attachments = oss if oss is not None else OssStore(settings.oss) if settings.oss else None
         state.uploads = UploadService(state.db, state.store, settings, attachments)
-        state.ingest = IngestService(state.db, state.store, state.uploads, settings)
+        state.recommendations = Recommendations(state.db, state.store, settings)
+        state.ingest = IngestService(state.db, state.store, state.uploads, settings, state.recommendations.notify)
         state.documents = DocumentService(state.db, settings)
         state.analysis = AnalysisService(state.db)
         state.feedback = FeedbackService(state.db, state.analysis)
@@ -79,9 +81,11 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         state.ingest.finish_pending()
         state.uploads.expire()
         state.calendar.start()
+        state.recommendations.start()
         try:
             yield
         finally:
+            state.recommendations.close()
             state.calendar.close()
             if db is None:
                 state.db.client.close()

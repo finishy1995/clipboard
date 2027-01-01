@@ -8,6 +8,7 @@ import { Memory } from './memory.jsx';
 import { Review } from './review.jsx';
 import { Learning } from './learning.jsx';
 import { Questions } from './questions.jsx';
+import { RecentRecommendation } from './recommendations.jsx';
 import { useInstall, useShellUpdates } from './pwa.js';
 import { Icon, ImageViewer, Modal, Workspace } from './shared.jsx';
 import { Settings, TASKS } from './settings.jsx';
@@ -54,13 +55,17 @@ function App() {
     timer.current = setTimeout(() => setNotice(null), error ? 6500 : 3600);
   }, []);
   const goalWeeks = useGoalWeeks(page === 'record');
-  const { actions, dialogs } = useDocumentActions({
+  const { actions, dialogs, reviewing } = useDocumentActions({
     notify, onEditing: setEditing, onEditDirty: setEditDirty, changed, goalWeeks,
   });
   const [formOpen, setFormOpen] = useState(false);
   const formGuard = useRef(null);
   const workspace = useMemo(() => ({ notify, setImage, setFormOpen, formGuard }), [notify]);
-  const [draft] = useState(() => createComposerDraft(notify, changed));
+  const [recent, setRecent] = useState(null);
+  const [draft] = useState(() => createComposerDraft(notify, doc => {
+    setRecent(doc.manualProcessing === 'recommend' ? doc : null);
+    changed();
+  }));
   // Only the composer needs to render individual keystrokes and upload progress.
   const draftBusy = useSyncExternalStore(draft.subscribe, () => {
     const state = draft.getSnapshot();
@@ -148,6 +153,8 @@ function App() {
       <div hidden={page !== 'memory'}><Memory active={page === 'memory'} revision={revision} actions={actions} /></div>
       <div hidden={page !== 'record'}>
         <Composer active={page === 'record'} draft={draft} onCamera={setCamera} />
+        {recent && <RecentRecommendation key={recent.versionId} doc={recent}
+          active={page === 'record' && !reviewing} open={actions.recommendations} />}
         <Questions active={page === 'record'} onDirty={setQuestionDirty} />
       </div>
       <div hidden={page !== 'target'}><Goals active={page === 'target'} goalWeeks={goalWeeks} actions={actions} /></div>
