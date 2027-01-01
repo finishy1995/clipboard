@@ -1,13 +1,27 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["analysis", "targetTime", "recommendations"],
+  "required": ["analysis", "targetTime", "recommendations", "profileClues"],
   "properties": {
+    "profileClues": {
+      "type": "array", "maxItems": 3,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["topic", "observation", "quote", "sourceIds"],
+        "properties": {
+          "topic": {"type": "string", "enum": ["identity", "goal", "work", "life", "preference", "focus", "term", "other"]},
+          "observation": {"type": "string", "maxLength": 160},
+          "quote": {"type": "string", "maxLength": 200},
+          "sourceIds": {"type": "array", "maxItems": 1, "items": {"type": "string"}}
+        }
+      }
+    },
     "analysis": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["tags", "aliases", "description"],
+      "required": ["title", "tags", "aliases", "description"],
       "properties": {
+        "title": {"type": "string", "maxLength": 40},
         "tags": {"type": "array", "maxItems": 50, "items": {"type": "string"}},
         "aliases": {"type": "array", "maxItems": 50, "items": {"type": "string"}},
         "description": {"type": "string"}

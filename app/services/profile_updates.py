@@ -8,6 +8,25 @@ from ..core import ApiError, require, text_field, text_terms
 TOPICS = ('identity', 'goal', 'work', 'life', 'preference', 'focus', 'term', 'other')
 
 
+def profile_clues(rows: object, version: str, text: str) -> list[dict]:
+    """Only the current note's own text can establish a private lead."""
+    clues = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or row.get('topic') not in TOPICS or row.get('sourceIds') != [version]:
+            continue
+        try:
+            quote = text_field(row.get('quote'), '线索原话', 200, required=True)
+            observation = text_field(row.get('observation'), '画像线索', 160, required=True)
+        except ApiError:
+            continue
+        if quote in text:
+            clues.setdefault(quote, {'topic': row['topic'], 'observation': observation,
+                                     'quote': quote, 'sourceIds': [version]})
+        if len(clues) == 3:
+            break
+    return list(clues.values())
+
+
 def _direct_statement(question: str, quote: str, disabling: bool) -> bool:
     # A quoted command in a document, hypothetical, or a request to find an
     # earlier statement is not a request to change the owner's understanding.

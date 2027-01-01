@@ -1,6 +1,8 @@
 """Owner corrections, the project directory and on-demand project evidence."""
 from __future__ import annotations
 
+from datetime import datetime
+
 from pymongo.database import Database
 
 from ..core import require, text_field, utcnow
@@ -112,10 +114,10 @@ class ProjectProfiles:
         return {key: sorted(refs & current.keys(), key=lambda v: (current[v], v), reverse=True)
                 for key, refs in by_id.items()}
 
-    def _views(self, rows: list[dict]) -> list[dict]:
+    def _views(self, rows: list[dict], *, include_sources: bool = True, compact: bool = False) -> list[dict]:
         linked = self._linked(rows)
         # Excerpts are only read for active, recent links after the requested projects are known.
-        sources = source_map(self.db, [vid for refs in linked.values() for vid in refs[:12]])
+        sources = source_map(self.db, [vid for refs in linked.values() for vid in refs[:12]]) if include_sources else {}
         result = []
         for row in rows:
             refs = linked[row['_id']]
@@ -123,8 +125,63 @@ class ProjectProfiles:
             summary = row.get('assistantSummary', '')
             if 'summary' not in locked and not set(row.get('sourceIds', [])).intersection(refs):
                 summary = ''
-            result.append(_card(row) | {'summary': summary,
-                                        'sources': [sources[vid] for vid in refs[:12] if vid in sources]})
+            if include_sources:
+                result.append(_card(row) | {'summary': summary,
+                                            'sources': [sources[vid] for vid in refs[:12] if vid in sources]})
+            else:
+                result.append(_card(row) | {'summary': summary[:160] if compact else summary})
+        return result
+
+    def briefs(self, names: set[str]) -> list[dict]:
+        if not names:
+            return []
+        rows = list(self.projects.find({'name': {'$in': list(names)}}, {'details': 0}).sort('_id', 1))
+        return self._views(rows, include_sources=False, compact=True)
+
+    def weekly(self, start: datetime, end: datetime, due: set[str], activity: dict) -> list[dict]:
+        """Rank real activity, not assistantAt. Only selected dossiers leave the server."""
+        rows = list(self.projects.find({}, {'name': 1, 'status': 1, 'createdAt': 1, 'profileEditedAt': 1}))
+        if not rows:
+            return []
+        linked = self._linked(rows)
+        ids = list({vid for refs in linked.values() for vid in refs})
+        dates, entered = {}, {}
+        for doc in self.db.documents.find({'_id': {'$in': ids}, 'status': 'active'},
+                                          {'revisedAt': 1, 'createdAt': 1, 'source.kind': 1}):
+            dates[doc['_id']] = doc['revisedAt']
+            if doc.get('source', {}).get('kind') in ('manual', 'api'):
+                entered[doc['_id']] = doc.get('createdAt')
+        marked = {(m['projectId'], m['versionId']): m['createdAt'] for m in self.db.project_entries.find(
+            {'versionId': {'$in': ids}, 'createdAt': {'$lt': end}}, {'versionId': 1, 'projectId': 1, 'createdAt': 1}
+        ).sort('createdAt', 1)}
+        corrected = {r['_id']: r['updatedAt'] for r in self.db.assistant_labels.find(
+            {'_id': {'$in': ids}, 'manual': True, 'updatedAt': {'$lt': end}}, {'updatedAt': 1})}
+        ranked = []
+        for row in rows:
+            key = row['_id']
+            times = [row.get('createdAt'), row.get('profileEditedAt'), activity.get(row['name'])]
+            for vid in linked[key]:
+                times.extend((dates.get(vid), entered.get(vid), marked.get((key, vid)), corrected.get(vid)))
+            last = max((t for t in times if t and t < end), default=None)
+            if last or not row.get('createdAt') or row['name'] in due:
+                ranked.append((last, key, row))
+        ranked.sort(key=lambda r: (r[0] is not None, r[0], r[1]), reverse=True)
+        recent = [key for _, key, row in ranked if row.get('status', 'active') == 'active'][:5]
+        selected = [key for last, key, row in ranked
+                    if key in recent or (last and last >= start) or row['name'] in due]
+        dossiers = {r['_id']: r for r in self.projects.find({'_id': {'$in': selected}})}
+        result = []
+        for key in selected:
+            row = dossiers.get(key)
+            if not row:
+                continue
+            refs = linked[key]
+            valid = 'summary' in row.get('lockedFields', []) or set(row.get('sourceIds', [])) & set(refs)
+            recent_ids = sorted((vid for vid in refs if vid in dates and start <= dates[vid] < end),
+                                key=dates.get, reverse=True)
+            result.append(_card(row) | {'details': row.get('details', ''), 'lockedFields': row.get('lockedFields', []),
+                                        'summary': row.get('assistantSummary', '') if valid else '',
+                                        'notes': [], 'sourceIds': recent_ids[:12]})
         return result
 
     def overview(self) -> list[dict]:
@@ -135,9 +192,9 @@ class ProjectProfiles:
         rows = list(self.projects.find({'$or': [{'description': None}, {'details': None}]}, {'name': 1}))
         return [key for key, refs in self._linked(rows).items() if refs] if rows else []
 
-    def detail(self, project_id: str) -> dict:
+    def detail(self, project_id: str, *, include_sources: bool = True) -> dict:
         row = self._row(project_id)
-        card = self._views([row])[0]
+        card = self._views([row], include_sources=include_sources)[0]
         return card | {'details': row.get('details', ''), 'lockedFields': row.get('lockedFields', []),
                        'revision': row.get('revision', 0)}
 

@@ -64,8 +64,22 @@ def structured_result(packet):
     result = {'summary': '整理完成', 'sourceIds': ids, 'suggestions': [], 'projects': [], 'tasks': [],
               'questions': [], 'observations': [], 'resolved': []}
     if packet['kind'] == 'note':
-        result.update(analysis={'tags': ['出行'], 'aliases': ['列车'], 'description': '出行记录'},
-                      targetTime=None, recommendations=CHOICES if packet['recommend'] else [])
+        result.update(analysis={'title': '铁路出行', 'tags': ['出行'], 'aliases': ['列车'], 'description': '出行记录'},
+                      targetTime=None, profileClues=[], recommendations=CHOICES if packet['recommend'] else [])
+    if packet['kind'] == 'week':
+        result['tools'] = {k: [] for k in ('read_records', 'read_tasks', 'read_projects', 'search_records',
+                                           'read_profile', 'read_reviews')}
+    if packet['kind'] == 'day':
+        for key in ('tasks', 'projects', 'questions'):
+            del result[key]
+        result['tools'] = {k: [] for k in ('read_records', 'read_tasks', 'read_projects', 'search_records',
+                                           'read_profile', 'ask_user', 'request_reanalysis')}
+    if packet.get('stage'):
+        from app.services.recommendation_model import contract
+        schema = contract(packet['kind'], packet['stage'])[1]
+        result = {k: result[k] for k in schema['required']}
+        if 'tools' in result:
+            result['tools'] = {k: [] for k in schema['properties']['tools']['required']}
     if packet['kind'] == 'answer':
         result['analysis'] = None
     return result

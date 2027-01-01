@@ -18,12 +18,16 @@ from ..filestore import FileStore
 from .ingest import IngestService
 from .assistant_state import checked_updates
 from .copilot import Copilot
+from .daily_repair import DailyRepair
+from .daily_review import DailyReview, MAX_REPAIRS
 from .evidence import identity, source_map
 from .memory_providers import RemoteError
+from .profile_updates import profile_clues
 from .project_profiles import membership, project_names
 from .recommendation_model import image_inputs
 from .status import StatusService
 from .target_time import parse_target_time
+from .weekly_review import WeeklyReview
 
 ACTIVE = {'status': 'active', 'source.kind': 'manual', 'source.channel': 'web',
           'manualProcessing': {'$in': ['recommend', 'remember']}}
@@ -204,9 +208,9 @@ class Recommendations:
             result = {'state': 'failed', 'message': message}
             if (not known or exc.retry) and job['attempts'] <= len(RETRIES):
                 result.update(state='retrying', dueAt=utcnow() + timedelta(seconds=RETRIES[job['attempts'] - 1]))
-            elif job.get('kind', 'note') != 'note':
+            elif job.get('kind', 'note') not in ('note', 'repair'):
                 result.update(state='retrying', dueAt=utcnow() + timedelta(hours=1))
-            if isinstance(exc, ApiError) and exc.status == 409 and job.get('kind') in ('note', 'index'):
+            if isinstance(exc, ApiError) and exc.status == 409 and job.get('kind') in ('note', 'index', 'repair'):
                 result = {'state': 'stale'}
         if not self.stop.is_set():
             if job.get('kind') in ('day', 'week') and result['state'] != 'queued':
@@ -214,7 +218,7 @@ class Recommendations:
                                                 f"copilot:{job['_id']}:{job['attempts']}")
             unset = {'lease': ''}
             if 'dueAt' not in result:
-                unset.update(dueAt='', context='', plan='')
+                unset.update(dueAt='', context='', plan='', reviewStages='')
             self.jobs.update_one({'_id': job['_id'], 'lease': job['lease']},
                                  {'$set': result | {'updatedAt': utcnow()}, '$unset': unset})
         return True
@@ -236,6 +240,8 @@ class Recommendations:
             return self._answer(job)
         if kind == 'project':
             return self._project(job)
+        if kind == 'repair':
+            return self._repair(job)
         return self._review(job)
 
     def _project(self, job: dict) -> dict:
@@ -308,10 +314,17 @@ class Recommendations:
             self._checkpoint(job, recallCount=len(context))
             output = self.copilot.run(packet)
             plan = checked_updates(output, packet)
+            plan['observations'] = [obs for obs in plan['observations']
+                                    if obs['sourceIds'] == [doc['_id']] and obs['value'] in text]
             plan['recommendations'] = self.model.candidates(text, output) if recommending else []
             plan['targetTime'] = parse_target_time(output['targetTime'])
             meta = output['analysis']
-            plan['analysis'] = {'tags': text_terms(meta['tags'], '标签'), 'aliases': text_terms(meta['aliases'], '别名'),
+            # Private, version-bound catalog fields. Never rewrite a document or publish these via analysis APIs.
+            title = text_field(meta.get('title', ''), '短标题', 40)
+            plan['analysis'] = {'title': ' '.join(title.split()) or text.strip()[:40] or '附件记录',
+                                'profileClues': profile_clues(output.get('profileClues'), doc['_id'], text),
+                                'summary': plan['summary'][:120],
+                                'tags': text_terms(meta['tags'], '标签'), 'aliases': text_terms(meta['aliases'], '别名'),
                                 'description': text_field(meta['description'], '描述', 2000)}
             self._checkpoint(job, plan=plan)
         if not self.db.documents.find_one(current, {'_id': 1}):
@@ -352,50 +365,50 @@ class Recommendations:
             feedback.learning.from_answer(row)
         return {'state': 'completed', 'syncDueAt': utcnow()}
 
-    def _pending_images(self, docs: list[dict]) -> bool:
-        # A period can be claimed before the nightly index jobs, even with a single worker.
-        candidates = [d for d in docs if d.get('fileIds') and d.get('source', {}).get('kind') in ('manual', 'api')]
-        if not candidates:
-            return False
-        pictures = set(self.db.files.distinct('_id', {
-            '_id': {'$in': [fid for d in candidates for fid in d['fileIds']]}, 'state': 'committed',
-            'storageTier': 'hot', 'mimeType': {'$regex': '^image/'}}))
-        ready = set(self.db.document_analysis.distinct('_id', {'_id': {'$in': [d['_id'] for d in candidates]}}))
-        pending = False
-        for doc in candidates:
-            vid = doc['_id']
-            if vid in ready or not pictures.intersection(doc['fileIds']):
-                continue
-            if doc.get('manualProcessing'):
-                key = vid
-                self._enqueue(vid)
-            else:
-                key = 'index:' + vid
-                self._enqueue(key, 'index', vid)
-            if self.jobs.find_one({'_id': key, 'state': {'$in': ['queued', 'running', 'retrying']}}, {'_id': 1}):
-                pending = True
-        return pending
+    def _repair(self, job: dict) -> dict:
+        repair = DailyRepair(self.copilot, job)
+        if 'plan' not in job:
+            now = utcnow()
+            packet = repair.packet(now)
+            if not packet:
+                return {'state': 'stale'}
+            if not repair.reserve(now):
+                return {'state': 'skipped', 'message': '已达到当天重整上限'}
+            self._checkpoint(job, plan=repair.check(self.copilot.run(packet), packet))
+        return {'state': repair.apply(job['plan'])}
 
     def _review(self, job: dict) -> dict:
         kind, period = job['kind'], job['key']
         if 'plan' not in job:
             start = date.fromisoformat(period)
-            documents = self.copilot.period_documents(kind, start)
-            pending = self._pending_images(documents[:200])
-            if pending and utcnow() - job['startedAt'] < timedelta(minutes=15):
+            if kind == 'day':
+                dependencies = ['day:' + (start - timedelta(days=1)).isoformat()]
+                review = DailyReview(self.copilot, start, utcnow())
+            else:
+                dependencies = ['day:' + (start + timedelta(days=i)).isoformat() for i in range(7)]
+                dependencies.append('week:' + (start - timedelta(days=7)).isoformat())
+                review = WeeklyReview(self.copilot, start, utcnow())
+            if self.jobs.find_one({'_id': {'$in': dependencies}, 'state': {'$in': ['queued', 'running']}}, {'_id': 1}):
                 return {'state': 'queued', 'attempts': job['attempts'] - 1, 'dueAt': utcnow() + timedelta(seconds=15)}
-            packet = self.copilot.period(kind, start, documents)
-            if pending:
-                packet['context'].append('部分图片仍在识别，请注明本次总结未覆盖这些图片。')
-            if not any(packet[field] for field in ('notes', 'schedule', 'tasks', 'pending', 'context')):
+            plan = review.run(lambda: self._checkpoint(job), completed=job.get('reviewStages'),
+                              save=lambda stages: self._checkpoint(job, reviewStages=stages.copy()))
+            if plan is None:
                 return {'state': 'empty'}
-            plan = checked_updates(self.copilot.run(packet), packet)
             self._checkpoint(job, plan=plan)
         plan = job['plan']
+        if (kind == 'day' and 'repairs' not in plan) or (kind == 'week' and not plan.get('weeklyReview')):
+            # Never replay automatic edits from superseded review protocols.
+            plan = plan | {'projects': [], 'tasks': [], 'observations': []}
         self.copilot.state.apply(plan, kind, job['startedAt'])
         fields = {k: plan[k] for k in ('summary', 'suggestions', 'sourceIds')}
         fields['startedAt'] = job['startedAt']
         self.db.assistant_reviews.update_one({'kind': kind, 'date': period}, {'$setOnInsert': fields}, upsert=True)
+        if kind == 'day':
+            for request in plan.get('repairs', [])[:MAX_REPAIRS]:
+                vid = request['versionId']
+                self.jobs.update_one({'_id': f'repair:{period}:{vid}'}, {'$setOnInsert': {
+                    'kind': 'repair', 'key': vid, 'period': period, 'request': request,
+                    'state': 'queued', 'attempts': 0, 'dueAt': utcnow()}}, upsert=True)
         return {'state': 'completed'}
 
     def sync_profile_one(self) -> bool:

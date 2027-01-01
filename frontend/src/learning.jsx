@@ -10,6 +10,7 @@ const topics = { identity: '身份', goal: '目标', work: '工作', life: '生�
 const defaultTopic = { preference: 'preference', term: 'term', observation: 'other' };
 const origins = { owner: '手动填写', chat: '对话更正', answer: '你的回答', note: '笔记',
   day: '每日整理', week: '每周整理', legacy: '早期记录' };
+const basisLabels = { explicit: '本人陈述', recent: '近期观察', inferred: '跨周归纳' };
 const pathFor = item => '/api/profile/' + encodeURIComponent(item.id);
 const suffix = stack => stack.length ? '?before=' + encodeURIComponent(stack.at(-1)) : '';
 
@@ -128,6 +129,12 @@ function Evidence({ item }) {
   const hasEvidence = item.statement || item.question || item.sourceAnswer || item.sources?.length || legacySource;
   return <details className="learning-evidence">
     <summary>{origins[origin]} · 查看依据{history.length > 0 && '与历史'}</summary>
+    {item.basis && <p className="muted">
+      {basisLabels[item.basis]} · {item.evidenceCount} 条依据<br />
+      首次观察于 {formatTime(item.firstObservedAt)}<br />
+      最近观察于 {formatTime(item.lastObservedAt)}
+      {item.validUntil && <><br />参考至 {formatTime(item.validUntil)}</>}
+    </p>}
     {item.statement && <p><small>你的原话</small>{item.statement}</p>}
     {item.question && <p><small>助理提问</small>{item.question}</p>}
     {item.sourceAnswer && <p><small>你的回答</small>{item.sourceAnswer}</p>}
@@ -149,6 +156,7 @@ function Item({ item, edit, preview, changed }) {
   const { write, busy, error } = useWrite();
   const { notify } = useWorkspace();
   const enabled = item.status !== 'disabled';
+  const expired = item.validUntil && Date.parse(item.validUntil) <= Date.now();
   const term = item.kind === 'term';
   function status(next) {
     if (next === 'disabled' && item.appliedCount &&
@@ -161,7 +169,7 @@ function Item({ item, edit, preview, changed }) {
   return <article className="card learning-item">
     <header className="entry-meta">
       <b>{topics[item.topic] || kinds[item.kind]}</b>
-      <span className={'level ' + (enabled ? 'ok' : '')}>{enabled ? '生效中' : '已停用'}</span>
+      <span className={'level ' + (enabled && !expired ? 'ok' : '')}>{!enabled ? '已停用' : expired ? '待复核' : '生效中'}</span>
       {item.protected && <span className="pin-badge"><Icon name="pin" />已固定</span>}
       {item.updatedAt && <time dateTime={item.updatedAt} title={formatTime(item.updatedAt)}>{formatShortTime(item.updatedAt)}</time>}
     </header>

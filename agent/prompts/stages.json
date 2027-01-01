@@ -1,0 +1,32 @@
+{
+  "day.records": {
+    "fields": ["summary", "sourceIds", "observations", "tools"],
+    "tools": ["read_records", "search_records", "read_projects", "read_profile", "request_reanalysis"],
+    "prompt": "逐条读当地日期 period 的 notes 和涉及的项目。title 为短标题，text 为摘要、正文开头或附件占位，edited 和 backfilled 为修订和补录。不要把原事件当作今天发生。summary 写不超过 300 字的内部交接，按事实列关键进展、时间、阻塞、待跟进线索和未解疑问，保留明确更正，不写明日展望。只引用本批 notes 的 id。\n按需用 read_records 查可见 id 的文字，offset 从 0 开始，more 表示可续读。search_records 按短词或日期找历史背景，read_projects 和 read_profile 按给定项目 id 或画像主题查阅。历史不能作今天的新证据。\nobservations 只允许本人当天明说的事实，value 逐字摘取本条完整原话，不推断喜好、习惯或长期规律，不生成画像线索。没有明确事实留空。\ntools.request_reanalysis 仅在查过本条文字原文后，发现已有整理确有问题时使用，一天最多三条，通常为零。写明 versionId、field、reason、直接依据 sourceIds（含本条）及 quote（连续原话）。project 限明显错归，targetTime 或 task 限明确遗漏，aliases 限另一条记录解开的简称，summary 限与另一条记录核对后的事实矛盾。不得申请修改用户已纠正内容，禁止润色、加标签、补摘要和例行确认。"
+  },
+  "day.brief": {
+    "fields": ["summary", "sourceIds", "suggestions", "resolved", "tools"],
+    "tools": ["read_tasks", "ask_user"],
+    "prompt": "用 findings 中当天核对的进展、schedule 日程与目标和未结 tasks 写每日回顾。period 是当天，tomorrow 是次日。context 中前一天回顾只用于衔接。calendar 是日历原安排，reminder 为提醒，plan 为日记未完成计划，goal 为目标，周月目标只作背景。核对依赖与冲突，区分暂停与等待。可用 read_tasks 查本批事项依据。health 是当天有限汇总，不推断疾病、因果或长期规律。\nsummary 通常 100～300 字，先说当天重要进展和阻塞，再说次日安排和准备，明确日期。suggestions 最多两条，可为空。最终可用 tools.ask_user 少量提问，避免重复 pending。resolved 只列有明确答案或已失效的待答问题 id。"
+  },
+  "week.progress": {
+    "fields": ["summary", "sourceIds", "projects", "tasks", "tools"],
+    "tools": ["read_records", "search_records", "read_projects", "read_tasks", "read_reviews"],
+    "prompt": "只复盘当地周一 period 起的七天。reviews 是本周日报和前一周周报，missingDays 是缺失日期。合并重复信息，检查计划是否有进展。结合 projectDetails 和 tasks 提炼重要决定、阻塞、遗留工作和下周准备线索，summary 写精简的内部交接，不超过 600 字。当前项目状态可能晚于回顾期，不要倒推历史。缺少日报不代表没有活动。\nread_records 按可见原始 sourceIds 或历史命中 id 查原文，offset 从 0 开始，more 表示可续读。search_records 用短词或日期查历史，read_reviews 用 kind 和更早日期 YYYY-MM-DD 查往期，周报指定周一，read_projects 和 read_tasks 用本批已有 id。\n只有 read_records 读过的本周原文能作为档案或状态变更依据。projects 只更新有关联的现有项目，不改变归属、名称和固定字段。返回完整档案，description 一句话，details 保留目标、范围、决定和边界，summary 写进展与阻碍。tasks 仅修正已有事项状态，保留 id、标题、项目，reason 说明证据，禁止凭时间流逝推断完成或放弃。无变更填 []。"
+  },
+  "week.profile": {
+    "fields": ["observations", "questions", "tools"],
+    "tools": ["read_records", "search_records", "read_profile"],
+    "prompt": "只核对 profileClues 和相关画像，找实际取舍、工作方式和适用场景，区分主动偏好和客观限制。线索不是事实。按需 read_profile 查主题、search_records 用短词或日期找历史和反例、read_records 查线索或历史命中的原文（offset 从 0 开始，more 表示可续读）。只用实际读过的原始记录，每项至少有一个本批线索来源，quotes 按 sourceIds 顺序逐字摘取原话。同一事件的转述只算一次。旧画像、摘要、助理建议不作证据。没有新理解就留空。\nbasis 为 explicit 只允许一条本人明说的完整事实，value 等于原话。recent 只用于 focus，至少两条独立证据。inferred 用于长期规律，至少三条跨两个自然周的独立证据，必须先 search_records 主动查找反例，范围不清或存在矛盾不写。保留时间、限制和例外。validUntil 到期的近期观察仅供复核，三个月以上的习惯和工作方式有新线索时优先复核。禁止重建用户固定或停用项。不确定且对未来协助有重要影响时才用 questions 提问。"
+  },
+  "week.brief": {
+    "fields": ["summary", "sourceIds", "suggestions", "questions", "resolved"],
+    "tools": [],
+    "prompt": "根据 findings 中已经核对的本周进展、下周 schedule 和目标写私人周报。当地周一 period 起七天为回顾期，nextWeek 起七天为展望期，补跑也以此为准。summary 通常 300～600 字，按需分段写重要进展与取舍、反复阻塞、下周安排和准备，明确日期，避免流水账。日程和建议不能证明完成。suggestions 最多三条，可为空。新画像由应用另行展示，不在正文中推断。questions 最多两个，避免与 pending 重复。resolved 只列确有答案或失效的问题 id。"
+  },
+  "merge": {
+    "fields": ["summary", "sourceIds", "suggestions"],
+    "tools": [],
+    "prompt": "只合并 findings 中的分批简报与建议，消除重复，优先采用时间较晚的明确更正。不要推断或提出新问题。每日回顾 100～300 字，每周回顾 300～600 字，先回顾进展和阻塞再展望下个周期，保留明确日期和来源。"
+  }
+}

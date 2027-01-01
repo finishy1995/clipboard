@@ -156,15 +156,16 @@ def test_memory_outage_keeps_local_sources_and_schedule_available(assistant):
 def test_daily_weekly_windows_revisit_analyzed_notes_and_cancel_obsolete_questions(assistant, db):
     c, worker = assistant.client, assistant.worker
     first = create(c, '周一', captured='2026-12-27T16:00:00Z')
-    last = create(c, '周日', captured='2027-01-03T15:59:59Z')
+    last = create(c, '周日，我负责交付验收', captured='2027-01-03T15:59:59Z')
     create(c, '下周一', captured='2027-01-03T16:00:00Z')
     old = create(c, '旧笔记', captured='2025-01-01T12:00:00Z')
     assistant.now.return_value = MONDAY - timedelta(hours=4)
     revised = edit(c, old)
     assert put_analysis(c, last, **ANALYSIS).status_code == 200
     qid = question(c, '已经交付了吗？', last)
+    fact = {'key': 'delivery-role', 'context': '交付', 'value': '我负责交付验收'}
     assistant.run.return_value = plan(sourceIds=[last['versionId']], resolved=[qid], observations=[
-        OBSERVATION | {'id': '', 'sourceIds': [last['versionId']], 'topic': 'work'}])
+        fact | {'id': '', 'sourceIds': [last['versionId']], 'topic': 'work'}])
     assistant.now.return_value = MONDAY - timedelta(seconds=1)
     worker.schedule()
     assert not worker.process_one()
@@ -174,12 +175,15 @@ def test_daily_weekly_windows_revisit_analyzed_notes_and_cancel_obsolete_questio
     assert worker.process_one() and worker.process_one()
     worker.schedule()
     assert not worker.process_one()
-    packets = {p.args[0]['kind']: p.args[0] for p in assistant.run.call_args_list}
+    packets = {p.args[0]['kind']: p.args[0] for p in assistant.run.call_args_list if p.args[0]['stage'] != 'brief'}
     assert packets['day']['period'] == '2027-01-03'
     assert packets['week']['period'] == '2026-12-28'
     day_ids = {last['versionId'], revised['versionId']}
     assert {n['id'] for n in packets['day']['notes']} == day_ids
-    assert {n['id'] for n in packets['week']['notes']} == day_ids | {first['versionId']}
+    assert not packets['week']['notes']
+    assert packets['week']['reviews'] == [{'kind': 'day', 'date': '2027-01-03', 'summary': '确认交付范围',
+                                            'suggestions': ['发出清单'], 'sourceIds': [last['versionId']]}]
+    assert first['versionId'] not in str(packets['week'])
     reviews = c.get(HOME).json()['reviews']
     assert [r['kind'] for r in reviews] == ['day', 'week']
     assert all(r['sources'][0]['versionId'] == last['versionId'] and r['suggestions'] == ['发出清单'] for r in reviews)
@@ -188,7 +192,7 @@ def test_daily_weekly_windows_revisit_analyzed_notes_and_cancel_obsolete_questio
     assert question(c, '已经交付了吗?', last) == qid
     assert db.assistant_questions.find_one({'_id': qid})['status'] == 'resolved'
     assert db.profile_items.count_documents({'status': 'confirmed'}) == 1
-    assert c.get('/api/assistant/profile', headers=ASSISTANT).json()['evidence'][0]['observations'] == [OBSERVATION]
+    assert c.get('/api/assistant/profile', headers=ASSISTANT).json()['evidence'][0]['observations'] == [fact]
     [item] = c.get('/api/profile').json()['items']
     assert item['sources'][0]['versionId'] == last['versionId'] and item['origin'] == 'day'
 
@@ -197,8 +201,8 @@ def test_period_checkpoint_survives_interruption_without_repeating_the_model(ass
     c, worker = assistant.client, assistant.worker
     doc = create(c, '安排回访', captured='2027-01-04T03:00:00+08:00')
     assistant.now.return_value = MONDAY + timedelta(days=1)
-    assistant.run.return_value = plan(sourceIds=[doc['versionId']], questions=[
-        {'question': '需要提醒吗？', 'context': '', 'options': [], 'sourceIds': [doc['versionId']]}])
+    assistant.run.return_value = plan(sourceIds=[doc['versionId']], tools={'ask_user': [
+        {'question': '需要提醒吗？', 'context': '', 'options': [], 'sourceIds': [doc['versionId']]}]})
     worker.schedule()
     with monkeypatch.context() as patch:
         patch.setattr(db.assistant_reviews, 'update_one', Mock(side_effect=AutoReconnect()))
@@ -208,7 +212,7 @@ def test_period_checkpoint_survives_interruption_without_repeating_the_model(ass
     assistant.now.return_value += timedelta(minutes=7)
     worker.schedule()
     assert worker.process_one() and not worker.process_one()
-    assistant.run.assert_called_once()
+    assert [call.args[0]['stage'] for call in assistant.run.call_args_list] == ['records', 'brief']
     assert db.assistant_questions.count_documents({}) == 1
     assert len(c.get(HOME).json()['reviews']) == 1
 
@@ -241,7 +245,8 @@ def test_unknown_question_reference_retries_review_without_partial_writes(assist
     ids = [doc['versionId']]
     valid = plan(sourceIds=ids, projects=[{'name': '回访', 'summary': '计划中', 'sourceIds': ids}])
     bad_question = {'question': '确认时间吗？', 'context': '', 'options': [], 'sourceIds': ['unseen']}
-    assistant.run.side_effect = [valid | {'questions': [bad_question]}, valid]
+    assistant.run.side_effect = [valid, valid | {'tools': {'ask_user': [bad_question]}},
+                                 valid | {'tools': {'ask_user': [bad_question | {'sourceIds': ids}]}}]
     worker.schedule()
     assert worker.process_one() and not worker.process_one()
     assert db.analysis_runs.count_documents({'ok': False}) == 1
@@ -250,7 +255,10 @@ def test_unknown_question_reference_retries_review_without_partial_writes(assist
     assistant.now.return_value += timedelta(minutes=1)
     assert worker.process_one()
     home = c.get(HOME).json()
-    assert len(home['reviews']) == len(home['projects']) == 1
+    assert len(home['reviews']) == db.assistant_questions.count_documents({}) == 1
+    assert not home['projects']  # A daily result cannot directly reclassify notes.
+    assert [x.args[0]['stage'] for x in assistant.run.call_args_list] == ['records', 'brief', 'brief']
+    assert 'reviewStages' not in worker.jobs.find_one({'kind': 'day'})
 
 
 def test_manual_corrections_survive_new_inference_and_reject_old_sources(assistant, db):
@@ -259,6 +267,7 @@ def test_manual_corrections_survive_new_inference_and_reject_old_sources(assista
     ids = [doc['versionId']]
     task = {'id': '', 'title': '准备报告', 'reason': '客户需要', 'project': '测试', 'status': 'open', 'sourceIds': ids}
     result = plan(sourceIds=ids, projects=[{'name': '测试', 'summary': '讨论中', 'sourceIds': ids}], tasks=[task])
+    worker.copilot.state.apply(result, 'note', assistant.now())
     assistant.run.return_value = result
     assistant.now.return_value = MONDAY
     worker.schedule()
@@ -714,7 +723,7 @@ def test_independent_weekly_time_day_and_catchup(assistant):
     assert set(worker.jobs.distinct('key', {'kind': 'week'})) == {'2026-12-28', '2027-01-04', '2027-01-11'}
 
 
-def test_summary_waits_for_image_only_api_note(assistant, db, monkeypatch):
+def test_day_and_week_never_wait_for_or_start_image_recognition(assistant, db, monkeypatch):
     from conftest import upload
     from test_recommendations import png
 
@@ -726,16 +735,17 @@ def test_summary_waits_for_image_only_api_note(assistant, db, monkeypatch):
     assistant.run.side_effect = lambda p: plan(analysis=ANALYSIS, recommendations=[], targetTime=None)
     assistant.now.return_value = MONDAY
     worker.schedule()
-    for _ in range(3):
-        assert worker.process_one()
-    assert not db.analysis_runs.count_documents({})
-    assistant.now.return_value += timedelta(seconds=16)
-    assert worker.process_one() and worker.process_one()
-    packets = [call.args[0] for call in assistant.run.call_args_list]
-    assert {p['kind'] for p in packets} == {'day', 'week', 'note'}
-    for payload in packets:
-        assert payload['notes'][0]['id'] == doc['versionId']
-        assert payload['notes'][0]['imageText'] == '火车票 G331'
-        assert '敏感图片名' not in str(payload)
+    assert worker.process_one() and worker.process_one() and not worker.process_one()
+    assert db.analysis_runs.count_documents({'ok': True}) == 2
+    day, handoff, week, report = [call.args[0] for call in assistant.run.call_args_list]
+    assert handoff['stage'] == report['stage'] == 'brief'
+    assert day['kind'] == 'day' and week['kind'] == 'week'
+    assert day['notes'][0]['id'] == doc['versionId']
+    assert 'imageText' not in day['notes'][0] and day['notes'][0]['text'] == '仅附件，暂无文字摘要'
+    assert week['notes'] == [] and 'imageText' not in str(week) and '敏感图片名' not in str(week)
+    worker.model.describe.assert_not_called()
+    worker.reconcile()
+    assert worker.process_one()
+    assert assistant.run.call_args.args[0]['notes'][0]['imageText'] == '火车票 G331'
     assert c.get('/api/documents', params={'q': 'G331'}).json()['documents'][0]['versionId'] == doc['versionId']
     worker.model.describe.assert_called_once()

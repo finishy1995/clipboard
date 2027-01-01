@@ -27,6 +27,10 @@ def person(assistant, monkeypatch):
 
 def observe(person, doc, *, kind='note', **fields):
     packet = person.cp.packet(kind, person.cp._notes([doc['versionId']]), [])
+    if kind == 'week':
+        # This helper exercises the storage/identity layer after a verified read.
+        packet['notes'] = person.cp._notes([doc['versionId']])
+        packet['profileItems'] = person.cp.state.feedback.learning.context()
     obs = BASE | {'sourceIds': [doc['versionId']]} | fields
     checked = checked_updates(plan(observations=[obs]), packet)
     person.cp.state.apply(checked, kind, person.now())

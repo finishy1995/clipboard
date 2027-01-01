@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["read_records", "search_records", "read_projects", "read_tasks", "read_profile", "read_reviews"],
+  "properties": {
+    "read_records": {
+      "type": "array", "maxItems": 6,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "offset"],
+        "properties": {"id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}}
+      }
+    },
+    "search_records": {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 30}},
+    "read_projects": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+    "read_tasks": {"type": "array", "maxItems": 8, "items": {"type": "string"}},
+    "read_profile": {"type": "array", "maxItems": 2, "items": {"type": "string", "enum": ["identity", "goal", "work", "life", "preference", "focus", "term", "other"]}},
+    "read_reviews": {
+      "type": "array", "maxItems": 4,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["kind", "date"],
+        "properties": {"kind": {"type": "string", "enum": ["day", "week"]}, "date": {"type": "string"}}
+      }
+    }
+  }
+}

@@ -8,7 +8,7 @@ from pymongo.errors import DuplicateKeyError
 from ..core import ApiError, new_id, require, text_field, text_terms, utcnow
 from .evidence import identity, source_map, with_sources
 from .feedback import FeedbackService
-from .project_profiles import ProjectProfiles, checked_profile, membership, project_names
+from .project_profiles import ProjectProfiles, checked_profile, membership, project_names, version_projects
 from .profile_updates import proposals
 from .reviews import ReviewService
 
@@ -73,7 +73,7 @@ def checked_updates(result: dict, packet: dict) -> dict:
     for row in _records(result['questions']):
         updates['questions'].append({
             'question': text_field(row['question'], '问题', 1000, required=True),
-            'sourceIds': _refs(row, versions), 'options': text_terms(row['options'], '选项'),
+            'sourceIds': _refs(row, versions), 'options': text_terms(row.get('options', []), '选项')[:4],
             'context': text_field(row['context'], '背景', 1000)})
     return updates
 
@@ -162,20 +162,24 @@ class AssistantState:
         status = payload.get('status')
         require(status in STATUSES, '请选择有效的事项状态')
         saved = self.tasks.find_one_and_update(
-            {'_id': task_id}, {'$set': {'status': status, 'manual': True, 'updatedAt': utcnow()}},
+            {'_id': task_id}, {'$set': {'status': status, 'manual': True, 'weekly': False, 'updatedAt': utcnow()}},
             return_document=ReturnDocument.AFTER)
         require(saved, '找不到该事项', 404)
         return {'task': with_sources(self.db, [self._task(saved)])[0]}
 
-    def _apply_task(self, row: dict, started) -> None:
+    def _apply_task(self, row: dict, started, *, insert_only: bool = False, weekly: bool = False) -> None:
         # Corrected statuses are authoritative. A retry, older job or subsequent inference
         # cannot reset a pause, completion or cancellation selected by the owner.
         signature = identity(row['project'].casefold(), ''.join(row['title'].casefold().split()))
         query = {'_id': row['id']} if row['id'] else {'identity': signature}
         fields = {k: row[k] for k in ('title', 'status', 'project', 'reason', 'sourceIds')}
+        if insert_only:
+            self.tasks.update_one({'identity': signature}, {'$setOnInsert': fields | {
+                '_id': new_id('task'), 'updatedAt': started}}, upsert=True)
+            return
         if row['id']:
             fields['identity'] = signature
-        update = {'$set': fields | {'updatedAt': started}, '$setOnInsert': {'_id': new_id('task')}}
+        update = {'$set': fields | {'updatedAt': started, 'weekly': weekly}, '$setOnInsert': {'_id': new_id('task')}}
         try:
             self.tasks.update_one(query | {'manual': {'$ne': True}, 'updatedAt': {'$not': {'$gt': started}}},
                                   update, upsert=not row['id'])
@@ -186,10 +190,17 @@ class AssistantState:
     def apply(self, result: dict, kind: str, started) -> None:
         ids = [vid for part in ('projects', 'tasks', 'questions') for row in result[part] for vid in row['sourceIds']]
         sources = source_map(self.db, ids)
-        self.assign_projects(result['projects'], sources, started)
+        if result.get('weeklyReview'):
+            # A dossier review cannot assign or remove any membership, even on retry.
+            links = version_projects(self.db, list(sources))
+            for row in result['projects']:
+                if all(row['name'] in links.get(v, []) for v in row['sourceIds']):
+                    self.projects.maintain(row['projectId'], row, row['sourceIds'], started)
+        else:
+            self.assign_projects(result['projects'], sources, started)
         for row in result['tasks']:
             if all(v in sources for v in row['sourceIds']):
-                self._apply_task(row, started)
+                self._apply_task(row, started, weekly=kind == 'week')
         for question in result['questions']:
             if all(v in sources for v in question['sourceIds']):
                 try:
@@ -208,11 +219,29 @@ class AssistantState:
     def project_list(self) -> list[dict]:
         return self.projects.overview()
 
-    def task_list(self) -> list[dict]:
-        active = self.tasks.find({'status': {'$in': ['open', 'waiting', 'paused']}}).sort('updatedAt', -1).limit(100)
-        closed = self.tasks.find({'status': {'$in': ['done', 'cancelled']}}).sort('updatedAt', -1).limit(20)
-        rows = [self._task(row) for row in [*active, *closed]]
-        tasks = [row for row in with_sources(self.db, rows) if row['sources']]
+    def task_list(self, *, unfinished: bool = False, week: dict | None = None) -> list[dict]:
+        active = self.tasks.find({'status': {'$in': ['open', 'waiting', 'paused']}}).sort('updatedAt', -1)
+        if week:
+            records = list(active)
+            records.extend(self.tasks.find({'status': 'done', 'updatedAt': week}).sort('updatedAt', -1))
+            rows = [self._task(r) | {'updatedAt': r['updatedAt'], 'manual': r.get('manual', False),
+                                     'weekly': r.get('weekly', False)} for r in records if r.get('sourceIds')]
+        else:
+            rows = [self._task(row) for row in (active if unfinished else active.limit(100))]
+        if not unfinished:
+            closed = self.tasks.find({'status': {'$in': ['done', 'cancelled']}}).sort('updatedAt', -1).limit(20)
+            rows.extend(self._task(row) for row in closed)
+        if unfinished:
+            # The briefing needs only live IDs for follow-up tools, never an
+            # excerpt of every outstanding task's original note.
+            ids = {vid for row in rows for vid in row['sourceIds']}
+            live = set(self.db.documents.distinct('_id', {
+                '_id': {'$in': list(ids)}, 'status': 'active', 'source.kind': {'$ne': 'garmin'}})) if ids else set()
+            for row in rows:
+                row['sources'] = [{'versionId': vid} for vid in row['sourceIds'] if vid in live]
+        else:
+            rows = with_sources(self.db, rows)
+        tasks = [row for row in rows if row['sources']]
         versions = [task['sources'][0]['versionId'] for task in tasks if len(task['sources']) == 1]
         corrected = {row['_id']: project_names(row) for row in self.labels.find(
             {'_id': {'$in': versions}, 'manual': True})}
@@ -227,4 +256,15 @@ class AssistantState:
         rows = []
         for kind, size in [('day', 7), ('week', 4)]:
             rows.extend(self.db.assistant_reviews.find({'kind': kind}, {'_id': 0, 'startedAt': 0}).sort('date', -1).limit(size))
+        weeks = {r['date']: r for r in rows if r['kind'] == 'week'}
+        if weeks:
+            # Resolve only live, applied changes so corrections and disabled items disappear immediately.
+            query = {'origin': 'week', 'weekPeriod': {'$in': list(weeks)}, 'status': 'confirmed',
+                     '$or': [{'validUntil': None}, {'validUntil': {'$gt': utcnow()}}]}
+            fields = {'weekPeriod': 1, 'context': 1, 'value': 1, 'sourceIds': 1, 'basis': 1}
+            for item in with_sources(self.db, list(self.db.profile_items.find(query, fields))):
+                if len(item['sources']) == len(item['sourceIds']):
+                    weeks[item['weekPeriod']].setdefault('profileChanges', []).append({
+                        'id': item['_id'], 'basis': item['basis'], 'context': item['context'],
+                        'value': item['value'], 'sources': item['sources']})
         return with_sources(self.db, sorted(rows, key=lambda row: row['date'], reverse=True))

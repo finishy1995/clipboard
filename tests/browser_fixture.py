@@ -90,9 +90,11 @@ def main() -> None:
                 return {'answer': '周五讨论搜索改进。', 'sourceIds': ids, 'searches': [], 'profileChanges': []}
             output = {'projects': [], 'tasks': [], 'questions': [], 'observations': [], 'resolved': [],
                       'summary': '整理完毕', 'suggestions': [], 'sourceIds': ids}
+            if name in ('day', 'week'):
+                output.update(tools={})
             if name == 'note':
                 output.update(
-                    analysis={'tags': ['搜索'], 'aliases': [], 'description': '讨论搜索改进'}, targetTime=None,
+                    profileClues=[], analysis={'tags': ['搜索'], 'aliases': [], 'description': '讨论搜索改进'}, targetTime=None,
                     recommendations=[
                         {'template': 'note', 'content': '周五讨论搜索改进。'},
                         {'template': 'checklist', 'content': '周五\n- 讨论搜索改进'},

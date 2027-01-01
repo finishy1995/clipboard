@@ -52,7 +52,7 @@ function Suggestions({ items }) {
   return <ol className="suggestions">{items.map((item, i) => <li key={i}>{item}</li>)}</ol>;
 }
 
-function Overview({ data, section, setSection }) {
+function Overview({ data, section, setSection, profileLink }) {
   const { notify } = useWorkspace();
   const [tasks, setTasks] = useState(data.tasks);
   const [projects, setProjects] = useState(data.projects);
@@ -76,6 +76,15 @@ function Overview({ data, section, setSection }) {
             <h3>{row.date}{section === 'week' && ' 至 ' + moveDay(row.date, 6)}</h3>
             <p>{row.summary}</p>
             <Suggestions items={row.suggestions} />
+            {section === 'week' && !!row.profileChanges?.length &&
+              <section className="profile-changes" aria-label="本周画像变化">
+                <h3>对你的新认识</h3>
+                {row.profileChanges.map(item => <div key={item.id}>
+                  <p><small>{item.context}</small>{item.value}</p>
+                  <Citations sources={item.sources} />
+                </div>)}
+                <a {...profileLink}>查看或纠正画像<Icon name="right" /></a>
+              </section>}
             <Citations sources={row.sources} />
           </article>
         )) : <p className="read-state">还没有{section === 'day' ? '每日' : '每周'}整理</p>}
@@ -214,6 +223,6 @@ export function Copilot({ active, revision, onDirty, profileLink, children }) {
       select={id => { setHistory(false); setThreadId(id); }} />}
   </section>
     {children}
-    <Overview {...{ data, section, setSection }} />
+    <Overview {...{ data, section, setSection, profileLink }} />
   </>;
 }

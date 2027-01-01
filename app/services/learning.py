@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from datetime import timedelta
 from threading import Lock
 
 from pymongo import DESCENDING, ReturnDocument
@@ -150,6 +151,10 @@ class LearningService:
             entry.update(origin=item['origin'], protected=item['protected'], topic=item['topic'],
                          statement=item.get('statement', ''), sourceIds=ids,
                          history=[dict(h, updatedAt=iso(h['updatedAt'])) for h in reversed(item.get('history', []))])
+            if item.get('basis'):
+                entry.update(basis=item['basis'], evidenceCount=item['evidenceCount'],
+                             firstObservedAt=iso(item['firstObservedAt']), lastObservedAt=iso(item['lastObservedAt']),
+                             validUntil=iso(item.get('validUntil')))
             result.append(entry)
         return with_sources(self.db, result)
 
@@ -161,7 +166,7 @@ class LearningService:
         rows, cursor = self._page(before, 100)
         evidence = []
         for item in rows:
-            if item['status'] == 'confirmed':
+            if item['status'] == 'confirmed' and (not item.get('validUntil') or item['validUntil'] > utcnow()):
                 ref = {'questionId': item.get('questionId')}
                 if not ref['questionId']:
                     ref['itemId'] = item['_id']
@@ -169,14 +174,22 @@ class LearningService:
                                        'observations': [{k: item[k] for k in ('key', 'context', 'value')}]})
         return {'evidence': evidence, 'nextCursor': cursor}
 
-    def context(self) -> list[dict]:
+    def context(self, *, review: bool = False) -> list[dict]:
         # Personal corrections are small and take priority, independent of the UI's
         # pagination. Never give the model the value/history of a retired item.
         fields = {k: 1 for k in ('key', 'context', 'value', 'topic', 'protected', 'status', 'revision')}
-        rows = self.items.find({'origin': {'$exists': True}}, fields).sort([('protected', -1), ('updatedAt', -1)])
+        query = {'origin': {'$exists': True}}
+        if review:
+            fields.update(basis=1, validUntil=1, lastObservedAt=1, evidenceCount=1)
+        else:
+            query['$or'] = [{'validUntil': None}, {'validUntil': {'$gt': utcnow()}}]
+        rows = self.items.find(query, fields).sort([('protected', -1), ('updatedAt', -1)])
         return [{'id': r['_id'], 'key': r['key'], 'topic': r['topic'], 'context': r['context'],
                  'value': r['value'] if r['status'] == 'confirmed' else '', 'protected': r['protected'],
-                 'disabled': r['status'] != 'confirmed', 'revision': r['revision']} for r in rows]
+                 'disabled': r['status'] != 'confirmed', 'revision': r['revision']} |
+                ({'basis': r['basis'], 'lastObservedAt': iso(r['lastObservedAt']),
+                  'evidenceCount': r['evidenceCount'], 'validUntil': iso(r.get('validUntil'))}
+                 if r.get('basis') and r['status'] == 'confirmed' else {}) for r in rows]
 
     def create(self, payload: dict, key: str | None = None) -> dict:
         require('status' not in payload, '新增画像默认生效')
@@ -211,6 +224,8 @@ class LearningService:
         fields['priorSourceIds'] = list(dict.fromkeys(
             current.get('priorSourceIds', []) + current.get('sourceIds', [])))[-120:]
         fields.update(versionIds=[], syncAt=utcnow())
+        if not fields.get('basis'):
+            fields.update(basis=None, validUntil=None, weekPeriod=None)
         return self.items.find_one_and_update(
             {'_id': current['_id'], 'revision': current['revision']},
             {'$set': fields, '$inc': {'revision': 1},
@@ -271,8 +286,15 @@ class LearningService:
                     return None
                 if not chat and current['context'] == change['context'] and current['value'] == change['value']:
                     if refs:
-                        self.items.update_one({'_id': current['_id'], 'revision': current['revision']},
-                                              {'$addToSet': {'sourceIds': {'$each': refs}}})
+                        changes = {'$addToSet': {'sourceIds': {'$each': refs}}}
+                        if current.get('basis') and change.get('basis') == current['basis']:
+                            total = len(set(refs) | set(current.get('sourceIds', [])))
+                            last = max(change['lastObservedAt'], current['lastObservedAt'])
+                            changes['$set'] = {'lastObservedAt': last, 'evidenceCount': total,
+                                               'firstObservedAt': min(change['firstObservedAt'], current['firstObservedAt'])}
+                            if current.get('validUntil'):
+                                changes['$set']['validUntil'] = last + timedelta(days=30)
+                        self.items.update_one({'_id': current['_id'], 'revision': current['revision']}, changes)
                     return current
             elif change.get('id') or change['action'] == 'disable':
                 return None
@@ -289,6 +311,13 @@ class LearningService:
                 if kind == 'term' and template:
                     fields.update(term=template['term'], alias=template['alias'])
             fields.update(origin=origin, protected=chat, updatedAt=started)
+            if origin == 'week' and change.get('basis'):
+                last = change['lastObservedAt']
+                if current and current.get('lastObservedAt') and current['lastObservedAt'] > last:
+                    return None
+                fields.update(basis=change['basis'], firstObservedAt=change['firstObservedAt'],
+                              lastObservedAt=last, evidenceCount=change['evidenceCount'], weekPeriod=change['period'],
+                              validUntil=last + timedelta(days=30) if change['basis'] == 'recent' else None)
             if question:
                 fields['questionId'] = question['_id']
             if chat:

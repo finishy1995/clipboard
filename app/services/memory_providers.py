@@ -10,7 +10,7 @@ import requests
 from pymongo.database import Database
 
 from ..config import Settings
-from ..core import new_id
+from ..core import new_id, utcnow
 from .evidence import identity, source_map
 
 AAE = 'https://agentengine.mongodb.com/api/v1'
@@ -212,7 +212,7 @@ def recall_context(db: Database, aae: AtlasMemory, query: str, exclude: str = ''
     # AAE may still return earlier extractions or a queued predecessor. Join
     # semantic hits by our own label, never by copying their text into a prompt.
     profiles = {profile_label(user, p['_id']): p for p in db.profile_items.find(
-        {'origin': {'$exists': True}}, {'status': 1, 'sourceIds': 1, 'priorSourceIds': 1, 'protected': 1})}
+        {'origin': {'$exists': True}}, {'status': 1, 'sourceIds': 1, 'priorSourceIds': 1, 'protected': 1, 'validUntil': 1})}
     excluded = {vid for p in profiles.values() if p.get('protected')
                 for vid in p.get('sourceIds', []) + p.get('priorSourceIds', [])}
     for row in rows:
@@ -224,7 +224,7 @@ def recall_context(db: Database, aae: AtlasMemory, query: str, exclude: str = ''
         label = meta.get('label')
         if isinstance(label, str) and label.startswith(PROFILE_LABEL):
             profile = profiles.get(label)
-            if profile and profile['status'] == 'confirmed':
+            if profile and profile['status'] == 'confirmed' and (not profile.get('validUntil') or profile['validUntil'] > utcnow()):
                 hints.append('相关画像请以 profileItems 中的当前内容为准，id 为 ' + profile['_id'])
             continue
         if exclude and exclude in (meta.get('document_id'), meta.get('session_id')):

@@ -74,7 +74,7 @@ agentengine invoke '{"kind":"ask","now":"2027-01-01T10:00:00+08:00","question":"
 
 从 v0.19.0 起，主应用发送 `includeUsage: true` 时，工作区在结构化结果旁附上 `_usage`，只包含模型名称和各次调用返回的用量数字。无此参数时沿用原响应格式。v0.20.0 起主应用直接读取 OpenAI 官方统计，不再请求用量回执。管理密钥只配置在主应用。工作区使用自己的模型，网页多活与优先级作用于服务器直接调用的模型。笔记的 `projects` 列出所有归属，`project` 兼容首个项目。需要同步更新工作区才能完整支持这些字段。
 
-六种任务都可先查项目档案，再整理或答复。两个阶段分别使用一次工作区请求。
+单条整理、回答、项目补档与问答可先查项目档案，再整理或答复。两个阶段分别使用一次工作区请求。日周回顾使用下方的分步查阅流程。
 
 1. 主应用发送 `selectProjects: true`、`projectLimit`、本轮所需的简要材料及完整 `projects` 目录。目录只有 ID、名称、简介、别名和状态。模型按[项目选择规则](prompts/select_projects.txt)调用一次 `read_project_details`。工作区按相关性保留首次出现的 ID，检查目录和数量限制，只返回 `{"projectIds":["p1"]}` 这样的读取请求。没有相关项目时返回 `{"projectIds":[]}`。
 2. 主应用在本地读取所选项目，发送目录、任务材料和 `projectDetails`，省略 `selectProjects`。每份档案附上详细说明、近期进展、用户锁定的字段和关联笔记。模型据此区分相近项目。无需读取档案时，主应用可直接进入这一步，`projectDetails` 为空数组。
@@ -82,19 +82,22 @@ agentengine invoke '{"kind":"ask","now":"2027-01-01T10:00:00+08:00","question":"
 | kind | 主要输入 | 输出约定 |
 |---|---|---|
 | `ask` | 问题、近期对话、可读取的资料 | [ask.json](prompts/ask.json) |
-| `note` | 当前笔记、图片识别和可选的改写请求 | [review.json](prompts/review.json) 加 [note.json](prompts/note.json) |
-| `day`、`week` | 当地周期起始日期、笔记和日程 | [review.json](prompts/review.json) |
+| `note` | 当前笔记、图片识别和可选的改写请求，或纯文字 `repair` 复核 | [review.json](prompts/review.json) 加 [note.json](prompts/note.json)，包含内部使用的 `analysis.title`、`summary` 和仅由单条整理生成的 `profileClues` |
+| `day` | `records` 核对记录和项目，`brief` 结合交接结论、日历、事项、必要画像和当天健康摘要 | [day.json](prompts/day.json) 和 [review.json](prompts/review.json) 中当前步骤允许的字段 |
+| `week` | `progress` 复盘日报、上周周报和选定项目及事项，`profile` 核对线索和画像，`brief` 结合进展结论和下周日历写周报 | [week.json](prompts/week.json) 和 [review.json](prompts/review.json) 中当前步骤允许的字段，画像另附依据类型与逐条原话 |
 | `answer` | 用户回答和可选的原始笔记 | [review.json](prompts/review.json) 加 [answer.json](prompts/answer.json) |
 | `project` | `context` 指定的已有项目及关联笔记 | 按[档案初始化规则](prompts/project.txt)使用 [review.json](prompts/review.json) |
 
+日周整理使用 [stages.json](prompts/stages.json) 定义每一步的提示、输出字段和工具白名单。每次工作区调用只接收当前 `stage` 的资料，前序结论用 `findings` 传递。只读请求由主应用执行，同一步当前批次最多补查两轮，`toolResults` 不跨步骤。只有每日的 `records` 可以申请 `request_reanalysis`。只有每周的 `profile` 可以归纳长期偏好，需用 `read_records` 查原文，按 `sourceIds` 顺序提供 `quotes`，`basis` 取 `explicit`、`recent` 或 `inferred`。每周不接收健康汇总和图片。分批合并时 `stage=merge`，只允许输出摘要、建议和引用。请同步更新主应用与工作区。
+
 问答阶段会保留已读取的项目档案。模型先看简短目录，从 `read_notes`、`read_projects`、`read_schedule` 中选用本次有资料的工具。工具在 Agent 沙箱读取当前请求的笔记、事项与日程，不接受网址、凭据和任意查询。模型调用走工具沙箱。若原始证据不足，可通过 `searches` 请求主应用补查最多三个关键词。补查后的请求带 `extended: true`，直接依据补充后的资料答复。
 
-每次只输出结构化结果。来源 ID 必须来自本次读取的顶层笔记或日程。只有问答还可以引用档案内关联笔记的版本 ID。项目 ID 不能作为来源。整理会更新检索信息和项目档案，记录改写仍需所有者在 Memory 明确采用。
+每次只输出结构化结果。来源 ID 必须来自本次读取的顶层笔记或日程，日周简报还可沿用本批资料中的原始来源编号。只有问答还可以引用档案内关联笔记的版本 ID。项目 ID 不能作为来源。整理会更新检索信息和项目档案，记录改写仍需所有者在 Memory 明确采用。
 
 ### 画像维护与纠正
 
 `profileItems` 提供稳定的 ID、主题标识、分类、适用范围、内容、保护和停用状态以及版本号。停用条目的值为空，仅用于防止重复创建。项目选择和问答工具选取阶段不需要画像。
 
-- 笔记、日整理、周整理在 `observations` 中提出有新证据的变化。每项必须能追溯到本轮顶层记录。处理用户回答时还可直接以本次回答为证。后台整理不能修改用户保护或停用的主题。初始化项目档案不产生画像提议。
+- 笔记、日整理、周整理在 `observations` 中提出有新证据的变化。每项必须能追溯到本轮直接查阅的记录。处理用户回答时还可直接以本次回答为证。后台整理不能修改用户保护或停用的主题。初始化项目档案不产生画像提议。
 - 问答只在最终答复的 `profileChanges` 中提出最多四项变更，普通提问和补查请求返回空数组。用户明确说明今后适用的信息、纠正原内容或要求记住时可用 `set`，明确要求停用已有项时用 `disable`。恢复停用项需用户明确说明当前内容。每项都要引用本轮问题中的连续原文。
 - 模型判断原话的含义和适用范围。工作区核对来源、原文、主题标识与 ID，丢弃无效提议并保留正常答复。实际写入由主应用复核和执行，模型不能提前宣称修改成功。

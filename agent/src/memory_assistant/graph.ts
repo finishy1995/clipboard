@@ -2,7 +2,7 @@ import { AIMessage, HumanMessage, SystemMessage } from '@langchain/core/messages
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { Annotation, END, MessagesAnnotation, START, StateGraph, type BaseCheckpointSaver } from '@langchain/langgraph';
 import type { App } from '@mongodb-js/agent-engine-sdk-langgraph';
-import { checkedReply, decode, protocols, type Packet } from './protocol.js';
+import { checkedReply, decode, protocolFor, type Packet } from './protocol.js';
 import { selectEvidence, selectProjects } from './tools.js';
 
 // Only numeric provider metadata goes back to the owner. Never use metering fields from model text.
@@ -44,7 +44,7 @@ export function buildGraph(model: BaseChatModel, tools: ReturnType<App['getTools
         return { messages: [new AIMessage(text)] };
       }
       if (evidence.selectProjects) return complete(await selectProjects(evidence, model, meter));
-      const { instructions, format } = protocols.get(evidence.kind)!;
+      const { instructions, format } = protocolFor(evidence);
       const options = {
         tags: ['langsmith:nostream'], response_format: format,
         reasoning: { effort: evidence.kind === 'ask' ? 'low' : 'medium' },

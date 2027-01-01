@@ -73,10 +73,10 @@ class AnalysisService:
             require(doc is not None, '记录版本已变化，请刷新后重试', 409)
             evidence = self.analysis.find_one({'_id': version_id}, events.EVIDENCE_FIELDS) or {}
             fields = events.derived_event(doc, target_time, evidence, automatic=True) or fields
-            update = {'$setOnInsert': fields}
+            update = {'$setOnInsert': fields | {'automatic': True}}
         else:
             # An explicit correction invalidates the previous version-specific projection.
-            update = {'$set': fields, '$unset': {'event': '', 'planTime': ''}}
+            update = {'$set': fields, '$unset': {'event': '', 'planTime': '', 'automatic': ''}}
         try:
             row = self.target_times.find_one_and_update({'_id': version_id}, update,
                                                         upsert=True, return_document=ReturnDocument.AFTER)
@@ -111,7 +111,7 @@ class AnalysisService:
         current = self.target(doc_id, version)
         require(all(img['fileId'] in current['fileIds'] for img in images), '图片没有关联到当前记录')
         self.analysis.update_one({'_id': version}, {'$setOnInsert': fields | {
-            'images': images, 'updatedAt': utcnow()}}, upsert=True)
+            'images': images, 'automatic': True, 'updatedAt': utcnow()}}, upsert=True)
 
     def put(self, doc_id: str, payload: dict) -> dict:
         current = self.target(doc_id, payload.get('versionId'))
@@ -126,7 +126,8 @@ class AnalysisService:
         if previous and all(previous.get(key) == value for key, value in fields.items()):
             return _public_analysis(previous)
         row = self.analysis.find_one_and_update(
-            {'_id': version_id}, {'$set': fields | {'updatedAt': utcnow()}},
+            {'_id': version_id}, {'$set': fields | {'updatedAt': utcnow()},
+                                  '$unset': {'automatic': '', 'title': '', 'summary': ''}},
             upsert=True, return_document=ReturnDocument.AFTER)
         return _public_analysis(row)
 
@@ -136,6 +137,7 @@ class AnalysisService:
         try:
             self.analysis.update_one({'_id': version_id, 'feedbackIds': {'$ne': question_id}}, {
                 '$set': fields | {'updatedAt': utcnow()}, '$setOnInsert': {'images': []},
+                '$unset': {'automatic': '', 'title': '', 'summary': ''},
                 '$addToSet': {'feedbackIds': question_id},
             }, upsert=True)
         except DuplicateKeyError:

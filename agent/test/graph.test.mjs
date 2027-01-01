@@ -21,6 +21,8 @@ const update = { name: project.name, description: project.description, aliases: 
   status: project.status, details: details.details, summary: '准备材料', sourceIds: ['v1'] };
 const review = { summary: '计划准备材料', sourceIds: ['v1'], suggestions: [],
   projects: [], tasks: [], observations: [], questions: [], resolved: [] };
+const weekTools = { read_records: [], search_records: [], read_projects: [], read_tasks: [],
+  read_profile: [], read_reviews: [] };
 const preference = { id: 'pref-1', key: 'meeting-prep', topic: 'preference', context: '会议',
   value: '提前一天准备材料', protected: true, disabled: false, revision: 3 };
 const change = { id: preference.id, key: preference.key, topic: preference.topic, context: preference.context,
@@ -255,9 +257,9 @@ test('自动学习需本轮证据，不能覆盖受保护或停用项，项目�
   const profileItems = [preference, { ...preference, id: 'p2', key: 'old', disabled: true, value: '' },
     { ...preference, id: 'p3', key: 'work-hours', protected: false }];
   const input = { kind: 'week', now, period: '2027-01-01', notes: [note], projectDetails: [details], profileItems };
-  const entry = { id: 'p3', key: 'work-hours', topic: 'work', context: '工作安排', value: '上午开会', sourceIds: ['v1'] };
+  const entry = { id: 'p3', basis: 'explicit', quotes: ['上午开会'], key: 'work-hours', topic: 'work', context: '工作安排', value: '上午开会', sourceIds: ['v1'] };
   const observe = (packet, observations) => JSON.parse(checkedReply(decode(JSON.stringify(packet)),
-    JSON.stringify({ ...review, observations }))).observations;
+    JSON.stringify({ ...review, ...(packet.kind === 'week' ? { tools: weekTools } : {}), observations }))).observations;
   assert.deepEqual(observe(input, [entry]), [entry]);
   for (const invalid of [
     { id: 'missing' }, { id: 'pref-1', key: preference.key }, { id: 'p2', key: 'old' },
@@ -274,14 +276,16 @@ test('自动学习需本轮证据，不能覆盖受保护或停用项，项目�
 test('五种整理任务复用完整 JSON 契约，无需等用户批准，历史档案不能变成本轮新证据', async () => {
   const kinds = {
     note: {
-      ...review, analysis: { tags: ['材料'], aliases: [], description: '周五准备材料' },
-      recommendations: [], targetTime: { precision: 'day', value: '2027-01-01' },
+      ...review, analysis: { title: '材料', tags: ['材料'], aliases: [], description: '周五准备材料' },
+      recommendations: [], profileClues: [], targetTime: { precision: 'day', value: '2027-01-01' },
     },
-    day: { ...review, questions: [
+    day: { summary: '计划准备材料', sourceIds: ['v1'], observations: [], suggestions: [], resolved: [],
+      tools: { read_records: [], search_records: [], read_tasks: [], read_profile: [], read_projects: [],
+        request_reanalysis: [], ask_user: [
       { question: '准备哪一份？', options: [], context: '', sourceIds: ['v1'] },
       { question: '还有其他计划吗？', options: [], context: '', sourceIds: [] },
-    ] },
-    week: { ...review, projects: [update] },
+    ] } },
+    week: { ...review, tools: weekTools, projects: [update] },
     project: { ...review, projects: [update] },
     answer: { ...review, analysis: null, observations: [
       { id: '', key: 'meeting', topic: 'work', context: '会议', value: '会前一天准备材料', sourceIds: [] },
@@ -292,7 +296,12 @@ test('五种整理任务复用完整 JSON 契约，无需等用户批准，历�
     assert.equal(format.name, 'memory_' + data.kind);
     assert.deepEqual(format.schema.required.toSorted(), Object.keys(kinds[data.kind]).toSorted());
     assert.equal(format.schema.additionalProperties, false);
-    assert.deepEqual(format.schema.properties.projects.items.required.toSorted(), Object.keys(update).toSorted());
+    if (data.kind === 'day') {
+      assert.equal(format.schema.properties.projects, undefined);
+      assert.deepEqual(format.schema.properties.tools.required.toSorted(), Object.keys(kinds.day.tools).toSorted());
+    } else {
+      assert.deepEqual(format.schema.properties.projects.items.required.toSorted(), Object.keys(update).toSorted());
+    }
     assert.deepEqual(data.projectDetails, [details]);
     assert.equal(format.strict, true);
     assert.equal(request.reasoning.effort, 'medium');
@@ -304,7 +313,9 @@ test('五种整理任务复用完整 JSON 契约，无需等用户批准，历�
       projects: [project], projectDetails: [details], context: ['演练项目'],
       feedback: { question: '何时准备？', answer: '一般提前一天' } };
     assert.deepEqual(await run(packet), kinds[kind]);
-    const invalid = { ...kinds[kind], projects: [{ ...update, sourceIds: ['v3'] }] };
+    const invalid = kind === 'day'
+      ? { ...kinds.day, tools: { ...kinds.day.tools, ask_user: [{ ...kinds.day.tools.ask_user[0], sourceIds: ['v3'] }] } }
+      : { ...kinds[kind], projects: [{ ...update, sourceIds: ['v3'] }] };
     assert.throws(() => checkedReply(decode(JSON.stringify(packet)), JSON.stringify(invalid)), /未读取的来源/);
   }
   const packet = decode(JSON.stringify({ kind: 'note', now, notes: [note] }));
@@ -339,4 +350,75 @@ test('工作区按调用回传用量，多项目记录保留全部项目，不�
   assert.equal(result._usage[1].usage.input_tokens_details.cache_write_tokens, 7);
   assert.equal(result._usage[1].usage.input_tokens_details.cached_tokens, 15);
   assert.equal(result._usage[1].model, 'gpt-6.2-sol');
+});
+
+test('每日回顾保留两天的目录、健康汇总和受限的文字工具结果，支持申请单条复核', async () => {
+  const row = { ...note, title: '准备材料', analyzed: true, source: 'manual', edited: true, revisedAt: now };
+  const schedule = [{ id: 'cal', kind: 'calendar', source: 'google_calendar', title: '组会',
+    target: '2027-01-02T10:00', text: '组会' }];
+  const packet = { kind: 'day', now, period: '2027-01-01', tomorrow: '2027-01-02',
+    notes: [row], schedule, projects: [{ ...project, summary: '进展' }], health: { steps: 3080, sleepMinutes: 410 } };
+  const tools = { read_records: [], search_records: [], read_projects: [], read_tasks: [],
+    read_profile: [], ask_user: [], request_reanalysis: [] };
+  const repair = { versionId: note.id, sourceIds: [note.id], field: 'targetTime', quote: '周五', reason: '漏了时间' };
+  const report = { summary: '明天有组会', sourceIds: ['cal'], suggestions: [], observations: [], resolved: [], tools };
+  const run = simulated((request, data) => {
+    assert.equal(request.text.format.name, 'memory_day');
+    assert.equal(data.tomorrow, packet.tomorrow);
+    assert.deepEqual(data.health, packet.health);
+    assert.deepEqual(data.schedule, schedule);
+    assert.deepEqual(data.notes, [row]);
+    assert.deepEqual(data.projects, packet.projects);
+    if (!data.toolResults) {
+      return reply({ ...report, summary: '', sourceIds: [], tools: {
+        ...tools, read_records: [{ id: note.id, offset: 0 }] } });
+    }
+    assert.equal(data.toolResults[0].records[0].text, note.text);
+    return reply({ ...report, tools: { ...tools, request_reanalysis: [repair] } });
+  });
+  const first = await run(packet);
+  assert.deepEqual(first.tools.read_records, [{ id: note.id, offset: 0 }]);
+  const second = await run({ ...packet, toolResults: [{ records: [
+    { id: note.id, text: note.text, offset: 0, more: false },
+  ] }] });
+  assert.deepEqual(second.tools.request_reanalysis, [repair]);
+  const check = { kind: 'note', now, notes: [row], recommend: false,
+    repair: { ...repair, previous: { title: '待办' }, evidence: [] } };
+  assert.deepEqual(decode(JSON.stringify(check)).repair, check.repair);
+});
+
+test('日周各步骤的结构只开放当步工具，交接只带精简结论和引用', async () => {
+  const findings = [{ summary: '确认交付时间', suggestions: [], sourceIds: ['v1'] }];
+  const brief = { summary: '周五交付', sourceIds: ['v1'], suggestions: [] };
+  const base = { now, period: '2026-12-28' };
+  const clue = { topic: 'work', quote: note.text, sourceIds: [note.id], observation: '选择先验证' };
+  const cases = [
+    [{ ...base, kind: 'note', notes: [note] }, { ...review, profileClues: [clue],
+      analysis: { title: '安排', tags: [], aliases: [], description: '进展' }, recommendations: [], targetTime: null }],
+    [{ ...base, kind: 'day', stage: 'records', notes: [note] },
+      { summary: '复核进展', sourceIds: ['v1'], observations: [],
+        tools: { read_records: [], search_records: [], read_projects: [], read_profile: [], request_reanalysis: [] } }],
+    [{ ...base, kind: 'day', stage: 'brief', findings },
+      { ...brief, resolved: [], tools: { ask_user: [], read_tasks: [] } }],
+    [{ ...base, kind: 'week', stage: 'progress', reviews: [{ ...findings[0], date: '2027-01-01', kind: 'day' }] },
+      { summary: '本周进展', sourceIds: ['v1'], projects: [], tasks: [],
+        tools: { read_records: [], search_records: [], read_projects: [], read_tasks: [], read_reviews: [] } }],
+    [{ ...base, kind: 'week', stage: 'profile', profileClues: [{ ...clue, date: '2027-01-01' }] },
+      { observations: [], questions: [], tools: { read_records: [{ id: 'v1', offset: 0 }], search_records: [], read_profile: [] } }],
+    [{ ...base, kind: 'week', stage: 'brief', findings }, { ...brief, resolved: [], questions: [] }],
+    [{ ...base, kind: 'week', stage: 'merge', merge: true, findings }, brief],
+  ];
+  for (const [packet, output] of cases) {
+    const run = simulated((request, data) => {
+      assert.equal(request.text.format.name, 'memory_' + packet.kind);
+      assert.deepEqual(request.text.format.schema.required.toSorted(), Object.keys(output).toSorted());
+      assert.deepEqual(data.findings, packet.findings);
+      assert.deepEqual(data.profileClues, packet.profileClues);
+      if (output.tools) {
+        assert.deepEqual(request.text.format.schema.properties.tools.required.toSorted(), Object.keys(output.tools).toSorted());
+      }
+      return reply(output);
+    });
+    assert.deepEqual(await run(packet), output);
+  }
 });

@@ -28,14 +28,43 @@ PROMPTS = Path(__file__).resolve().parents[2] / 'agent' / 'prompts'
 PROJECT_TOOL = 'read_project_details'
 
 
-def contract(kind: str) -> tuple[str, dict]:
-    names = ['common', kind] if kind == 'ask' else ['common', 'review', kind]
+def contract(kind: str, stage: str = '') -> tuple[str, dict]:
+    names = ['common', kind] if kind in ('ask', 'day') else ['common', 'review', kind]
     prompt = '\n'.join((PROMPTS / (name + '.txt')).read_text() for name in names)
     schema = json.loads((PROMPTS / ('ask.json' if kind == 'ask' else 'review.json')).read_text())
+    if kind == 'day':
+        # Use the same typed tool batch on Responses, chat and JSON-only providers.
+        fields = schema['properties']
+        tools = json.loads((PROMPTS / 'day.json').read_text())
+        tools['properties']['ask_user'] = fields.pop('questions') | {'maxItems': 3}
+        fields.pop('projects')
+        fields.pop('tasks')
+        fields['tools'] = tools
+        schema['required'] = list(fields)
+    if kind == 'week':
+        fields = schema['properties']
+        fields['tools'] = json.loads((PROMPTS / 'week.json').read_text())
+        schema['required'].append('tools')
+        fields['questions']['maxItems'] = 2
+        fields['observations']['maxItems'] = 3
+        entry = fields['observations']['items']
+        entry['properties']['basis'] = {'type': 'string', 'enum': ['explicit', 'recent', 'inferred']}
+        entry['properties']['quotes'] = {'type': 'array', 'maxItems': 12, 'items': {'type': 'string', 'maxLength': 400}}
+        entry['required'].extend(['basis', 'quotes'])
     if kind in ('note', 'answer'):
         extra = json.loads((PROMPTS / (kind + '.json')).read_text())
         schema['properties'].update(extra['properties'])
         schema['required'].extend(extra['required'])
+    if stage:
+        code = 'merge' if stage == 'merge' else f'{kind}.{stage}'
+        spec = json.loads((PROMPTS / 'stages.json').read_text())[code]
+        prompt = '\n'.join([(PROMPTS / 'common.txt').read_text(), (PROMPTS / 'stage.txt').read_text(), spec['prompt']])
+        schema['required'] = spec['fields']
+        schema['properties'] = {k: fields[k] for k in spec['fields']}
+        if spec['tools']:
+            tools = fields['tools']
+            tools['required'] = spec['tools']
+            tools['properties'] = {k: tools['properties'][k] for k in spec['tools']}
     if kind == 'ask':
         prompt += ('\n可以通过 searches 返回最多三个精简关键词调用本地全文检索，例如简称、姓名、地名和编号。'
                    '问题涉及过往资料且当前证据不足时优先检索。extended 为 true 时必须给最终答复，'
@@ -227,7 +256,7 @@ class RecommendationModel:
             raise RemoteError('图片识别结果无效') from None
 
     def run(self, payload: dict, call: dict | None = None) -> dict:
-        prompt, schema = contract(payload['kind'])
+        prompt, schema = contract(payload['kind'], payload.get('stage', ''))
         results = []
         preferred = ''
         if call:

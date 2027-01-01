@@ -1342,7 +1342,8 @@ async function assistant(browser) {
     projects: [projectRow],
     reviews: [
       { kind: 'day', date: '2027-01-03', summary: '会议改期', suggestions: ['核对日程'], sources },
-      { kind: 'week', date: '2026-12-28', summary: '本周已交付测试报告', suggestions: [], sources },
+      { kind: 'week', date: '2026-12-28', summary: '本周已交付测试报告', suggestions: [], sources,
+        profileChanges: [{ id: 'pilot', context: '项目交付', value: '倾向先做小规模试验', sources: [sources[1]] }] },
     ] };
   await page.route('**/api/questions', route => route.fulfill({ json: { questions, nextCursor: null } }));
   await page.route('**/api/questions/*/response', route => {
@@ -1446,6 +1447,9 @@ async function assistant(browser) {
   await page.getByText('会议改期').waitFor();
   await button(page, '每周').click();
   await page.getByText('本周已交付测试报告').waitFor();
+  const learned = page.getByRole('region', { name: '本周画像变化' });
+  await learned.getByText('倾向先做小规模试验').waitFor();
+  await learned.getByRole('link', { name: '查看或纠正画像' }).waitFor();
   for (const width of [320, 393, 432, 651, 760, 830, 1024]) {
     await page.setViewportSize({ width, height: 830 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);

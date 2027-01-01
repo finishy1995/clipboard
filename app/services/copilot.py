@@ -13,8 +13,9 @@ from pymongo.database import Database
 from ..config import Settings
 from ..core import ApiError, check_idempotency_key, iso, new_id, require, text_field, text_terms, utcnow
 from .assistant_state import AssistantState
+from .daily_review import DailyReview
 from .documents import DocumentService
-from .evidence import with_sources
+from .evidence import excerpt, with_sources
 from .google_calendar import document_content
 from .llm_usage import ModelUsage
 from .memory_providers import AtlasMemory, RemoteError, recall_context
@@ -22,17 +23,7 @@ from .profile_updates import proposals
 from .project_profiles import membership, version_projects
 from .recommendation_model import RecommendationModel
 from .reviews import KINDS
-
-
-def _excerpt(value: str, size: int, terms: list[str]) -> str:
-    if len(value) <= size:
-        return value
-    for term in terms:
-        offset = value.casefold().find(term.casefold())
-        if offset >= 0:
-            start = max(0, offset - size // 3)
-            return ('…' if start else '') + value[start:start + size] + '…'
-    return value[:size // 2] + '…' + value[-size // 2:]
+from .weekly_review import WeeklyReview
 
 
 def _historical_lookup(question: str) -> bool:
@@ -56,8 +47,8 @@ class Copilot:
     @staticmethod
     def _selection(packet: dict) -> dict:
         kind = packet['kind']
-        limit = {'note': 3, 'answer': 3, 'ask': 5, 'day': 8, 'week': 8, 'project': 1}[kind]
-        request = {key: packet[key] for key in ('kind', 'now', 'projects', 'period', 'question', 'feedback')
+        limit = {'note': 3, 'answer': 3, 'ask': 5, 'project': 1}[kind]
+        request = {key: packet[key] for key in ('kind', 'now', 'projects', 'period', 'question', 'feedback', 'repair')
                    if key in packet}
         request.update(selectProjects=True, projectLimit=min(limit, len(packet['projects'])), notes=[])
         if kind == 'ask':
@@ -70,7 +61,7 @@ class Copilot:
         else:
             size = 1000 if kind in ('note', 'answer') else 120
             for note in packet['notes']:
-                request['notes'].append({key: _excerpt(value, size, []) if key in ('text', 'imageText') else value
+                request['notes'].append({key: excerpt(value, size, []) if key in ('text', 'imageText') else value
                                          for key, value in note.items()})
         return request
 
@@ -91,6 +82,11 @@ class Copilot:
         for key in dict.fromkeys(ids):
             project = self.state.projects.detail(key)
             project.pop('revision')
+            if packet.get('repair'):
+                # A text-only repair may compare project files, never OCR or other linked notes.
+                project.pop('sources')
+                details.append(project | {'notes': []})
+                continue
             limit = 8 if packet['kind'] in ('ask', 'project') else 4
             sources = [s['versionId'] for s in project.pop('sources') if s['versionId'] not in hidden][:limit]
             notes = self._notes(sources, max_size=500)
@@ -118,7 +114,7 @@ class Copilot:
         workspace = self.settings.aae_workspace_id
         call = None
         # Subsequent literal searches in the same turn reuse the checked tool result.
-        if packet.get('projects') and 'projectDetails' not in packet:
+        if packet['kind'] not in ('day', 'week') and packet.get('projects') and 'projectDetails' not in packet:
             request = self._selection(packet)
             if workspace:
                 args = self._invoke(request)
@@ -156,14 +152,14 @@ class Copilot:
             if not (doc := docs.get(vid)):
                 continue
             meta = analysis.get(vid, {})
-            note = {'id': vid, 'text': _excerpt(document_content(doc), size, terms or []),
+            note = {'id': vid, 'text': excerpt(document_content(doc), size, terms or []),
                     'capturedAt': doc['capturedAt'].astimezone(self.zone).isoformat()}
             ocr = '\n'.join(field for im in meta.get('images', [])
                             for field in (im.get('ocrText'), im.get('description')) if field)
             if ocr:
-                note['imageText'] = _excerpt(ocr, size, terms or [])
+                note['imageText'] = excerpt(ocr, size, terms or [])
             if meta.get('description'):
-                note['description'] = _excerpt(meta['description'], min(300, size), terms or [])
+                note['description'] = excerpt(meta['description'], min(300, size), terms or [])
             if vid in labels:
                 note.update(membership(labels[vid]))
             if vid in targets:
@@ -181,6 +177,8 @@ class Copilot:
         for _, week in groupby(sorted(dates), key=lambda d: d.isocalendar()[:2]):
             for doc in self.documents._target_documents(list(week)):
                 text = doc.get('eventText') or doc['content']
+                if doc.get('source', {}).get('kind') == 'garmin':
+                    continue
                 if not text or text.startswith('已取消：') or doc.get('eventKind') == 'original':
                     continue
                 row = {'id': doc['versionId'], 'text': text[:400], 'target': doc['targetTime']['value']}
@@ -190,6 +188,12 @@ class Copilot:
 
     def packet(self, kind: str, notes: list[dict], hints: list[str], start: date | None = None) -> dict:
         now = utcnow().astimezone(self.zone)
+        if kind == 'week':
+            monday = start or now.date() - timedelta(days=now.weekday() + 7)
+            return WeeklyReview(self, monday, now).packet()
+        if kind == 'day':
+            review = DailyReview(self, start or now.date() - timedelta(days=1), now)
+            return review.packet([{'_id': n['id']} for n in notes] or None)
         state = self.state
         projects = state.projects.directory()
         current = state.task_list()[:60]
@@ -204,41 +208,34 @@ class Copilot:
             seen = {note['id'] for note in notes}
             sources = [t['sources'][0]['versionId'] for t in current if t['status'] in ('open', 'waiting')]
             notes.extend(self._notes([vid for vid in sources if vid not in seen][:20]))
-        if kind in ('day', 'week', 'ask'):
-            corrected = self.db.profile_items.find_one({'protected': True}, {'updatedAt': 1}, sort=[('updatedAt', -1)])
-            recent = {'startedAt': {'$gt': corrected['updatedAt']}} if corrected else {}
-            reviews = list(self.db.assistant_reviews.find(recent).sort('date', -1).limit(8))
-            refs = [v for review in reviews for v in review.get('sourceIds', [])]
-            current_ids = {row['_id'] for row in self.db.documents.find(
-                {'status': 'active', '_id': {'$in': refs}}, {'_id': 1})} if refs else set()
-            for review in reviews:
-                if any(v not in current_ids for v in review.get('sourceIds', [])):
-                    continue
-                context.append(review['date'] + ' 整理线索：' + review['summary'][:700])
+            context.extend(self.review_hints())
         payload = {'kind': kind, 'now': now.isoformat(), 'notes': notes, 'tasks': tasks, 'projects': projects,
-                   'schedule': self._schedule(now.date(), start) if kind in ('day', 'week', 'ask') else [],
+                   'schedule': self._schedule(now.date(), start) if kind == 'ask' else [],
                    'profileItems': profile, 'pending': pending, 'context': context}
         if start:
             payload['period'] = start.isoformat()
         return payload
 
-    def period_documents(self, kind: str, start: date) -> list[dict]:
-        since = datetime.combine(start, time.min, self.zone)
-        until = since + timedelta(days=1 if kind == 'day' else 7)
-        # Cover edits to old notes too. A user can record yesterday's events after midnight.
-        bounds = {'$gte': since, '$lt': until}
-        query = {'status': 'active', 'source.kind': {'$nin': ['google_calendar', 'garmin']},
-                 '$or': [{'capturedAt': bounds}, {'revisedAt': bounds}]}
-        fields = {'fileIds': 1, 'manualProcessing': 1, 'source.kind': 1}
-        return list(self.db.documents.find(query, fields).sort('revisedAt', -1).limit(201))
+    def review_hints(self, previous_day: date | None = None) -> list[str]:
+        context = []
+        corrected = self.db.profile_items.find_one({'protected': True}, {'updatedAt': 1}, sort=[('updatedAt', -1)])
+        recent = {'startedAt': {'$gt': corrected['updatedAt']}} if corrected else {}
+        if previous_day:
+            recent.update(kind='day', date=previous_day.isoformat())
+        reviews = list(self.db.assistant_reviews.find(recent).sort('date', -1).limit(8))
+        refs = [v for review in reviews for v in review.get('sourceIds', [])]
+        current_ids = {row['_id'] for row in self.db.documents.find(
+            {'status': 'active', '_id': {'$in': refs}}, {'_id': 1})} if refs else set()
+        for review in reviews:
+            if any(v not in current_ids for v in review.get('sourceIds', [])):
+                continue
+            context.append(review['date'] + ' 整理线索：' + review['summary'][:700])
+        return context
 
     def period(self, kind: str, start: date, documents: list[dict] | None = None) -> dict:
-        ids = [d['_id'] for d in (documents if documents is not None else self.period_documents(kind, start))]
-        notes = self._notes(ids[:200][::-1])
-        hints, _ = self.recall(' '.join((n['text'] or n.get('imageText', ''))[:80] for n in notes)[:2000])
-        if len(ids) > 200:
-            hints.insert(0, '本周期只提供最近 200 条，答复请注明范围。')
-        return self.packet(kind, notes, hints, start)
+        if kind == 'day':
+            return DailyReview(self, start, utcnow()).packet(documents)
+        return WeeklyReview(self, start, utcnow()).packet()
 
     def answer(self, row: dict) -> dict:
         text = ' · '.join(filter(None, (row['answer'].get('option'), row['answer'].get('text'))))
