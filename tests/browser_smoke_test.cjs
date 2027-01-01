@@ -808,6 +808,7 @@ async function tasksAndCalendar(browser) {
     style: '.site-header, .toast { visibility: hidden; }',
   });
   let missingBill = false;
+  let poeFailed = false;
   await page.route('**/api/copilot/usage*', async route => {
     const points = (length, unit) => Array.from({ length }, (_, i) => {
       const date = new Date(Date.UTC(2027, 0, 1, 20) - (length - i - 1) * unit * 3600000).toISOString();
@@ -826,7 +827,22 @@ async function tasksAndCalendar(browser) {
     if (missingBill) {
       for (const item of [json.total, ...json.days, ...Object.values(json.categories)]) item.costUsd = null;
     }
-    return route.fulfill({ json });
+    const poe = { ...json, scope: 'Poe 账户的全部 API 调用', points: 1200, missingCost: 0,
+      days: points(30, 24), hours: points(24, 1), total: { calls: 4, tokens: 11000, costUsd: 0.0325 },
+      categories: Object.fromEntries(['input', 'output', 'cacheRead', 'cacheWrite'].map((key, i) =>
+        [key, { tokens: [2000, 1000, 1000, 7000][i], costUsd: null }])) };
+    Object.assign(poe.days.at(-1), poe.total);
+    Object.assign(poe.hours.at(-1), { calls: 4, tokens: 11000 });
+    if (poeFailed) return route.fulfill({ json: { ...json, providers: { openai: json }, errors: { poe: 'Poe 统计授权失败' } } });
+    const summary = JSON.parse(JSON.stringify(json));
+    summary.providers = { openai: json, poe };
+    summary.errors = {};
+    json.missingCost = summary.missingCost = missingBill ? 6 : 0;
+    Object.assign(summary.total, { calls: 10, tokens: 751000, costUsd: missingBill ? 0.0325 : 2.0225 });
+    Object.assign(summary.days.at(-1), { calls: 5, tokens: 31000, costUsd: missingBill ? 0.0325 : 0.2325 });
+    Object.assign(summary.hours.at(-1), { calls: 5, tokens: 31000 });
+    for (const [key, item] of Object.entries(summary.categories)) item.tokens += poe.categories[key].tokens;
+    return route.fulfill({ json: summary });
   });
   for (const [key, label, time] of [['backup', '备份', '04:35'], ['analysis', 'AI 助理', '05:56'], ['calendar', '日历同步', '06:15']]) {
     await page.locator('.task-list').getByText(label, { exact: true }).click();
@@ -838,6 +854,15 @@ async function tasksAndCalendar(browser) {
       await page.getByLabel('每周整理日').selectOption('4');
       await page.getByLabel('每周执行时间').fill('05:15');
       assert.equal(await page.getByText(/余额|校准|估算费用/).count(), 0);
+      await page.locator('.usage-total').getByText('$2.02').waitFor();
+      const sources = page.getByRole('group', { name: '用量来源' });
+      assert.equal(await page.locator('.usage-providers li').count(), 2);
+      await usageShot('summary-mobile');
+      await sources.getByRole('button', { name: 'Poe' }).click();
+      await page.locator('.usage-total').getByText('$0.0325').waitFor();
+      await page.getByText(/1,200 积分/).waitFor();
+      assert.match(await page.locator('.chart-detail').innerText(), /11,000 tokens/);
+      await sources.getByRole('button', { name: 'OpenAI' }).click();
       await page.locator('.usage-total').getByText('$1.99').waitFor();
       await page.locator('.usage-counts').getByText('250K tokens').waitFor();
       await usageShot('mobile');
@@ -885,6 +910,18 @@ async function tasksAndCalendar(browser) {
       assert.equal(await page.locator('.usage-total strong').innerText(), '6 次调用');
       assert.doesNotMatch(await page.locator('.model-usage').innerText(), /\$/);
       await usageShot('no-bill');
+      await button(page, '汇总').click();
+      await page.getByText(/OpenAI 仍有费用未出账/).waitFor();
+      assert.equal(await page.locator('.usage-total strong').innerText(), '$0.0325');
+      await usageShot('summary-partial');
+      poeFailed = true;
+      await button(page, '刷新用量').click();
+      await page.getByText(/本次汇总未包含该服务/).waitFor();
+      await page.getByRole('group', { name: '用量来源' }).getByRole('button', { name: 'Poe' }).click();
+      assert.equal(await page.locator('.usage-total').count(), 0);
+      assert.equal(await page.locator('.usage-chart').count(), 0);
+      await page.getByRole('group', { name: '用量来源' }).getByRole('button', { name: 'OpenAI' }).click();
+      await page.getByText(/暂无官方账单/).waitFor();
     }
     if (key === 'backup') assert.equal(saved.checkFrequency, 'monthly');
     await page.goBack();

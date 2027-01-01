@@ -160,6 +160,138 @@ def test_agent_usage_receipts_ignored(metered, monkeypatch, db):
     assert db.llm_usage.find_one() is None
 
 
+
+def poe_row(uid, created=NOW, **fields):
+    return {'query_id': uid, 'usage_type': 'API', 'creation_time': int(created.timestamp()) * 1_000_000,
+            'cost_points': 34, 'cost_usd': '0.0035', 'api_key_name': 'private-key-name',
+            'cost_breakdown_in_points': {'Input': '12 points (1,000 tokens)', 'Output': '1 point (1 token)',
+                                         'Cache discount': '-5 points (200 tokens)',
+                                         'Cache write': '10 points (600 tokens)', 'Total': '34 points'}} | fields
+
+
+def poe_page(*rows, more=False):
+    return response({'has_more': more, 'data': list(rows), 'length': len(rows)})
+
+
+@pytest.fixture
+def reporters(make_client, monkeypatch):
+    from app.config import ModelProvider
+
+    monkeypatch.setattr('app.services.llm_usage.utcnow', lambda: NOW)
+    monkeypatch.setattr('app.services.recommendations.Recommendations.start', lambda self: None)
+    monkeypatch.setattr(requests.Session, 'request', lambda *a, **kw: pytest.fail('unexpected HTTP'))
+
+    def create(*keys, official=False):
+        others = (ModelProvider('poe', 'elsewhere', 'https://api.poe.com.invalid/v1', 'x', 'chat', True),)
+        providers = tuple(ModelProvider('route' + str(i), key, 'https://api.poe.com/v1', 'model', 'chat_json', True)
+                          for i, key in enumerate(keys))
+        client = make_client(**CONFIG, model_providers=others + providers,
+                             openai_admin_key='admin-fixture' if official else '')
+        client.headers.update(OWNER)
+        return client
+    return create
+
+
+def test_poe_history_filter_paging_boundaries_cache_and_dedup(reporters, monkeypatch):
+    assert reporters().get(PATH).json() == {'configured': False}
+    c = reporters('poe-secret', 'poe-secret', 'another-key')
+    assert c.get(PATH, headers={'Authorization': 'Bearer test-helper'}).status_code == 403
+    first = MIDNIGHT - timedelta(days=29)
+    row = poe_row('first', first)
+    calls = []
+
+    def get(url, **kw):
+        assert url == 'https://api.poe.com/usage/points_history'
+        assert kw['allow_redirects'] is False and kw['timeout']
+        p = kw['params']
+        calls.append(kw['headers']['Authorization'])
+        if 'starting_after' in p:
+            assert p == {'limit': 100, 'starting_after': 'chat-id'}
+            return poe_page(poe_row('recent'), row, poe_row('old', first - timedelta(seconds=1)), more=True)
+        assert p == {'limit': 100}
+        return poe_page(poe_row('future', NOW + timedelta(seconds=1)), poe_row('recent'),
+                        poe_row('chat-id', usage_type='Chat', chat_name='private chat'), more=True)
+
+    monkeypatch.setattr(requests, 'get', get)
+    result = c.get(PATH)
+    assert result.is_success and result.headers['cache-control'] == 'no-store'
+    assert not any(value in result.text for value in ('poe-secret', 'chat-id', 'private', 'another-key', 'elsewhere'))
+    body = result.json()
+    assert body['total'] == {'calls': 2, 'costUsd': .007, 'tokens': 2002}
+    assert body['providers']['poe']['points'] == 68
+    assert body['days'][0]['tokens'] == body['days'][-1]['tokens'] == 1001
+    assert sum(h['calls'] for h in body['hours']) == 1
+    assert {k: v['tokens'] for k, v in body['categories'].items()} == {
+        'input': 400, 'output': 2, 'cacheRead': 400, 'cacheWrite': 1200}
+    assert not body['errors'] and not body['missingTokens'] and not body['missingCost']
+    assert c.get(PATH).json() == body
+    assert calls == ['Bearer poe-secret'] * 2 + ['Bearer another-key'] * 2
+
+
+@pytest.mark.parametrize('billed', [True, False])
+def test_summary_includes_only_official_amounts_and_stays_aligned(reporters, monkeypatch, billed):
+    c = reporters('poe-secret', official=True)
+
+    def get(url, **kw):
+        if url.startswith('https://api.poe.com/'):
+            assert kw['headers']['Authorization'] == 'Bearer poe-secret'
+            return poe_page(poe_row('1', creation_time=int(NOW.timestamp())))
+        assert kw['headers']['Authorization'] == 'Bearer admin-fixture'
+        if url.endswith('/costs'):
+            return page(MIDNIGHT, [cost('input', '0.105')] if billed else [])
+        return page(MIDNIGHT, [usage(120)])
+
+    monkeypatch.setattr(requests, 'get', get)
+    body = c.get(PATH).json()
+    assert body['total'] == {'calls': 3, 'tokens': 1161, 'costUsd': .1085 if billed else .0035}
+    assert body['days'][-1] == {'label': '2027-01-01', **body['total']}
+    assert body['hours'][0]['calls'] == 2 and body['hours'][-1]['calls'] == 1
+    assert body['providers']['openai']['total']['costUsd'] == (.105 if billed else None)
+    assert body['missingCost'] == (0 if billed else 2)
+    assert body['categories']['input'] == {'tokens': 270, 'costUsd': None}
+    assert sum(v['tokens'] for v in body['categories'].values()) == body['total']['tokens']
+
+
+@pytest.mark.parametrize('bad', [response({'secret': 'poe-secret'}, 403), response({}, 302),
+                                 poe_page(more=True), poe_page(poe_row('id'), more=True),
+                                 poe_page(poe_row('bad-price', cost_usd='NaN')), requests.Timeout('poe-secret')])
+def test_bad_poe_page_is_not_counted_as_a_complete_bill(reporters, monkeypatch, bad):
+    c = reporters('poe-secret', official=True)
+
+    def get(url, **kw):
+        if url.endswith('points_history'):
+            if not kw['params'].get('starting_after'):
+                return poe_page(poe_row('id'), more=True)
+            if isinstance(bad, Exception):
+                raise bad
+            return bad
+        return page(MIDNIGHT, [cost('output', '.05')] if url.endswith('costs') else [usage(120)])
+
+    monkeypatch.setattr(requests, 'get', get)
+    result = c.get(PATH)
+    assert result.is_success and 'poe-secret' not in result.text
+    body = result.json()
+    assert set(body['errors']) == {'poe'} and set(body['providers']) == {'openai'}
+    assert body['total'] == {'calls': 2, 'tokens': 160, 'costUsd': .05}
+    assert reporters('poe-secret').get(PATH).status_code == 502
+
+
+def test_openai_failure_poe_missing_price_and_non_token_charges_are_visible(reporters, monkeypatch):
+    c = reporters('poe-secret', official=True)
+
+    def get(url, **kw):
+        if url.endswith('points_history'):
+            return poe_page(poe_row('a', cost_usd=None), poe_row('b', cost_breakdown_in_points={}),
+                            poe_row('c', usage_type='Canvas App'))
+        return response({}, 401)
+
+    monkeypatch.setattr(requests, 'get', get)
+    body = c.get(PATH).json()
+    assert set(body['errors']) == {'openai'}
+    assert body['total'] == {'calls': 2, 'tokens': 1001, 'costUsd': .0035}
+    assert body['missingCost'] == body['missingTokens'] == 1
+
+
 @pytest.mark.integration
 def test_real_mongo_routing_quota_and_multi_project_indexes(settings, real_db, monkeypatch):
     from dataclasses import replace

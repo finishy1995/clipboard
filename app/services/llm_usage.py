@@ -1,7 +1,8 @@
-"""Owner-only OpenAI organization reports. Never infer a bill from model output."""
+"""Owner-only OpenAI and Poe billing reports. Never infer a bill from model output."""
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from threading import Lock
@@ -12,6 +13,7 @@ import requests
 
 from ..config import Settings
 from ..core import ApiError, iso, utcnow
+from . import poe_usage
 
 ROOT = 'https://api.openai.com/v1/organization/'
 CATEGORIES = ('input', 'output', 'cacheRead', 'cacheWrite')
@@ -56,9 +58,46 @@ def _point(counts: Counter) -> dict:
     return {'calls': counts['calls'], 'tokens': sum(counts[k] for k in CATEGORIES)}
 
 
+class _Window:
+    def __init__(self, now: datetime):
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        this_hour = now.replace(minute=0, second=0, microsecond=0)
+        self.days = {today - timedelta(days=i): Counter() for i in range(29, -1, -1)}
+        self.hours = {this_hour - timedelta(hours=i): Counter() for i in range(23, -1, -1)}
+
+    def merge(self, other: _Window) -> None:
+        for day, counts in self.days.items():
+            counts.update(other.days[day])
+        if not other.hours:
+            self.hours.clear()
+        for hour, counts in self.hours.items():
+            counts.update(other.hours[hour])
+
+    def public(self, scope: str, *, split_costs: bool) -> dict:
+        total = Counter()
+        for point in self.days.values():
+            total.update(point)
+        return {
+            'scope': scope,
+            'total': _point(total) | {'costUsd': float(total['cost']) if 'cost' in total else None},
+            'categories': {key: {'tokens': total[key], 'costUsd': float(total[key + 'Cost'])
+                                 if split_costs and key + 'Cost' in total else None} for key in CATEGORIES},
+            'otherCostUsd': float(total['otherCost']),
+            'missingTokens': total['missingTokens'], 'missingCost': total['missingCost'],
+            'days': [{'label': day.date().isoformat(), **_point(counts),
+                      'costUsd': (float(counts['cost']) if 'cost' in counts or
+                                  ('cost' in total and not counts['calls']) else None)}
+                     for day, counts in self.days.items()],
+            'hours': [{'label': hour.strftime('%m-%d %H:%M'), **_point(counts)} for hour, counts in self.hours.items()],
+        }
+
+
 class ModelUsage:
     def __init__(self, settings: Settings):
         self._key = settings.openai_admin_key
+        # Only the official Poe endpoint can authorize access to account history.
+        self._poe_keys = tuple(dict.fromkeys(p.key for p in settings.model_providers
+                                            if p.base_url == 'https://api.poe.com/v1'))
         self._filters = {}
         if settings.openai_usage_project_id:
             self._filters['project_ids'] = settings.openai_usage_project_id
@@ -104,48 +143,70 @@ class ModelUsage:
             for row in bucket['results']:
                 points[start].update(_cost(row) if path == 'costs' else _tokens(row))
 
-    def _fetch(self, now: datetime) -> dict:
-        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        this_hour = now.replace(minute=0, second=0, microsecond=0)
-        days = {today - timedelta(days=i): Counter() for i in range(29, -1, -1)}
-        hours = {this_hour - timedelta(hours=i): Counter() for i in range(23, -1, -1)}
-        # OpenAI accepts exclusive Unix-second boundaries. Include the current partial bucket.
-        end = now.replace(microsecond=0) + timedelta(seconds=1)
-        self._fill('usage/completions', days, end)
-        self._fill('costs', days, end)
-        total = Counter()
-        for point in days.values():
-            total.update(point)
+    def _openai(self, window: _Window, end: datetime) -> str:
+        self._fill('usage/completions', window.days, end)
+        self._fill('costs', window.days, end)
+        for day in window.days.values():
+            if day['calls'] and 'cost' not in day:
+                day['missingCost'] = day['calls']
         try:
-            self._fill('usage/completions', hours, end, hourly=True)
+            self._fill('usage/completions', window.hours, end, hourly=True)
         except (ApiError, KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError):
-            hours = {}  # Never discard a valid daily bill because the optional hourly view failed.
-        scope = '指定密钥' if 'api_key_ids' in self._filters else '指定项目' if self._filters else '整个组织'
-        return {
-            'configured': True, 'scope': scope, 'timezone': 'UTC', 'fetchedAt': iso(now),
-            'total': _point(total) | {'costUsd': float(total['cost']) if 'cost' in total else None},
-            'categories': {key: {'tokens': total[key], 'costUsd': float(total[key + 'Cost'])
-                                 if key + 'Cost' in total else None} for key in CATEGORIES},
-            'otherCostUsd': float(total['otherCost']),
-            'days': [{'label': day.date().isoformat(), **_point(counts),
-                      'costUsd': (float(counts['cost']) if 'cost' in counts or
-                                  ('cost' in total and not counts['calls']) else None)}
-                     for day, counts in days.items()],
-            'hours': [{'label': hour.strftime('%m-%d %H:%M'), **_point(counts)} for hour, counts in hours.items()],
-        }
+            window.hours.clear()  # The daily bill remains useful if the optional hourly view failed.
+        return '指定密钥' if 'api_key_ids' in self._filters else '指定项目' if self._filters else '整个组织'
+
+    def _poe(self, window: _Window, end: datetime) -> str:
+        for created, counts in poe_usage.usage(self._poe_keys, next(iter(window.days)), end):
+            hour = created.replace(minute=0, second=0)
+            window.days[hour.replace(hour=0)].update(counts)
+            if hour in window.hours:
+                window.hours[hour].update(counts)
+        return 'Poe 账户的全部 API 调用'
+
+    def _fetch(self, now: datetime) -> dict:
+        end = now.replace(microsecond=0) + timedelta(seconds=1)
+        readers = {}
+        if self._key:
+            readers['openai'] = self._openai
+        if self._poe_keys:
+            readers['poe'] = self._poe
+        providers, errors = {}, {}
+        combined = _Window(now)
+        # A failed page invalidates only its own provider. Never mix a partial page into the total.
+        with ThreadPoolExecutor(max_workers=len(readers)) as pool:
+            windows = {name: _Window(now) for name in readers}
+            futures = {name: pool.submit(reader, windows[name], end) for name, reader in readers.items()}
+            for name, future in futures.items():
+                window = windows[name]
+                try:
+                    scope = future.result()
+                except ApiError as exc:
+                    errors[name] = exc.message
+                    continue
+                except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError, InvalidOperation):
+                    errors[name] = ('OpenAI' if name == 'openai' else 'Poe') + ' 统计响应不完整，暂时无法展示'
+                    continue
+                combined.merge(window)
+                providers[name] = window.public(scope, split_costs=name == 'openai')
+                if name == 'poe':
+                    providers[name]['points'] = sum(day['points'] for day in window.days.values())
+        if not providers:
+            raise ApiError(502, '。'.join(errors.values()))
+        summary = (combined.public('OpenAI 与 Poe', split_costs=False) if len(providers) > 1
+                   else next(iter(providers.values())))
+        return {'configured': True, 'timezone': 'UTC', 'fetchedAt': iso(now),
+                'providers': providers, 'errors': errors, **summary}
 
     def report(self, *, refresh: bool = False) -> dict:
-        if not self._key:
+        if not self._key and not self._poe_keys:
             return {'configured': False}
         requested = monotonic()
         with self._lock:
             now = utcnow().astimezone(timezone.utc)
             if (self._cached and self._cached['days'][-1]['label'] == now.date().isoformat()
-                    and (self._fetched >= requested or (not refresh and requested - self._fetched < 300))):
+                    and (self._fetched >= requested or
+                         (not refresh and requested - self._fetched < (30 if self._cached['errors'] else 300)))):
                 return self._cached
-            try:
-                self._cached = self._fetch(now)
-            except (KeyError, TypeError, AttributeError, ValueError, OSError, OverflowError, InvalidOperation):
-                raise ApiError(502, 'OpenAI 统计响应不完整，暂时无法展示') from None
+            self._cached = self._fetch(now)
             self._fetched = monotonic()
             return self._cached

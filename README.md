@@ -163,7 +163,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/documents/{id}/analysis/notes?before=` | 当前版本的思考，返回 `{versionId, notes, nextCursor}`，每页最多 100 条 |
 | `POST /api/documents/{id}/analysis/notes` | 追加思考，可引用同一版本的父思考，要求 `Idempotency-Key` |
 | `GET /api/copilot` | 所有者读取启用状态、近期消息、事项、项目、日周回顾和来源 |
-| `GET /api/copilot/usage?refresh=true` | 所有者读取 OpenAI 官方 30 天用量与费用、24 小时用量。省略 refresh 使用短期缓存，未配置返回 `configured: false` |
+| `GET /api/copilot/usage?refresh=true` | 所有者读取 OpenAI 与 Poe 近 30 天用量、费用及 24 小时用量。顶层是汇总，`providers` 分服务列出，`errors` 标明失败项。省略 refresh 使用短期缓存，未配置返回 `configured: false` |
 | `POST /api/copilot/ask` | 所有者提交 `{question, threadId?}`，要求 `Idempotency-Key`。返回消息、会话 ID、到期时间 `expiresAt`、可查看的引用和实际写入的 `profileChanges` |
 | `POST /api/copilot/projects` | 所有者用 `{versionId, projects: [...]}` 指定当前版本的全部项目，空数组取消归类。兼容旧的 `{versionId, project}` |
 | `GET /api/copilot/projects/{id}` | 所有者读取项目档案、近期来源、已固定字段 `lockedFields` 和修订号 `revision` |
@@ -387,14 +387,22 @@ LLM_POE_VISION=true
 
 模型 ID 以 [Poe 模型目录](https://api.poe.com/v1/models) 为准。[Poe 的 Chat Completions](https://creator.poe.com/docs/external-applications/openai-compatible-api) 不保证严格的 JSON Schema 输出。Claude 使用 `chat_json`，由应用校验项目选择和整理结果。Poe 的 `responses` 只适用于其支持的 OpenAI 模型。
 
-Poe 以 [HTTP 402 和 insufficient_credits](https://creator.poe.com/api-reference/createChatCompletion) 表示积分不足，触发该服务的额度告警。[Poe 消费记录](https://creator.poe.com/api-reference/getPointsHistory) 可单独查询近 30 天明细，不计入下方的 OpenAI 官方用量。
+Poe 以 [HTTP 402 和 insufficient_credits](https://creator.poe.com/api-reference/createChatCompletion) 表示积分不足，触发该服务的额度告警。[Poe 消费记录](https://creator.poe.com/api-reference/getPointsHistory) 使用相同密钥查询，无需单独配置管理密钥。
 
-### OpenAI 官方用量与费用
+### 近 30 天用量与费用
+
+在「设置 → 后台任务 → AI 助理」可查看汇总，或选择 OpenAI、Poe 单独查看调用次数、token、美元费用和趋势。统计按官方计费范围查询，停用某条推理线路不会隐藏其历史账单。只有一家已配置时直接展示该服务。
+
+- **汇总**按 UTC 对齐两家的日、小时数据。临时读取失败的服务会显示错误，其他服务仍可查看。金额只加总已有的官方美元明细，缺失时显示未出账提示。汇总和 Poe 的分类只展示 token，不将积分按比例换算成分类美元费用。缓存读取和写入从总输入里拆出，合计不重复计算。
+- **Poe** 仅识别根地址为 `https://api.poe.com/v1` 的服务。服务端从 [Poe Usage API](https://creator.poe.com/docs/resources/usage-api) 的 `/usage/points_history` 倒序分页，按 `query_id` 去重，只统计 `usage_type=API`，包含同一账户其他应用和密钥的 API 用量，不含普通聊天和画布。多条 Poe 线路按账户历史统一去重。费用、积分和 token 明细分别来自 `cost_usd`、`cost_points` 和 `cost_breakdown_in_points`，缺少明细时保留调用次数并提示。网页不接收原始记录、密钥名或请求 ID。
+- **OpenAI** 使用单独的组织管理密钥，按下方配置筛选范围。其他兼容服务暂不纳入用量查询。
+
+#### OpenAI 统计范围
 
 - 在 `memory.env` 中配置独立的 [OpenAI 管理密钥](https://developers.openai.com/api/docs/guides/admin-apis) `OPENAI_ADMIN_KEY`，需有组织用量和费用读取权限。该密钥只发送给 `https://api.openai.com/v1/organization/` 下的统计接口。未设置时仍能用助理，页面显示未连接统计。
 - 默认查询整个组织。可选 `OPENAI_USAGE_PROJECT_ID` 按项目筛选，或 `OPENAI_USAGE_API_KEY_ID` 按单个密钥 ID 筛选。填写 ID，切勿在筛选项中填写密钥本身。两个筛选同时配置时同时生效。若该项目或密钥还用于其他应用，这些调用也会计入。独立第三方服务不计入 OpenAI 账单。
 - 调用次数和 token 来自 [Usage API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/completions)。美元金额取 [Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs) 的 `amount.value`，包括其他服务与调整项。分类费用按官方 `token_type` 汇总，未拆分的用「—」标出。账单可能存在延迟。有调用但尚未返回费用明细时，页面显示「暂无官方账单」，趋势图改为展示调用次数与 token。接口的 `costUsd` 在尚无账单时为 null，收到零金额账单时为 0。
-- 按 UTC 展示含今天的近 30 天，近 24 小时只展示调用次数和 token。统计仅在打开页面时获取，在服务进程中缓存 5 分钟，点「刷新用量」可主动重取。授权或联网失败时显示错误，不用本地估算替代。
+- 按 UTC 展示含今天的近 30 天，近 24 小时只展示调用次数和 token。统计仅在打开页面时获取，成功结果在服务进程中缓存 5 分钟，部分读取失败的汇总缓存 30 秒，点「刷新用量」可主动重取。授权或联网失败时显示错误，不用本地估算替代。
 - 「系统状态 → 后台任务 → AI 助理」只在直接请求收到明确的额度耗尽错误时显示相应服务的额度告警。普通限流不触发，备用服务成功不会清除原告警，同一服务恢复后自动解除。此检查无需管理密钥。
 
 ### 失败和恢复

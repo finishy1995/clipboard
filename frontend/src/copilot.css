@@ -138,6 +138,17 @@ button.project-badge {
 .model-usage .card { margin-top: 16px; }
 .model-usage small { display: block; margin-top: 5px; }
 .model-usage .segments button { min-width: 0; padding-inline: 10px; }
+.model-usage .usage-switch { margin: 14px 0; }
+.model-usage .usage-switch button { flex: 1; min-height: 40px; }
+.usage-providers { margin: 0; padding: 0 0 12px; list-style: none; }
+.usage-providers li { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 12px; align-items: baseline;
+  border-top: 1px solid var(--line-soft); padding: 10px 0; font-size: .9rem; }
+.usage-providers span { color: var(--muted); font-size: .84rem; }
+.model-usage .usage-warning { color: var(--warning); }
+@media (max-width: 480px) {
+  .usage-providers li { grid-template-columns: 1fr auto; }
+  .usage-providers span { grid-row: 2; grid-column: 1 / -1; }
+}
 .usage-total { display: flex; align-items: baseline; gap: 4px 12px; flex-wrap: wrap; margin: 6px 0 14px; }
 .usage-total strong { font-size: 1.85rem; }
 .usage-total span, .usage-counts dt, .chart-detail { font-size: .86rem; color: var(--muted); }
