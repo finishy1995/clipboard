@@ -1004,6 +1004,62 @@ async function recommendations(browser) {
   await context.close();
 }
 
+async function projectProfile(page, profile, edits) {
+  const open = button(page, '查看客户迁移的档案');
+  const view = page.getByRole('dialog', { name: '项目档案 · 客户迁移' });
+  const form = page.getByRole('dialog', { name: '修改档案 · 客户迁移' });
+  const save = button(form, '保存档案');
+  await open.click();
+  await view.getByText('仅含数据迁移，不含硬件采购').waitFor();
+  await view.getByText('迁移计划', { exact: true }).waitFor();
+  await view.locator('.citations summary').click();
+  assert.equal(await view.locator('.citation').count(), 2);
+  assert.ok(await view.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await shot(page, 'project-profile-mobile.png');
+  await button(view, '修改档案').click();
+  assert.ok(await save.isDisabled());
+  assert.ok(await form.evaluate(el => el.scrollWidth <= el.clientWidth));
+  const description = form.getByLabel('一句话简介', { exact: true });
+  await description.fill('   ');
+  await form.getByText('请填写一句话简介').waitFor();
+  assert.ok(await save.isDisabled());
+  await description.fill('迁移客户资料');
+  await button(form, '一句话简介交还 AI').click();
+  assert.ok(await description.isDisabled());
+  await button(form, '一句话简介撤销交还').click();
+  assert.ok(await save.isDisabled());
+  await button(form, '一句话简介交还 AI').click();
+  const aliases = form.getByLabel('别名');
+  await aliases.fill(Array.from({ length: 13 }, (_, i) => '别名' + i).join('\n'));
+  assert.ok(await save.isDisabled());
+  await aliases.fill('迁移计划\n 试迁移 ');
+  await form.getByLabel('项目状态').selectOption('paused');
+  await form.getByLabel('详情与边界').fill('包含数据核验\n不含硬件采购');
+  await save.click();
+  await form.waitFor({ state: 'hidden' });
+  assert.deepEqual(edits[0], { revision: 2, aliases: ['迁移计划', '试迁移'], status: 'paused',
+    details: '包含数据核验\n不含硬件采购', unlock: ['description'] });
+  await page.locator('.assistant-project').getByText('已暂停 · 迁移客户资料').waitFor();
+  await open.click();
+  await view.getByText('迁移计划、试迁移').waitFor();
+  await button(view, '修改档案').click();
+  await form.getByLabel('近期进展').fill('刚确认新日期');
+  profile.revision += 1;
+  profile.summary = '正在等待确认';
+  await save.click();
+  await form.getByText('档案已更新，请重新加载').waitFor();
+  assert.equal(await form.getByLabel('近期进展').inputValue(), '刚确认新日期');
+  await button(form, '重新加载档案').click();
+  await form.locator('.profile-previous summary').click();
+  await form.getByText('刚确认新日期').waitFor();
+  assert.equal(await form.getByLabel('近期进展').inputValue(), '正在等待确认');
+  await form.getByLabel('近期进展').fill('确认下周二迁移');
+  await save.click();
+  await form.waitFor({ state: 'hidden' });
+  assert.deepEqual(edits[2], { revision: 4, summary: '确认下周二迁移' });
+  await page.locator('.assistant-project').getByText('确认下周二迁移').waitFor();
+}
+
 // Keep agent requests offline. Source and history reads go through the real, isolated API.
 async function assistant(browser) {
   const { page, context, errors } = await prepare(browser, { width: 320, height: 760 }, 'block');
@@ -1020,8 +1076,12 @@ async function assistant(browser) {
   const submitted = [], asks = [], messages = [];
   const task = { id: 'plan', title: '确认会议日期', project: '客户迁移', status: 'open', reason: '会议时间有变化', sources };
   let project = '待确认项目';
+  const projectRow = { id: 'migration', name: '客户迁移', summary: '等待客户确认', sources,
+    description: '迁移客户资料', status: 'active', aliases: ['迁移计划'] };
+  const profile = { ...projectRow, details: '仅含数据迁移，不含硬件采购', revision: 2, lockedFields: ['description'] };
+  const edits = [];
   const overview = { enabled: true, message: '', messages, tasks: [task],
-    projects: [{ name: '客户迁移', summary: '等待客户确认', sources }],
+    projects: [projectRow],
     reviews: [
       { kind: 'day', date: '2027-01-03', summary: '会议改期', suggestions: ['核对日程'], sources },
       { kind: 'week', date: '2026-12-28', summary: '本周已交付测试报告', suggestions: [], sources },
@@ -1038,6 +1098,17 @@ async function assistant(browser) {
     await route.fulfill({ response, json });
   });
   await page.route('**/api/copilot', route => route.fulfill({ json: overview }));
+  await page.route('**/api/copilot/projects/migration', route => {
+    const req = route.request();
+    if (req.method() === 'PATCH') {
+      edits.push(req.postDataJSON());
+      const { revision, unlock = [], ...changes } = req.postDataJSON();
+      if (revision !== profile.revision) return route.fulfill({ status: 409, json: { error: '档案已更新，请重新加载' } });
+      Object.assign(profile, changes, { revision: revision + 1 });
+      profile.lockedFields = [...new Set([...profile.lockedFields, ...Object.keys(changes)])].filter(k => !unlock.includes(k));
+    } else assert.equal(req.method(), 'GET');
+    return route.fulfill({ json: { project: profile } });
+  });
   await page.route('**/api/copilot/projects', route => {
     const body = route.request().postDataJSON();
     assert.equal(body.versionId, other.versionId);
@@ -1110,6 +1181,7 @@ async function assistant(browser) {
   assert.equal(task.status, 'waiting');
   await button(page, '项目').click();
   await page.getByText('等待客户确认').waitFor();
+  await projectProfile(page, profile, edits);
   await button(page, '每天').click();
   await page.getByText('会议改期').waitFor();
   await button(page, '每周').click();

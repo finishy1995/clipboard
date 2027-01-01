@@ -63,6 +63,22 @@
 }
 .past-tasks { padding-top: 12px; }
 .past-tasks summary { color: var(--muted); }
+.assistant-project .section-header button { flex-shrink: 0; margin-right: -8px; font-size: .9rem; gap: 2px; }
+.project-progress { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.project-profile h3 { margin-bottom: 4px; }
+.project-profile p, .profile-previous p { line-height: 1.7; white-space: pre-wrap; }
+.profile-field { min-width: 0; }
+.profile-field .section-header { min-height: 34px; margin-bottom: 4px; }
+.profile-field .text-button { min-height: 36px; font-size: .82rem; margin-right: -8px; }
+.profile-field .text-button[aria-pressed="true"], .profile-previous { background: var(--accent-soft); }
+.profile-field textarea { min-width: 0; padding: 8px 10px; }
+.profile-field > small { display: block; margin-top: 5px; }
+.profile-previous { padding: 10px; border-radius: var(--radius-sm); font-size: .88rem; }
+.profile-previous p { margin-top: 8px; }
+.private-editor:has(.profile-field) .actions.end {
+  position: sticky; bottom: -22px; background: var(--paper);
+  border-top: 1px solid var(--line-soft); padding-block: 12px; margin-bottom: -10px;
+}
 .citations { margin-top: 8px; }
 .citation { padding: 4px 12px 10px; background: var(--wash); border-radius: 10px; }
 .citation + .citation { margin-top: 6px; }

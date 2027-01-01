@@ -3,7 +3,44 @@ import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import type { App } from '@mongodb-js/agent-engine-sdk-langgraph';
 import { z } from 'zod';
-import type { Packet } from './protocol.js';
+import { projectSelectionPrompt, type Packet } from './protocol.js';
+
+// Only the owner process can read the database. Return one validated request to
+// it and let the next invocation receive the selected dossiers as evidence.
+const selectionArgs = z.strictObject({ projectIds: z.array(z.string()) });
+const detailsTool = 'read_project_details';
+
+export async function selectProjects(packet: Packet, model: BaseChatModel): Promise<string> {
+  if (!model.bindTools) throw new Error('当前模型不支持工具调用');
+  const { kind, now, period, question, history, feedback, notes, projects, projectLimit, context, tasks } = packet;
+  if (projectLimit === undefined) throw new Error('缺少项目读取数量限制');
+  const catalog = { kind, now, period, question, history, feedback, notes, projects, projectLimit, context, tasks };
+  const schema = selectionArgs.extend({ projectIds: selectionArgs.shape.projectIds.max(projectLimit) });
+  const planner = model.bindTools([{
+    type: 'function',
+    function: {
+      name: detailsTool, strict: true,
+      description: '按相关性选择需要读取档案的项目 ID，最多 projectLimit 个，无关时传空数组。',
+      parameters: z.toJSONSchema(schema, { target: 'openapi-3.0' }),
+    },
+  }], { tool_choice: 'required' });
+  const options = { tags: ['langsmith:nostream'], parallel_tool_calls: false, reasoning: { effort: 'low' } };
+  const plan = await planner.invoke([
+    new SystemMessage(projectSelectionPrompt), new HumanMessage(JSON.stringify(catalog)),
+  ], options);
+  const calls = plan.tool_calls;
+  if (calls?.length !== 1 || calls[0].name !== detailsTool || plan.invalid_tool_calls?.length) {
+    throw new Error('助理未按要求选择项目');
+  }
+  const args = selectionArgs.safeParse(calls[0].args);
+  if (!args.success) throw new Error('助理选择的项目参数无效');
+  const projectIds = [...new Set(args.data.projectIds)];
+  const allowed = new Set(projects.map(project => project.id));
+  if (projectIds.length > projectLimit || projectIds.some(id => !allowed.has(id))) {
+    throw new Error('助理选择的项目超出本次目录或数量限制');
+  }
+  return JSON.stringify({ projectIds });
+}
 
 // Local tools run in the Agent sandbox. Keep the resources out of model-supplied
 // arguments, and never let two concurrent invocations share a mutable packet.
@@ -25,11 +62,8 @@ export function registerTools(app: App) {
   });
   app.tool({
     name: 'read_projects', schema: z.object({}), isLocal: true,
-    description: '查看目前的项目进展、行动事项及状态和理由。',
-  })(() => {
-    const { projects, tasks } = evidence();
-    return JSON.stringify({ projects, tasks });
-  });
+    description: '查看各项目的行动事项、状态和理由。',
+  })(() => JSON.stringify({ tasks: evidence().tasks }));
   app.tool({
     name: 'read_schedule', schema: z.object({}), isLocal: true,
     description: '查看本次提供的本地日程与目标时间，核对期限和可用时间。',
@@ -43,7 +77,7 @@ export async function selectEvidence(packet: Packet, model: BaseChatModel, tools
   const { notes, projects, tasks, schedule, pending, ...base } = packet;
   const available = tools.filter(tool =>
     (tool.name === 'read_notes' && notes.length) ||
-    (tool.name === 'read_projects' && (projects.length || tasks.length)) ||
+    (tool.name === 'read_projects' && tasks.length) ||
     (tool.name === 'read_schedule' && schedule.length));
   if (!available.length) return packet;
   if (!model.bindTools) throw new Error('当前模型不支持工具调用');
@@ -58,7 +92,8 @@ export async function selectEvidence(packet: Packet, model: BaseChatModel, tools
   const plan = await planner.invoke([new SystemMessage(choose), new HumanMessage(JSON.stringify(list))],
     { tags: ['langsmith:nostream'] });
   if (!plan.tool_calls?.length) throw new Error('助理未完成资料选择');
-  const picked: Packet = { ...base, notes: [], projects: [], tasks: [], schedule: [], pending: [] };
+  // The catalog and selected details already came from the project lookup.
+  const picked: Packet = { ...base, projects, notes: [], tasks: [], schedule: [], pending: [] };
   const used = new Set<string>();
   for (const call of plan.tool_calls) {
     if (used.has(call.name)) continue;

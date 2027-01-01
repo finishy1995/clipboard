@@ -12,7 +12,7 @@ npm test
 npm run smoke
 ```
 
-- `npm test` 在内存中模拟模型传输，验证真实 LangChain 的工具参数、响应格式和全部五种任务。覆盖并发读取隔离、未授权的工具、无效引用、二次检索和长输入。
+- `npm test` 在内存中模拟模型传输，验证真实 LangChain 的工具参数、响应格式和全部六种任务。覆盖项目选择、档案与当次证据的区分、并发读取隔离、未授权的工具、无效引用、二次检索和长输入。
 - `npm run smoke` 只用随机回环端口、临时凭据和虚构笔记，启动实际 SDK 入口。模拟编排器回复模型结果，检查工具调度、回传证据和最终 JSON。不会连接数据库、实际模型或云端。
 - 这两项测试均不验证云上镜像、托管工作流持久化、记忆提取或召回质量。
 
@@ -70,13 +70,19 @@ agentengine invoke '{"kind":"ask","now":"2027-01-01T10:00:00+08:00","question":"
 
 主应用用 [invoke](https://www.mongodb.com/docs/agentengine/deploy/invoke-agent/) 提交 `message`，内容是一个 JSON 字符串。成功时 `response` 也是 JSON 字符串。每次请求单独运行，历史由主应用显式携带。成功后调用 `finishSession()` 释放占用。单个输入校验上限为 2 MiB，仍受平台和模型实际限制。
 
+六种任务都可先查项目档案，再整理或答复。两个阶段分别使用一次工作区请求。
+
+1. 主应用发送 `selectProjects: true`、`projectLimit`、本轮所需的简要材料及完整 `projects` 目录。目录只有 ID、名称、简介、别名和状态。模型按[项目选择规则](prompts/select_projects.txt)调用一次 `read_project_details`。工作区按相关性保留首次出现的 ID，检查目录和数量限制，只返回 `{"projectIds":["p1"]}` 这样的读取请求。没有相关项目时返回 `{"projectIds":[]}`。
+2. 主应用在本地读取所选项目，发送目录、任务材料和 `projectDetails`，省略 `selectProjects`。每份档案附上详细说明、近期进展、用户锁定的字段和关联笔记。模型据此区分相近项目。无需读取档案时，主应用可直接进入这一步，`projectDetails` 为空数组。
+
 | kind | 主要输入 | 输出约定 |
 |---|---|---|
 | `ask` | 问题、近期对话、可读取的资料 | [ask.json](prompts/ask.json) |
 | `note` | 当前笔记、图片识别和可选的改写请求 | [review.json](prompts/review.json) 加 [note.json](prompts/note.json) |
 | `day`、`week` | 当地周期起始日期、笔记和日程 | [review.json](prompts/review.json) |
 | `answer` | 用户回答和可选的原始笔记 | [review.json](prompts/review.json) 加 [answer.json](prompts/answer.json) |
+| `project` | `context` 指定的已有项目及关联笔记 | 按[档案初始化规则](prompts/project.txt)使用 [review.json](prompts/review.json) |
 
-首次问答中，模型先看简短目录，从 `read_notes`、`read_projects`、`read_schedule` 中选用本次有资料的工具。工具在 Agent 沙箱读取当前请求的笔记、事项与日程，不接受网址、凭据和任意查询。模型调用走工具沙箱。若原始证据不足，可通过 `searches` 请求主应用补查最多三个关键词。第二次请求带 `extended: true`，直接依据补充后的资料答复。
+问答阶段会保留已读取的项目档案。模型先看简短目录，从 `read_notes`、`read_projects`、`read_schedule` 中选用本次有资料的工具。工具在 Agent 沙箱读取当前请求的笔记、事项与日程，不接受网址、凭据和任意查询。模型调用走工具沙箱。若原始证据不足，可通过 `searches` 请求主应用补查最多三个关键词。补查后的请求带 `extended: true`，直接依据补充后的资料答复。
 
-每次只输出结构化结果。来源 ID 必须来自本次读取的笔记或日程。模型只能提出整理建议和待答问题，记录改写仍需所有者在 Memory 明确采用。
+每次只输出结构化结果。来源 ID 必须来自本次读取的顶层笔记或日程。只有问答还可以引用档案内关联笔记的版本 ID。项目 ID 不能作为来源。整理会更新检索信息和项目档案，记录改写仍需所有者在 Memory 明确采用。

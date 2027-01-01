@@ -74,7 +74,12 @@ def main() -> None:
         AtlasMemory.remember = Mock()
         AtlasMemory.recall = Mock(return_value=[])
 
-        def offline(name, schema, prompt, parts):
+        def select_projects(packet):
+            return {'projectIds': [packet['projects'][0]['id']]}, {'call_id': 'fixture'}
+
+        RecommendationModel.select_projects = Mock(side_effect=select_projects)
+
+        def offline(name, schema, prompt, parts, tool_results=None):
             if name == 'image_description':
                 return {'description': '示例图片'}
             packet = json.loads(parts[0]['text'])
@@ -90,7 +95,9 @@ def main() -> None:
                         {'template': 'note', 'content': '周五讨论搜索改进。'},
                         {'template': 'checklist', 'content': '周五\n- 讨论搜索改进'},
                         {'template': 'spec', 'content': '搜索改进\n周五讨论范围。'}],
-                    projects=[{'name': '搜索优化', 'summary': '周五讨论', 'sourceIds': ids}],
+                    projects=[{'name': '搜索优化', 'summary': '周五讨论', 'sourceIds': ids,
+                               'description': '改进笔记搜索', 'aliases': [], 'details': '提高查找效率',
+                               'status': 'active'}],
                     tasks=[{'id': '', 'title': '准备搜索改进方案', 'project': '搜索优化', 'status': 'open',
                             'reason': '周五讨论', 'sourceIds': ids}],
                     questions=[{'question': '要整理搜索场景吗？', 'context': '搜索优化', 'options': ['好', '不用'],

@@ -39,10 +39,12 @@ def assistant(make_client, monkeypatch):
     state = c.app.state
     provider = state.copilot.aae
     run, recall, remember = Mock(), Mock(return_value=[]), Mock()
-    monkeypatch.setattr(provider, 'invoke', lambda data: run(deepcopy(data)))
+    select = Mock(side_effect=lambda data: {'projectIds': [p['id'] for p in data['projects'][:data['projectLimit']]]})
+    monkeypatch.setattr(provider, 'invoke', lambda data: (select if data.get('selectProjects') else run)(deepcopy(data)))
     monkeypatch.setattr(provider, 'recall', recall)
     monkeypatch.setattr(provider, 'remember', remember)
-    return SimpleNamespace(client=c, worker=state.recommendations, now=now, run=run, recall=recall, remember=remember)
+    return SimpleNamespace(client=c, worker=state.recommendations, now=now, run=run, select=select,
+                           recall=recall, remember=remember)
 
 
 def plan(**overrides):
@@ -429,3 +431,175 @@ def test_real_mongo_migrates_questions_and_replays_concurrent_jobs(settings, rea
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(lambda _: state.apply(update, 'day', MONDAY), range(8)))
         assert len(state.project_list()) == len(state.task_list()) == 1
+
+
+def profile_row(name, *docs):
+    return {'name': name, 'description': '为家人维护的笔记工具', 'aliases': ['手记'], 'status': 'active',
+            'details': '只做家庭笔记，排除技术演示。', 'summary': '正在验证搜索',
+            'sourceIds': [doc['versionId'] for doc in docs]}
+
+
+def test_project_directory_is_complete_before_selective_tool_read_and_citation(assistant, db, monkeypatch):
+    c = assistant.client
+    home = c.app.state.copilot
+    older = create(c, '已验收，编号 R-567', captured='2025-02-01T12:00:00Z')
+    second = create(c, '另一个项目的原文', captured='2025-03-02T12:00:00Z')
+    for i in range(10):
+        create(c, f'最近记录 {i}')
+    home.state.apply(plan(projects=[profile_row('私人手记', older),
+                                    profile_row('手记演示', second) | {'details': '其他项目的详细信息'}]),
+                     'day', assistant.now())
+    target = db.review_projects.find_one({'name': '私人手记'})['_id']
+    for i in range(85):
+        home.state.reviews.create_project({'name': f'项目 {i}', 'keywords': [f'关键字 {i}']}, f'project-{i}')
+    assert len(c.get(HOME).json()['projects']) == 87
+    fetch = Mock(wraps=home.state.projects.detail)
+    monkeypatch.setattr(home.state.projects, 'detail', fetch)
+
+    def choose(request):
+        fetch.assert_not_called()
+        assert len(request['projects']) == 87
+        assert all(set(p) == {'id', 'name', 'description', 'aliases', 'status'} and p['description']
+                   for p in request['projects'])
+        assert '其他项目的详细信息' not in str(request) and 'R-567' not in str(request)
+        assert 'projectDetails' not in request
+        return {'projectIds': [target, target]}
+
+    assistant.select.side_effect = choose
+    assistant.run.side_effect = [{'searches': ['补充资料']},
+                                 {'answer': 'R-567', 'searches': [], 'sourceIds': [older['versionId']]}]
+    reply = c.post(ASK, json={'question': '私人手记的验收编号？'}, headers=KEY)
+    assert reply.status_code == 200, reply.text
+    assert reply.json()['message']['sources'][0]['excerpt'] == older['content']
+    assistant.select.assert_called_once()
+    fetch.assert_called_once_with(target)
+    for call in assistant.run.call_args_list:
+        packet = call.args[0]
+        assert '其他项目的详细信息' not in str(packet)
+        assert older['versionId'] not in {note['id'] for note in packet['notes']}
+        [profile] = packet['projectDetails']
+        assert profile['id'] == target and profile['details'] == '只做家庭笔记，排除技术演示。'
+        assert [n['id'] for n in profile['notes']] == [older['versionId']]
+
+
+def test_unknown_and_oversized_project_requests_rejected_before_lookup(assistant, monkeypatch):
+    cp = assistant.client.app.state.copilot
+    projects = [cp.state.reviews.create_project({'name': str(i), 'keywords': [str(i)]}, f'project-{i}')['project']
+                for i in range(5)]
+    request = cp.packet('note', [{'text': '今天', 'id': 'v1', 'capturedAt': '2026-01-01'}], [])
+    fetch = Mock(side_effect=AssertionError('不可读取无效请求'))
+    monkeypatch.setattr(cp.state.projects, 'detail', fetch)
+    for args in [{'projectIds': ['missing']}, {'projectIds': [p['id'] for p in projects]},
+                 {'projectIds': [], 'filter': {}}, {'projectIds': [None]}, [], {}]:
+        assistant.select.side_effect = None
+        assistant.select.return_value = args
+        with pytest.raises(RemoteError):
+            cp.run(request)
+    fetch.assert_not_called()
+    assistant.run.assert_not_called()
+
+
+def test_profile_field_corrections_unlock_and_revision_conflict(assistant, db, monkeypatch):
+    monkeypatch.setattr('app.services.project_profiles.utcnow', assistant.now)
+    c = assistant.client
+    doc = create(c, '白桦项目')
+    cp = c.app.state.copilot
+    row = profile_row('白桦', doc)
+    cp.state.apply(plan(projects=[row]), 'note', assistant.now())
+    [item] = c.get(HOME).json()['projects']
+    path = PROJECTS + '/' + item['id']
+    for method in ('GET', 'PATCH'):
+        assert c.request(method, path, headers=ASSISTANT).status_code == 403
+        assert c.request(method, path, headers={'Authorization': ''}).status_code == 401
+    response = c.get(path)
+    assert response.headers['cache-control'] == 'no-store'
+    current = response.json()['project']
+    assert current['details'] == row['details'] and current['revision'] == 1
+    correction = {'description': '只用于家庭相册检索', 'aliases': ['家用版', 'Home', 'home'], 'status': 'paused'}
+    updated = c.patch(path, json=correction | {'revision': 1})
+    assert updated.status_code == 200 and updated.headers['cache-control'] == 'no-store'
+    assert updated.json()['project']['lockedFields'] == sorted(correction)
+    assert c.patch(path, json={'revision': 1, 'summary': '过期编辑'}).status_code == 409
+    for bad in [{'description': ''}, {'details': 'x' * 4001}, {'name': '不允许改名'}, {'aliases': ['']},
+                {'description': '多行\n描述'}, {'aliases': ['词'] * 13}, {'aliases': ['a' * 81]}, {'status': 'bad'},
+                {'unlock': ['other']}, {'unlock': ['summary'], 'summary': '冲突'}, {'revision': True}]:
+        assert c.patch(path, json={'revision': 2} | bad).status_code == 400
+    assistant.now.return_value += timedelta(minutes=1)
+    cp.state.apply(plan(projects=[row | {'summary': '新的进度', 'details': '详细内容'}]), 'day', assistant.now())
+    after = c.get(path).json()['project']
+    assert after['revision'] == 3 and after['summary'] == '新的进度' and after['details'] == '详细内容'
+    assert after['description'] == correction['description'] and after['aliases'] == ['家用版', 'Home']
+    assert after['status'] == 'paused' and cp.state.projects.directory()[0]['description'] == correction['description']
+    unlock = c.patch(path, json={'revision': 3, 'unlock': ['status'], 'summary': '我已确认'})
+    assert unlock.json()['project']['lockedFields'] == ['aliases', 'description', 'summary']
+    assistant.now.return_value += timedelta(minutes=1)
+    cp.state.apply(plan(projects=[row]), 'week', assistant.now())
+    current = c.get(path).json()['project']
+    assert current['summary'] == '我已确认' and current['status'] == 'active'
+    assert db.documents.find_one({'_id': doc['versionId']})['content'] == doc['content']
+    assert c.get(PROJECTS + '/no-such-id').status_code == 404
+
+
+def test_existing_profile_initializes_once_from_active_links_without_reclassifying(assistant, db):
+    c, worker = assistant.client, assistant.worker
+    doc = create(c, '只给家人用')
+    old = create(c, '旧的材料')
+    for entry in (doc, old):
+        c.post(PROJECTS, json={'versionId': entry['versionId'], 'project': '家用版'}).raise_for_status()
+    edit(c, old)
+    [project] = c.get(HOME).json()['projects']
+    path = PROJECTS + '/' + project['id']
+    assert c.get(path).json()['project']['revision'] == 0
+    before = list(db.assistant_labels.find())
+    worker.reconcile()
+    worker.reconcile()
+    assistant.run.return_value = plan(projects=[profile_row(project['name'], doc)], observations=[OBSERVATION])
+    assert worker.process_one()
+    assert assistant.select.call_args.args[0]['kind'] == 'project' and not assistant.select.call_args.args[0]['notes']
+    packet = assistant.run.call_args.args[0]
+    assert [n['id'] for n in packet['notes']] == [doc['versionId']]
+    assert '旧的材料' not in str(packet)
+    profile = c.get(path).json()['project']
+    assert profile['details'] == '只做家庭笔记，排除技术演示。' and profile['revision'] == 1
+    assert before == list(db.assistant_labels.find()) and not db.profile_items.count_documents({})
+    worker.reconcile()
+    assert not worker.process_one() and not worker.sync_one()
+    assistant.remember.assert_not_called()
+
+
+@pytest.mark.integration
+def test_mongo_profile_bootstrap_and_simultaneous_owner_corrections(settings, real_db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from app.core import utcnow
+    from app.main import create_app
+
+    monkeypatch.setattr(Recommendations, 'start', lambda self: None)
+    config = replace(settings, api_token_hashes=_token_hashes('test-owner'))
+    with TestClient(create_app(config, real_db), headers=OWNER) as c:
+        doc = create(c, '准备给家庭相册补充存储')
+        c.post(PROJECTS, json={'versionId': doc['versionId'], 'project': '备份'}).raise_for_status()
+        cp = c.app.state.copilot
+        [key] = cp.state.projects.missing()
+        monkeypatch.setattr(cp.model, 'select_projects', lambda p: ({'projectIds': [key]}, {'call_id': 'test'}))
+        monkeypatch.setattr(cp.model, 'run', lambda p, call: plan(projects=[profile_row('备份', doc)]))
+        worker = c.app.state.recommendations
+        worker.reconcile()
+        assert worker.process_one()
+        path = PROJECTS + '/' + key
+        profile = c.get(path).json()['project']
+        assert profile['revision'] == 1 and profile['description'] == profile_row('备份')['description']
+        assert not cp.state.projects.missing()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda desc: c.patch(path, json={'description': desc, 'revision': 1}),
+                                    ['相册本地存储', '照片管理']))
+        assert sorted(res.status_code for res in results) == [200, 409]
+        winner = next(res.json()['project'] for res in results if res.status_code == 200)
+        cp.state.projects.maintain(key, {'description': '不可覆盖', 'summary': '进度完成'},
+                                   [doc['versionId']], utcnow())
+        current = c.get(path).json()['project']
+        assert current['revision'] == 3 and current['summary'] == '进度完成'
+        assert current['description'] == winner['description'] and current['lockedFields'] == ['description']

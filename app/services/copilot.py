@@ -43,10 +43,70 @@ class Copilot:
         self.messages = db.assistant_messages
         self.ask_lock = Lock()
 
+    @staticmethod
+    def _selection(packet: dict) -> dict:
+        kind = packet['kind']
+        limit = {'note': 3, 'answer': 3, 'ask': 5, 'day': 8, 'week': 8, 'project': 1}[kind]
+        request = {key: packet[key] for key in ('kind', 'now', 'projects', 'period', 'question', 'feedback')
+                   if key in packet}
+        request.update(selectProjects=True, projectLimit=min(limit, len(packet['projects'])), notes=[])
+        if kind == 'ask':
+            request['history'] = [{'question': turn['question'], 'answer': turn['answer'][:300]}
+                                  for turn in packet['history'][-3:]]
+            request['tasks'] = [task | {'reason': ''} for task in packet['tasks']
+                                if task['project'] and task['status'] in ('open', 'waiting')][:15]
+        elif kind == 'project':
+            request['context'] = packet['context']
+        else:
+            size = 1000 if kind in ('note', 'answer') else 120
+            for note in packet['notes']:
+                request['notes'].append({key: _excerpt(value, size, []) if key in ('text', 'imageText') else value
+                                         for key, value in note.items()})
+        return request
+
+    def _read_projects(self, packet: dict, request: dict, args: dict) -> None:
+        ids = args.get('projectIds') if isinstance(args, dict) else None
+        directory = {row['id'] for row in request['projects']}
+        if (not isinstance(ids, list) or set(args) != {'projectIds'}
+                or any(not isinstance(key, str) or key not in directory for key in ids)
+                or len(set(ids)) > request['projectLimit']):
+            raise RemoteError('助理请求的项目不在本次目录内或超出数量限制')
+        if packet['kind'] == 'project' and ids != [packet['projectId']]:
+            raise RemoteError('助理未选择需要补充档案的项目')
+        details = []
+        for key in dict.fromkeys(ids):
+            project = self.state.projects.detail(key)
+            project.pop('revision')
+            limit = 8 if packet['kind'] in ('ask', 'project') else 4
+            sources = [s['versionId'] for s in project.pop('sources')[:limit]]
+            notes = self._notes(sources, max_size=500)
+            marks = self.db.project_entries.find({'projectId': key, 'versionId': {'$in': sources}}).sort(
+                'createdAt', -1).limit(6)
+            for mark in marks:
+                if any(n['id'] == mark['versionId'] for n in notes):
+                    packet['context'].append(
+                        f"用户项目标记 {mark['projectName']} {KINDS[mark['kind']]}（{mark['versionId']}）"
+                        f" 依据 {mark['reason'][:300]} 后续 {mark['nextStep'][:300]}")
+            if packet['kind'] == 'project':
+                # Only this maintenance job may use linked records as its primary evidence.
+                packet['notes'], notes = notes, []
+            details.append(project | {'notes': notes})
+        packet['projectDetails'] = details
+
     def run(self, packet: dict) -> dict:
-        if self.settings.aae_workspace_id:
+        workspace = self.settings.aae_workspace_id
+        call = None
+        # Subsequent literal searches in the same turn reuse the checked tool result.
+        if packet.get('projects') and 'projectDetails' not in packet:
+            request = self._selection(packet)
+            if workspace:
+                args = self.aae.invoke(request)
+            else:
+                args, call = self.model.select_projects(request)
+            self._read_projects(packet, request, args)
+        if workspace:
             return self.aae.invoke(packet)
-        return self.model.run(packet)
+        return self.model.run(packet, call) if call else self.model.run(packet)
 
     def recall(self, query: str, exclude: str = '') -> tuple[list[str], list[str]]:
         if monotonic() >= self.memory_backoff:
@@ -57,7 +117,7 @@ class Copilot:
                 self.memory_backoff = monotonic() + 180
         return [], []
 
-    def _notes(self, ids: list[str], terms: list[str] | None = None) -> list[dict]:
+    def _notes(self, ids: list[str], terms: list[str] | None = None, *, max_size: int = 3000) -> list[dict]:
         if not ids:
             return []
         ids = list(dict.fromkeys(ids))
@@ -70,7 +130,7 @@ class Copilot:
         targets = {a['_id']: a['targetTime']['value'] for a in self.db.document_target_times.find(query)
                    if a.get('targetTime')}
         notes = []
-        size = max(200, min(3000, 36000 // len(ids)))
+        size = max(200, min(max_size, 36000 // len(ids)))
         for vid in ids:
             if not (doc := docs.get(vid)):
                 continue
@@ -109,7 +169,7 @@ class Copilot:
     def packet(self, kind: str, notes: list[dict], hints: list[str], start: date | None = None) -> dict:
         now = utcnow().astimezone(self.zone)
         state = self.state
-        projects = [{'name': p['name'], 'summary': p['summary'][:500]} for p in state.project_list()[:30]]
+        projects = state.projects.directory()
         current = state.task_list()[:60]
         tasks = [{k: t[k] for k in ('id', 'title', 'project', 'status', 'reason')} for t in current]
         pending = [] if kind == 'ask' else [
@@ -187,18 +247,11 @@ class Copilot:
         terms = re.findall(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{1,29}|[\u4e00-\u9fff]{2,30}', question)[:3]
         ids += self._search(terms)
         ids += [v for m in history for v in m['sourceIds']]
-        marks = list(self.db.project_entries.find().sort('createdAt', -1).limit(12))
-        ids += [mark['versionId'] for mark in marks]
         ids += [d['_id'] for d in self.db.documents.find(
             {'status': 'active', 'source.kind': {'$nin': ['garmin', 'google_calendar']}},
             {'_id': 1}).sort('revisedAt', -1).limit(8)]
         packet = self.packet('ask', self._notes(ids, terms), hints)
         ids = [n['id'] for n in packet['notes']]
-        for mark in marks:
-            if mark['versionId'] in ids:
-                packet['context'].append(
-                    f"用户项目标记 {mark['projectName']} {KINDS[mark['kind']]}（{mark['versionId']}）"
-                    f" 依据 {mark['reason'][:300]} 后续 {mark['nextStep'][:300]}")
         packet.update(question=question, extended=False, history=[
             {'question': m['question'], 'answer': m['answer'][:2000]} for m in reversed(history)])
         result = self.run(packet)
@@ -211,6 +264,7 @@ class Copilot:
         answer = text_field(result.get('answer'), '回复', 16000, required=True)
         sources = text_terms(result.get('sourceIds'), '引文')
         seen = {n['id'] for n in packet['notes'] + packet['schedule']}
+        seen.update(n['id'] for project in packet.get('projectDetails', []) for n in project['notes'])
         require(not result.get('searches') and all(v in seen for v in sources), '助理的引用无法核对')
         count = self.db.documents.count_documents({'status': 'active', '_id': {'$in': sources}})
         require(count == len(sources), '引用版本已变化')

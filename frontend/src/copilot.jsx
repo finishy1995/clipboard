@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { moveDay, shortDay } from './dates.js';
 import { formatShortTime } from './format.js';
 import { Citations, useRead, useWrite } from './private.jsx';
+import { ProjectProfiles } from './project-profile.jsx';
 import { Icon, Modal, useWorkspace } from './shared.jsx';
 
 const sections = { tasks: '事项', projects: '项目', day: '每天', week: '每周' };
@@ -55,7 +56,9 @@ function Overview({ data }) {
   const { notify } = useWorkspace();
   const [section, setSection] = useState('tasks');
   const [tasks, setTasks] = useState(data.tasks);
+  const [projects, setProjects] = useState(data.projects);
   useEffect(() => setTasks(data.tasks), [data.tasks]);
+  useEffect(() => setProjects(data.projects), [data.projects]);
   const reviews = data.reviews.filter(row => row.kind === section);
   function saved({ task }) {
     setTasks(list => list.map(row => row.id === task.id ? task : row));
@@ -67,13 +70,8 @@ function Overview({ data }) {
         aria-pressed={section === value} onClick={() => setSection(value)}>{text}</button>)}
     </div>
     {section === 'tasks' ? <Tasks tasks={tasks} saved={saved} /> :
-      section === 'projects' ? data.projects.length ? data.projects.map(project => (
-        <article key={project.name} className="assistant-row">
-          <h3>{project.name}</h3>
-          <p>{project.summary}</p>
-          <Citations sources={project.sources} />
-        </article>
-      )) : <p className="read-state">助理归类的项目会出现在这里</p> :
+      section === 'projects' ? <ProjectProfiles projects={projects}
+        changed={project => setProjects(list => list.map(row => row.id === project.id ? project : row))} /> :
         reviews.length ? reviews.map(row => (
           <article key={row.kind + row.date} className="assistant-row">
             <h3>{row.date}{section === 'week' && ' 至 ' + moveDay(row.date, 6)}</h3>

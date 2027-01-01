@@ -380,6 +380,18 @@ async def classify_note(request: Request):
         request.app.state.copilot.state.classify, await read_json(request)))
 
 
+@owner_router.get('/copilot/projects/{project_id}', summary='查看项目档案和近期关联记录')
+def project_profile(project_id: str, request: Request):
+    return feedback_response({'project': request.app.state.copilot.state.projects.detail(project_id)})
+
+
+@owner_router.patch('/copilot/projects/{project_id}', summary='纠正项目档案或交还助理维护')
+async def correct_project_profile(project_id: str, request: Request):
+    profile = await run_in_threadpool(
+        request.app.state.copilot.state.projects.correct, project_id, await read_json(request))
+    return feedback_response({'project': profile})
+
+
 @owner_router.post('/copilot/tasks/{task_id}', summary='修改助理事项状态')
 async def update_copilot_task(task_id: str, request: Request):
     return feedback_response(await run_in_threadpool(

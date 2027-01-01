@@ -21,9 +21,12 @@ const receiver = createServer(async (req, res) => {
   if (req.url === '/tool/execute') {
     const call = JSON.parse(raw);
     calls.push(call);
+    const projectSelection = JSON.stringify(call.arguments.tools ?? []).includes('read_project_details');
+    const tool = projectSelection
+      ? { id: 'select1', name: 'read_project_details', args: { projectIds: ['p1'] } }
+      : { id: 'read1', name: 'read_notes', args: { numbers: [1] } };
     const result = call.arguments.tools?.length
-      ? { content: '', tool_calls: [{ id: 'read1', name: 'read_notes', args: { numbers: [1] } }] }
-      : { content: JSON.stringify(answer) };
+      ? { content: '', tool_calls: [tool] } : { content: JSON.stringify(answer) };
     const body = call.tool_name !== 'invoke_llm'
       ? { proceed: true, route_to: 'callback' }
       : { proceed: true, status: 'success', result };
@@ -64,23 +67,34 @@ try {
   assert.equal(health?.component, 'memory-assistant');
   assert.equal(registration.framework, 'langgraph');
   assert.equal(registration.features.memory, false);
-  const response = await fetch(url + '/execute', {
-    method: 'POST', signal: AbortSignal.timeout(15000),
-    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      execution_id: randomUUID(), session_id: randomUUID(), workspace_id: 'memory-assistant', user_id: 'test',
-      platform_api_url: oe, message: JSON.stringify(message),
-    }),
-  });
-  const body = await response.json();
-  assert.equal(body.status, 'completed');
-  assert.deepEqual(JSON.parse(body.result), answer);
+  async function execute(packet) {
+    const response = await fetch(url + '/execute', {
+      method: 'POST', signal: AbortSignal.timeout(15000),
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        execution_id: randomUUID(), session_id: randomUUID(), workspace_id: 'memory-assistant', user_id: 'test',
+        platform_api_url: oe, message: JSON.stringify(packet),
+      }),
+    });
+    const body = await response.json();
+    assert.equal(body.status, 'completed');
+    return JSON.parse(body.result);
+  }
+  const project = { id: 'p1', name: '手记', description: '家庭笔记', aliases: [], status: 'active' };
+  const selection = await execute({ ...message, selectProjects: true, projectLimit: 1, projects: [project] });
+  assert.deepEqual(selection, { projectIds: ['p1'] });
+  assert.deepEqual(calls.map(call => call.tool_name), ['invoke_llm']);
+  assert.equal(calls[0].arguments.tool_choice, 'required');
+  calls.length = 0;
+  const details = { ...project, details: '仅限家庭记录', summary: '测试中', notes: [], lockedFields: [] };
+  assert.deepEqual(await execute({ ...message, projectDetails: [details] }), answer);
   assert.deepEqual(calls.map(call => call.tool_name), ['invoke_llm', 'read_notes', 'invoke_llm']);
   assert.equal(calls[0].arguments.tool_choice, 'required');
   assert.equal(calls[1].tool_call_id, 'read1');
   assert.equal(calls[2].arguments.options.response_format.json_schema.name, 'memory_ask');
   assert.equal(calls[2].arguments.options.reasoning.effort, 'low');
   assert.deepEqual(JSON.parse(calls[2].arguments.messages.at(-1).content).notes, message.notes);
+  assert.deepEqual(JSON.parse(calls[2].arguments.messages.at(-1).content).projectDetails, [details]);
   console.log('SDK 已启动，读工具、模型选择和答复格式检查通过。');
 } catch (error) {
   console.error(log.replaceAll(token, '[hidden]'));

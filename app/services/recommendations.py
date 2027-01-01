@@ -85,6 +85,10 @@ class Recommendations:
                         return
                     if version_id not in saved:
                         self._enqueue(version_id)
+        # Older projects and user-created projects get one initial pass once
+        # there is evidence. Later maintenance belongs to the normal review jobs.
+        for project_id in self.copilot.state.projects.missing():
+            self._enqueue('project:' + project_id, 'project', project_id)
         # The external nightly runner stands down when this worker is enabled. Retain
         # per-version search and goal indexing for API notes and restored versions.
         for job in self.jobs.find({'kind': 'day', 'indexesQueued': {'$ne': True}}, {'key': 1}):
@@ -202,7 +206,31 @@ class Recommendations:
             return self._note(job)
         if kind == 'answer':
             return self._answer(job)
+        if kind == 'project':
+            return self._project(job)
         return self._review(job)
+
+    def _project(self, job: dict) -> dict:
+        key = job['key']
+        profiles = self.copilot.state.projects
+        if 'plan' not in job:
+            packet = {'kind': 'project', 'projectId': key, 'now': utcnow().astimezone(self.copilot.zone).isoformat(),
+                      'context': ['本次仅补充项目档案，项目 id 为 ' + key], 'projects': profiles.directory(),
+                      'notes': [], 'tasks': [], 'pending': [], 'schedule': []}
+            output = self.copilot.run(packet)
+            projects = checked_updates(output, packet)['projects']
+            if not packet['notes']:
+                return {'state': 'empty'}
+            require(len(projects) == 1 and projects[0]['projectId'] == key, '未能匹配需要补充的项目档案')
+            self._checkpoint(job, plan=projects[0])
+        # Initializing an existing project must never relabel a source or create
+        # tasks, questions or new projects, even when a model suggests them.
+        plan = job['plan']
+        current = {s['versionId'] for s in profiles.detail(key)['sources']}
+        if not current.issuperset(plan['sourceIds']):
+            return {'state': 'stale'}
+        profiles.maintain(key, plan, plan['sourceIds'], job['startedAt'])
+        return {'state': 'completed'}
 
     def _note(self, job: dict) -> dict:
         indexing = job.get('kind') == 'index'

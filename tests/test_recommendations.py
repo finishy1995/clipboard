@@ -630,3 +630,50 @@ def test_mongo_one_claim_and_one_confirmation_under_contention(settings, real_db
         assert real_db.documents.count_documents({}) == 2
         assert real_db.documents.count_documents({'status': 'active'}) == 1
         assert sum(op == 'note' for op, _ in log) == 1
+
+
+def test_project_tool_roundtrip_on_real_worker_path(manual, monkeypatch):
+    c, worker, log = manual
+    past = c.post('/api/ingest', json={'content': '之前的迁移记录'}).json()['document']
+    c.post('/api/copilot/projects', json={'versionId': past['versionId'], 'project': '家庭迁移'}).raise_for_status()
+    [project] = c.get('/api/copilot').json()['projects']
+    url = '/api/copilot/projects/' + project['id']
+    c.patch(url, json={'revision': 0, 'description': '家庭资料迁移', 'details': '仅限家庭照片'}).raise_for_status()
+    doc = create(c, '准备迁移相册')
+    post = requests.post
+    calls = []
+
+    def respond(url, **kwargs):
+        if not url.endswith('/responses'):
+            return post(url, **kwargs)
+        body = kwargs['json']
+        calls.append(body)
+        assert body['store'] is False
+        if 'tools' in body:
+            [tool] = body['tools']
+            assert tool['name'] == 'read_project_details' and tool['strict']
+            assert body['tool_choice'] == 'required' and not body['parallel_tool_calls']
+            request = json.loads(body['input'])
+            assert request['projects'][0]['description'] == '家庭资料迁移'
+            assert '仅限家庭照片' not in body['input'] and past['content'] not in body['input']
+            return response({'status': 'completed', 'output': [{'type': 'function_call', 'name': tool['name'],
+                             'arguments': json.dumps({'projectIds': [project['id']]}), 'call_id': 'read-1'}]})
+        user, call, result = body['input']
+        assert call['type'] == 'function_call' and result['type'] == 'function_call_output'
+        assert call['call_id'] == result['call_id'] == 'read-1'
+        [detail] = json.loads(result['output'])['projectDetails']
+        assert detail['details'] == '仅限家庭照片' and 'details' in detail['lockedFields']
+        assert [n['text'] for n in detail['notes']] == [past['content']]
+        packet = json.loads(user['content'][0]['text'])
+        assert [n['id'] for n in packet['notes']] == [doc['versionId']]
+        record = {'name': '家庭迁移', 'description': '家庭备份', 'aliases': ['移相册'], 'status': 'active',
+                  'details': '模型不能覆盖的内容', 'summary': '迁移准备中', 'sourceIds': [doc['versionId']]}
+        return generated(structured_result(packet) | {'projects': [record]})
+
+    monkeypatch.setattr(requests, 'post', respond)
+    run(worker)
+    assert len(calls) == 2
+    current = c.get(url).json()['project']
+    assert current['details'] == '仅限家庭照片' and current['summary'] == '迁移准备中'
+    assert current['aliases'] == ['移相册']
+    assert {s['versionId'] for s in current['sources']} == {doc['versionId'], past['versionId']}

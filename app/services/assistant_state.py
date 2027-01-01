@@ -8,6 +8,7 @@ from pymongo.errors import DuplicateKeyError
 from ..core import ApiError, new_id, require, text_field, text_terms, utcnow
 from .evidence import identity, source_map, with_sources
 from .feedback import FeedbackService
+from .project_profiles import ProjectProfiles, checked_profile
 from .reviews import ReviewService
 
 STATUSES = ('open', 'waiting', 'paused', 'done', 'cancelled')
@@ -45,11 +46,21 @@ def checked_updates(result: dict, packet: dict) -> dict:
             'analysis': None, 'observations': result['observations']})['observations'],
         'resolved': [qid for qid in text_terms(result['resolved'], '已解决的问题') if qid in pending],
     }
+    directory = {p['name'].casefold(): p for p in packet['projects']}
+    selected = {p['id'] for p in packet.get('projectDetails', [])}
+    assigned = set()
     for row in _records(result['projects']):
         name, ids = _name(row['name']), _refs(row, versions)
-        if name and ids:
-            updates['projects'].append({'name': name, 'sourceIds': ids,
-                                        'summary': text_field(row['summary'], '项目进展', 2000)})
+        project = directory.get(name.casefold())
+        # An unexamined name is not a positive match. Keep the other useful work
+        # even if a large daily review mentioned more projects than it inspected.
+        if not name or not ids or (project and project['id'] not in selected):
+            continue
+        require(not assigned.intersection(ids), '同一条记录只能归入一个主要项目')
+        assigned.update(ids)
+        updates['projects'].append(checked_profile(row) | {
+            'name': project['name'] if project else name, 'sourceIds': ids,
+            'projectId': project['id'] if project else ''})
     for row in _records(result['tasks']):
         ids = _refs(row, versions)
         key = text_field(row['id'], '事项 ID', 100)
@@ -71,19 +82,19 @@ class AssistantState:
     def __init__(self, db: Database, feedback: FeedbackService, reviews: ReviewService):
         self.db, self.feedback, self.reviews = db, feedback, reviews
         self.labels, self.tasks = db.assistant_labels, db.assistant_tasks
+        self.projects = ProjectProfiles(db)
 
-    def _canonical(self, name: str) -> str:
+    def _canonical(self, name: str) -> dict | None:
         for item in self.db.review_projects.find({}, {'name': 1}):
             if item['name'].casefold() == name.casefold():
-                return item['name']
-        return ''
+                return {'id': item['_id'], 'name': item['name']}
+        return None
 
-    def _project(self, name: str) -> str:
+    def _project(self, name: str) -> dict:
         if existing := self._canonical(name):
             return existing
-        created = self.reviews.create_project({'name': name, 'keywords': [name]},
-                                              'auto:' + identity(name.casefold()))
-        return created['project']['name']
+        return self.reviews.create_project({'name': name, 'keywords': [name]},
+                                           'auto:' + identity(name.casefold()))['project']
 
     def classify(self, payload: dict) -> dict:
         version = text_field(payload.get('versionId'), '版本 ID', 200, required=True)
@@ -91,7 +102,7 @@ class AssistantState:
         doc = self.db.documents.find_one({'_id': version, 'status': 'active'}, {'rootId': 1})
         require(doc, '记录已发生变化，请刷新后重试', 409)
         if name:
-            name = self._project(name)
+            name = self._project(name)['name']
         self.labels.update_one({'_id': version}, {'$set': {'project': name, 'manual': True,
                                                           'rootId': doc['rootId'], 'updatedAt': utcnow()}}, upsert=True)
         return {'project': name}
@@ -100,7 +111,8 @@ class AssistantState:
         ids = [v for v in row['sourceIds'] if v in sources]
         if not ids:
             return
-        name = self._canonical(row['name']) or row['name']
+        existing = self._canonical(row['name'])
+        name = existing['name'] if existing else row['name']
         assigned = []
         for vid in ids:
             doc_id = sources[vid]['documentId']
@@ -116,10 +128,8 @@ class AssistantState:
                     continue
             assigned.append(vid)
         if assigned:
-            name = self._project(name)
-            self.db.review_projects.update_one({'name': name, 'assistantAt': {'$not': {'$gt': started}}},
-                                               {'$set': {'assistantSummary': row['summary'],
-                                                         'sourceIds': assigned, 'assistantAt': started}})
+            project = existing or self._project(name)
+            self.projects.maintain(row.get('projectId') or project['id'], row, assigned, started)
 
     @staticmethod
     def _task(row: dict) -> dict:
@@ -174,24 +184,7 @@ class AssistantState:
                                               'observed:' + identity(obs['context'], obs['value']))
 
     def project_list(self) -> list[dict]:
-        rows = list(self.db.review_projects.find().sort([('assistantAt', -1), ('_id', -1)]).limit(60))
-        by_name = {row['name']: [] for row in rows}
-        # Manual changes are authoritative, including a move to a project with no summary yet.
-        labels = self.labels.find({'project': {'$in': list(by_name)}}, {'project': 1}).sort('updatedAt', -1)
-        for label in labels:
-            latest = by_name[label['project']]
-            if len(latest) < 12:
-                latest.append(label['_id'])
-        projects = []
-        for row in rows:
-            projects.append({'name': row['name'], 'summary': row.get('assistantSummary', ''),
-                             'sourceIds': by_name[row['name']]})
-        projects = with_sources(self.db, projects)
-        for row, project in zip(rows, projects):
-            if not any(source['versionId'] in row.get('sourceIds', []) for source in project['sources']):
-                project['summary'] = ''
-            project.pop('sourceIds')
-        return projects
+        return self.projects.overview()
 
     def task_list(self) -> list[dict]:
         active = self.tasks.find({'status': {'$in': ['open', 'waiting', 'paused']}}).sort('updatedAt', -1).limit(100)

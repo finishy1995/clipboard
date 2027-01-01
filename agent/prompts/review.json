@@ -11,9 +11,13 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "summary", "sourceIds"],
+        "required": ["name", "description", "aliases", "status", "details", "summary", "sourceIds"],
         "properties": {
           "name": {"type": "string"},
+          "description": {"type": "string", "maxLength": 160},
+          "aliases": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 80}},
+          "status": {"type": "string", "enum": ["active", "paused", "archived"]},
+          "details": {"type": "string", "maxLength": 4000},
           "summary": {"type": "string"},
           "sourceIds": {"type": "array", "items": {"type": "string"}}
         }

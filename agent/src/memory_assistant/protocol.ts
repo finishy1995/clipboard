@@ -1,21 +1,31 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 
-const kinds = ['ask', 'note', 'day', 'week', 'answer'] as const;
+const kinds = ['ask', 'note', 'day', 'week', 'answer', 'project'] as const;
 type Kind = typeof kinds[number];
 
 const version = z.object({
   id: z.string().min(1), text: z.string(), target: z.string().nullish(),
 });
+const note = version.extend({
+  capturedAt: z.string(), project: z.string().optional(), imageText: z.string().optional(),
+  description: z.string().optional(),
+});
+const project = z.object({
+  id: z.string().min(1), name: z.string(), description: z.string(), aliases: z.array(z.string()),
+  status: z.enum(['active', 'paused', 'archived']),
+});
 const input = z.object({
   kind: z.enum(kinds),
   now: z.string().min(1),
   period: z.string().optional(),
-  notes: z.array(version.extend({
-    capturedAt: z.string(), project: z.string().optional(), imageText: z.string().optional(),
-    description: z.string().optional(),
+  notes: z.array(note).default([]),
+  selectProjects: z.boolean().optional(),
+  projectLimit: z.number().int().nonnegative().optional(),
+  projects: z.array(project).default([]),
+  projectDetails: z.array(project.extend({
+    details: z.string(), summary: z.string(), lockedFields: z.array(z.string()), notes: z.array(note),
   })).default([]),
-  projects: z.array(z.object({ name: z.string(), summary: z.string() })).default([]),
   tasks: z.array(z.object({
     id: z.string(), title: z.string(), project: z.string(), status: z.string(), reason: z.string(),
   })).default([]),
@@ -35,10 +45,12 @@ export function decode(text: string): Packet {
   try {
     if (Buffer.byteLength(text) <= 2 * 1024 * 1024) {
       const packet = input.parse(JSON.parse(text));
+      if (packet.selectProjects && packet.projectLimit === undefined) throw new Error();
       switch (packet.kind) {
         case 'ask': if (packet.question) return packet; break;
         case 'note': if (packet.notes.length) return packet; break;
         case 'answer': if (packet.feedback) return packet; break;
+        case 'project': if (packet.context.some(text => text.trim())) return packet; break;
         case 'day':
         case 'week': if (packet.period) return packet; break;
       }
@@ -68,11 +80,17 @@ function compile(kind: Kind) {
 }
 
 export const protocols = new Map(kinds.map(kind => [kind, compile(kind)]));
+export const projectSelectionPrompt = asset('select_projects.txt');
 
 export function checkedReply(packet: Packet, text: string): string {
   try {
     const value = protocols.get(packet.kind)!.validate.parse(JSON.parse(text)) as Record<string, unknown>;
     const ids = new Set([...packet.notes, ...packet.schedule].map(row => row.id));
+    if (packet.kind === 'ask') {
+      for (const project of packet.projectDetails) {
+        for (const note of project.notes) ids.add(note.id);
+      }
+    }
     const groups = ['projects', 'questions', 'tasks'].flatMap(key =>
       (value[key] ?? []) as Record<string, unknown>[]);
     if ([value, ...groups].some(row => (row.sourceIds as string[]).some(id => !ids.has(id)))) {
