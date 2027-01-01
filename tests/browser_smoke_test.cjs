@@ -933,7 +933,8 @@ async function tasksAndCalendar(browser) {
 async function providerSettings(browser) {
   const { page, context, errors } = await prepare(browser, { width: 320, height: 780 });
   await page.goto(BASE + '?page=settings-analysis');
-  await page.getByText('尚未连接 OpenAI 官方统计').waitFor();
+  await page.getByText('尚未连接官方统计').waitFor();
+  await page.getByText(/OPENAI_ADMIN_KEY 或 Poe 官方接口/).waitFor();
   const multi = page.getByRole('switch', { name: '启用多活' });
   const aux = page.getByLabel('启用 aux');
   const priority = page.getByLabel('aux 优先级');
