@@ -33,6 +33,38 @@ def apply(client, question, result):
     return client.put(f"{ANSWERS}/{question['id']}/result", headers=ASSISTANT, json=result)
 
 
+@pytest.mark.parametrize('prompt,expected', [
+    ('两条记录属于同一个项目吗？', ['是', '否']),
+    ('是否需要提前一天提醒？', ['需要', '不需要']),
+    ('这里指的是「本地记忆库」，还是「云端记忆」？', ['本地记忆库', '云端记忆']),
+    ('当前方案是保留、合并还是停用？', ['保留', '合并', '停用']),
+    ('迁移进展如何？', ['还没开始', '进行中', '暂缓', '已完成']),
+    ('准确的订单号是什么？', []),
+    ('能否告诉我会议定在几号？', []),
+])
+def test_question_choices_when_assistant_returns_none(secured, prompt, expected):
+    question = ask(secured, create(secured, '待核实'), prompt, options=[])
+    assert question['options'] == expected
+    assert secured.get(QUESTIONS).json()['questions'][0]['options'] == expected
+    assert respond(secured, question, action='answer', text='用自己的话回答').is_success
+
+
+def test_existing_pending_question_can_be_answered_by_choice_without_rewriting_on_read(secured, db):
+    question = ask(secured, create(secured, '会议'), '需要提醒吗？', options=['提前一天', '提前一周'])
+    assert question['options'] == ['提前一天', '提前一周']
+    key = {'_id': question['id']}
+    db.assistant_questions.update_one(key, {'$set': {'options': []}})
+    [pending] = secured.get(QUESTIONS).json()['questions']
+    assert pending['options'] == ['需要', '不需要']
+    assert db.assistant_questions.find_one(key)['options'] == []
+    assert respond(secured, pending, action='answer', option='未知').status_code == 400
+    for _ in range(2):
+        assert respond(secured, pending, action='answer', option='不需要').is_success
+    [saved] = secured.get(ANSWERS, headers=ASSISTANT).json()['answers']
+    assert saved['options'] == pending['options']
+    assert saved['answer'] == {'option': '不需要', 'text': ''}
+
+
 def test_question_answer_permissions_and_private_learning(secured, db):
     image = upload(secured, b'abc', 'image.png', 'image/png')
     doc = create(secured, '1203', [image['id']])

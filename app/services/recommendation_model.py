@@ -13,6 +13,7 @@ from pymongo.database import Database
 from ..config import MB, ModelProvider, Settings
 from ..core import ApiError, new_id, text_field
 from ..filestore import FileStore
+from .ask_budget import AskBudget
 from .memory_providers import RemoteError, remote_json
 from .model_routing import ModelRouter
 
@@ -190,7 +191,8 @@ class RecommendationModel:
         self.max_bytes = settings.max_content_bytes
         self.router = ModelRouter(settings, db)
 
-    def _request(self, timeout: int, payload: dict, *, image: bool = False, preferred: str = '') -> dict:
+    def _request(self, timeout: int, payload: dict, *, image: bool = False, preferred: str = '',
+                 turn: AskBudget | None = None) -> dict:
         selecting = 'tools' in payload
 
         def send(provider: ModelProvider, budget: int) -> dict:
@@ -203,8 +205,12 @@ class RecommendationModel:
             if provider.id != 'openai' or not provider.model.startswith('gpt-6.'):
                 body.pop('reasoning', None)
             body['model'] = provider.model
+            if turn:
+                reserved = turn.start(body, provider.api, payload['text']['format']['name'] == 'ask_tools')
             response = remote_json('模型服务', provider.base_url + path, timeout=budget,
                                    headers={'Authorization': 'Bearer ' + provider.key}, json=body)
+            if turn:
+                turn.settle(reserved, response)
             try:
                 result = _output(response, chat, selecting and provider.api != 'chat_json')
                 if not isinstance(result, dict):
@@ -219,11 +225,13 @@ class RecommendationModel:
                     result['_provider'] = provider.id
                 elif not set(payload['text']['format']['schema']['required']) <= result.keys():
                     raise ValueError
+                if turn:
+                    turn.preferred = provider.id
                 return result
             except (KeyError, IndexError, TypeError, ValueError, AttributeError):
                 raise RemoteError('助理未能选择候选项目' if selecting else '模型未返回完整的整理结果') from None
 
-        return self.router.call(send, timeout, image=image, preferred=preferred)
+        return self.router.call(send, timeout, image=image, preferred=turn.preferred if turn else preferred)
 
     def select_projects(self, payload: dict) -> tuple[dict, dict]:
         tool = {'type': 'function', 'name': PROJECT_TOOL, 'strict': True, 'parameters': {
@@ -239,13 +247,17 @@ class RecommendationModel:
         return json.loads(call['arguments']), call
 
     def _generate(self, name: str, schema: dict, instructions: str, parts: list[dict],
-                  tool_results: list[dict] | None = None, preferred: str = '') -> dict:
+                  tool_results: list[dict] | None = None, preferred: str = '', *, turn: AskBudget | None = None) -> dict:
         return self._request(180, {
-            'reasoning': {'effort': 'low' if name == 'ask' else 'medium'},
+            'reasoning': {'effort': 'low' if name in ('ask', 'ask_tools') else 'medium'},
             'store': False, 'instructions': instructions,
             'input': [{'role': 'user', 'content': parts}, *(tool_results or [])],
             'text': {'format': {'type': 'json_schema', 'name': name, 'strict': True, 'schema': schema}},
-        }, image=name == 'image_description', preferred=preferred)
+        }, image=name == 'image_description', preferred=preferred, turn=turn)
+
+    def ask(self, name: str, schema: dict, prompt: str, packet: dict, turn: AskBudget) -> dict:
+        text = json.dumps(packet, ensure_ascii=False, separators=(',', ':'))
+        return self._generate(name, schema, prompt, [{'type': 'input_text', 'text': text}], turn=turn)
 
     def describe(self, images: list[dict], content: str = '') -> str:
         parts = [{'type': 'input_text', 'text': content[:4000]}] if content.strip() else []

@@ -66,6 +66,7 @@ def main() -> None:
                         api_token_hashes=hash_token(OWNER), assistant_token_hashes=hash_token(ASSISTANT))
     db = mongomock.MongoClient(tz_aware=True).get_database('browser_smoke')
     if args.recommendations:
+        from app.services import recommendation_model
         from app.services.memory_providers import AtlasMemory
         from app.services.recommendation_model import RecommendationModel
 
@@ -81,13 +82,20 @@ def main() -> None:
 
         RecommendationModel.select_projects = Mock(side_effect=select_projects)
 
-        def offline(name, schema, prompt, parts, tool_results=None, preferred=''):
+        def offline(name, parts):
             if name == 'image_description':
                 return {'description': '示例图片'}
             packet = json.loads(parts[0]['text'])
+            tools = {'read_notes': [], 'read_projects': [], 'read_schedule': False, 'read_tasks': False}
+            if name == 'ask_tools':
+                tools.update(read_notes=[n['id'] for n in packet['catalog'][:1]], read_tasks=True)
+                return {'tools': tools, 'searches': []}
             ids = [n['id'] for n in packet['notes'][:1]]
             if name == 'ask':
-                return {'answer': '周五讨论搜索改进。', 'sourceIds': ids, 'searches': [], 'profileChanges': []}
+                reply = {'answer': '周五讨论搜索改进。', 'sourceIds': ids, 'searches': [], 'profileChanges': []}
+                if 'catalog' in packet:
+                    reply['tools'] = tools
+                return reply
             output = {'projects': [], 'tasks': [], 'questions': [], 'observations': [], 'resolved': [],
                       'summary': '整理完毕', 'suggestions': [], 'sourceIds': ids}
             if name in ('day', 'week'):
@@ -104,11 +112,20 @@ def main() -> None:
                                'status': 'active'}],
                     tasks=[{'id': '', 'title': '准备搜索改进方案', 'project': '搜索优化', 'status': 'open',
                             'reason': '周五讨论', 'sourceIds': ids}],
-                    questions=[{'question': '要整理搜索场景吗？', 'context': '搜索优化', 'options': ['好', '不用'],
+                    questions=[{'question': '需要整理搜索场景吗？', 'context': '搜索优化', 'options': [],
                                 'sourceIds': ids}])
+                if not packet['recommend']:
+                    # The second pass may omit the project after the text was rewritten.
+                    output['projects'] = []
             return output
 
-        RecommendationModel._generate = Mock(side_effect=offline)
+        def offline_response(*args, **kwargs):
+            body = kwargs['json']
+            result = offline(body['text']['format']['name'], body['input'][0]['content'])
+            return {'status': 'completed', 'output': [{'type': 'message', 'content': [
+                {'type': 'output_text', 'text': json.dumps(result)}]}]}
+
+        recommendation_model.remote_json = offline_response
     app = create_app(settings, db, BrowserOss(root / 'mock-objects') if args.oss else None)
     shell_files = {
         '/': ('static/index.html', 'dist/index.html', 'text/html; charset=utf-8'),

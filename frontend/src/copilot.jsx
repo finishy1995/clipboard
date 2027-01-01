@@ -114,7 +114,19 @@ function ProfileChanges({ changes, profileLink }) {
   </section>;
 }
 
-export function Copilot({ active, revision, onDirty, profileLink, children }) {
+const toolLabels = { read_notes: '笔记', read_projects: '项目', read_tasks: '事项', read_schedule: '日程' };
+
+function Retrieval({ info }) {
+  if (!info) return null;
+  const tools = info.tools.map(key => toolLabels[key]).filter(Boolean);
+  return <small className="retrieval">
+    {tools.length > 0 && '查阅' + tools.join('、') + ' · '}
+    {info.searchRounds > 0 && '补查 ' + info.searchRounds + ' 轮 · '}
+    模型调用 {info.calls} 次
+  </small>;
+}
+
+export function Copilot({ active, revision, onDirty, profileLink }) {
   const { data, pending, update, retry } = useRead(active ? '/api/copilot' : null, revision);
   const [section, setSection] = useState('tasks');
   const { busy, write, error } = useWrite();
@@ -148,7 +160,7 @@ export function Copilot({ active, revision, onDirty, profileLink, children }) {
     return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', expire); };
   }, [data, busy, threadId, update]);
 
-  if (!data) return <><div hidden={!active}>{pending}</div>{children}</>;
+  if (!data) return pending;
   const messages = data.messages;
   const turns = messages.filter(row => row.threadId === threadId);
   const digest = data.reviews.find(row => row.kind === 'day' && row.suggestions?.length);
@@ -187,6 +199,7 @@ export function Copilot({ active, revision, onDirty, profileLink, children }) {
           <pre>{row.answer}</pre>
           <ProfileChanges changes={row.profileChanges} profileLink={profileLink} />
           <Citations sources={row.sources} />
+          <Retrieval info={row.retrieval} />
         </div>
       </article>)}
     </div>}
@@ -222,7 +235,6 @@ export function Copilot({ active, revision, onDirty, profileLink, children }) {
     {history && <Threads messages={messages} close={() => setHistory(false)}
       select={id => { setHistory(false); setThreadId(id); }} />}
   </section>
-    {children}
     <Overview {...{ data, section, setSection, profileLink }} />
   </>;
 }

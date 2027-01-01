@@ -18,6 +18,7 @@ from .documents import DocumentService
 from .evidence import excerpt, with_sources
 from .google_calendar import document_content
 from .llm_usage import ModelUsage
+from .local_ask import LocalAsk, initial_terms
 from .memory_providers import AtlasMemory, RemoteError, recall_context
 from .profile_updates import proposals
 from .project_profiles import membership, version_projects
@@ -262,6 +263,11 @@ class Copilot:
             ids.extend(d['versionId'] for d in page['documents'])
         return ids
 
+    def recent_note_ids(self) -> list[str]:
+        return [d['_id'] for d in self.db.documents.find(
+            {'status': 'active', 'source.kind': {'$nin': ['garmin', 'google_calendar']}},
+            {'_id': 1}).sort('revisedAt', -1).limit(8)]
+
     def _ask(self, question: str, history: list[dict]) -> dict:
         changes = list(self.db.profile_items.find({'protected': True},
                                                  {'updatedAt': 1, 'sourceIds': 1, 'priorSourceIds': 1}))
@@ -274,26 +280,33 @@ class Copilot:
         if _historical_lookup(question):
             excluded.clear()
         hints, ids = self.recall(question)
-        terms = re.findall(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{1,29}|[\u4e00-\u9fff]{2,30}', question)[:3]
+        if self.settings.aae_workspace_id:
+            terms = re.findall(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{1,29}|[\u4e00-\u9fff]{2,30}', question)[:3]
+        else:
+            terms = initial_terms(question)
         ids += self._search(terms)
         ids += [v for m in history for v in m['sourceIds']]
-        ids += [d['_id'] for d in self.db.documents.find(
-            {'status': 'active', 'source.kind': {'$nin': ['garmin', 'google_calendar']}},
-            {'_id': 1}).sort('revisedAt', -1).limit(8)]
-        packet = self.packet('ask', self._notes([v for v in ids if v not in excluded], terms), hints)
-        packet['notes'] = [n for n in packet['notes'] if n['id'] not in excluded]
-        packet['schedule'] = [n for n in packet['schedule'] if n['id'] not in excluded]
-        ids = [n['id'] for n in packet['notes']]
-        packet.update(question=question, extended=False, history=[
-            {'question': m['question'], 'answer': m['answer'][:2000]} for m in reversed(history)])
-        result = self.run(packet)
-        searches = text_terms(result.get('searches', []), '检索词')[:3]
-        if searches:
-            # The only secondary tool the runtime can request is bounded literal search.
-            terms = [s[:30] for s in searches]
-            more = [v for v in self._search(terms) if v not in excluded]
-            packet.update(extended=True, notes=self._notes(more + ids, terms))
+        turns = [{'question': m['question'], 'answer': m['answer'][:2000]} for m in reversed(history)]
+        stats = None
+        if self.settings.aae_workspace_id:
+            # Preserve the deployed workspace's single follow-up protocol.
+            ids.extend(self.recent_note_ids())
+            packet = self.packet('ask', self._notes([v for v in ids if v not in excluded], terms), hints)
+            packet['notes'] = [n for n in packet['notes'] if n['id'] not in excluded]
+            packet['schedule'] = [n for n in packet['schedule'] if n['id'] not in excluded]
+            ids = [n['id'] for n in packet['notes']]
+            packet.update(question=question, extended=False, history=turns)
             result = self.run(packet)
+            searches = text_terms(result.get('searches', []), '检索词')[:3]
+            if searches:
+                # The only secondary tool the runtime can request is bounded literal search.
+                terms = [s[:30] for s in searches]
+                more = [v for v in self._search(terms) if v not in excluded]
+                packet.update(extended=True, notes=self._notes(more + ids, terms))
+                result = self.run(packet)
+        else:
+            local = LocalAsk(self, utcnow().astimezone(self.zone), question, turns, ids, terms, hints, excluded)
+            result, packet, stats = local.run()
         answer = text_field(result.get('answer'), '回复', 16000, required=True)
         sources = text_terms(result.get('sourceIds'), '引文')
         seen = {n['id'] for n in packet['notes'] + packet['schedule']}
@@ -303,6 +316,8 @@ class Copilot:
         require(count == len(sources), '引用版本已变化')
         changes = proposals(result.get('profileChanges'), packet)
         reply = {'answer': answer, 'sourceIds': sources}
+        if stats:
+            reply['retrieval'] = stats
         if changes:
             reply['profilePlan'] = changes
         return reply
@@ -353,7 +368,7 @@ class Copilot:
         return [{'id': m['_id'], 'threadId': m['threadId'], 'createdAt': iso(m['createdAt']),
                  'expiresAt': iso(m['createdAt'] + timedelta(days=1)),
                  'question': m['question'], 'answer': m['answer'], 'sources': m['sources'],
-                 'profileChanges': m.get('profileChanges', [])}
+                 'profileChanges': m.get('profileChanges', []), 'retrieval': m.get('retrieval')}
                 for m in with_sources(self.db, rows)]
 
     def overview(self) -> dict:

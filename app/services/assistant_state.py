@@ -120,7 +120,7 @@ class AssistantState:
                 '记录已发生变化，请刷新后重试', 409)
         return fields if multiple else {'project': fields['project']}
 
-    def assign_projects(self, rows: list[dict], sources: dict, started) -> None:
+    def assign_projects(self, rows: list[dict], sources: dict, started, *, keep_existing: bool = False) -> None:
         # A single write per version prevents later rows from replacing earlier memberships.
         if not rows:
             return
@@ -138,6 +138,10 @@ class AssistantState:
             if manual:
                 self.labels.update_one({'_id': vid}, {'$setOnInsert': membership(project_names(manual)) | {
                     'rootId': root, 'manual': True, 'updatedAt': manual['updatedAt']}}, upsert=True)
+            elif keep_existing:
+                # Reprocessing an accepted rewrite may fill a gap, but must not reclassify it.
+                self.labels.update_one({'_id': vid}, {'$setOnInsert': membership(names) | {
+                    'rootId': root, 'updatedAt': started}}, upsert=True)
             else:
                 try:
                     self.labels.update_one({'_id': vid, 'manual': {'$ne': True}, 'updatedAt': {'$not': {'$gt': started}}},
@@ -187,7 +191,7 @@ class AssistantState:
             if not self.tasks.find_one({'identity': signature}):
                 raise
 
-    def apply(self, result: dict, kind: str, started) -> None:
+    def apply(self, result: dict, kind: str, started, *, keep_projects: bool = False) -> None:
         ids = [vid for part in ('projects', 'tasks', 'questions') for row in result[part] for vid in row['sourceIds']]
         sources = source_map(self.db, ids)
         if result.get('weeklyReview'):
@@ -197,7 +201,7 @@ class AssistantState:
                 if all(row['name'] in links.get(v, []) for v in row['sourceIds']):
                     self.projects.maintain(row['projectId'], row, row['sourceIds'], started)
         else:
-            self.assign_projects(result['projects'], sources, started)
+            self.assign_projects(result['projects'], sources, started, keep_existing=keep_projects)
         for row in result['tasks']:
             if all(v in sources for v in row['sourceIds']):
                 self._apply_task(row, started, weekly=kind == 'week')

@@ -47,7 +47,11 @@
         "required": ["question", "options", "sourceIds", "context"],
         "properties": {
           "question": {"type": "string"},
-          "options": {"type": "array", "items": {"type": "string"}},
+          "options": {
+            "type": "array", "maxItems": 4,
+            "description": "默认提供 2～4 个可直接点选的具体回答。只在无法给出合理候选时留空。",
+            "items": {"type": "string", "maxLength": 80}
+          },
           "sourceIds": {"type": "array", "items": {"type": "string"}},
           "context": {"type": "string"}
         }

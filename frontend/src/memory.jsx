@@ -5,7 +5,21 @@ import { Arrow, Icon, ReadState } from './shared.jsx';
 
 const PAGE_CACHE_LIMIT = 6;
 
-export const Memory = memo(function Memory({ active, revision, actions, section, navigate, pageUrl }) {
+export function Memory({ active, all, revision, actions, navigate }) {
+  return <section hidden={!active} aria-labelledby="memory-heading">
+    <header className="page-heading">
+      <h1 id="memory-heading">回忆</h1>
+      <div className="segments" role="group" aria-label="回忆视图">
+        <button type="button" aria-pressed={!all} onClick={event => navigate(event, 'recall')}>置顶</button>
+        <button type="button" aria-pressed={all} onClick={event => navigate(event, 'memory')}>全部</button>
+      </div>
+    </header>
+    <MemoryList active={active && !all} section="pinned" {...{ revision, actions }} />
+    <MemoryList active={active && all} section="all" {...{ revision, actions }} />
+  </section>;
+}
+
+const MemoryList = memo(function MemoryList({ active, revision, actions, section }) {
   const pinned = section === 'pinned';
   const [input, setInput] = useState('');
   const [composing, setComposing] = useState(false);
@@ -68,19 +82,8 @@ export const Memory = memo(function Memory({ active, revision, actions, section,
     document.getElementById('memory-heading')?.scrollIntoView({ block: 'start' });
   }
 
-  return <section aria-labelledby="memory-heading" className={pinned ? 'assistant-pins' : 'all-memories'}>
-    <header className="page-heading">
-      {pinned ? <>
-        <h2 id="memory-heading"><Icon name="pin" />置顶记忆</h2>
-        <button type="button" className="text-button" onClick={event => navigate(event, 'memory')}>
-          查看全部记忆<Icon name="right" />
-        </button>
-      </> : <>
-        <h1 id="memory-heading">全部记忆</h1>
-        <a href={pageUrl('assistant')} onClick={event => navigate(event, 'assistant')}><Icon name="left" />返回助理</a>
-      </>}
-    </header>
-    <form role="search" hidden={pinned && !input && !current?.documents.length} className="search" onSubmit={event => {
+  return <>
+    <form role="search" className="search" onSubmit={event => {
       event.preventDefault();
       if (!composing) {
         setQuery(input.trim());
@@ -110,5 +113,5 @@ export const Memory = memo(function Memory({ active, revision, actions, section,
       <Arrow direction="right" label="下一页" disabled={loading || !current?.nextCursor}
         onClick={() => changePage([...pageStack, current.nextCursor])} />
     </nav>}
-  </section>;
+  </>;
 });

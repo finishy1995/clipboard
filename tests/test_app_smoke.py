@@ -20,6 +20,13 @@ def test_app_shell_carries_version(client):
     assert client.get('/openapi.json').json()['info']['version'] == __version__
 
 
+def test_recall_and_existing_all_memories_links_load_app_shell(client):
+    shell = client.get('/').content
+    for page in ('recall', 'memory'):
+        response = client.get('/', params={'page': page})
+        assert response.status_code == 200 and response.content == shell
+
+
 def test_openapi_docs(client):
     paths = client.get('/openapi.json').json()['paths']
     assert '/api/ingest' in paths and '/api/uploads/{upload_id}' in paths

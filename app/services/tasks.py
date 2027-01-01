@@ -5,6 +5,7 @@ from pymongo.database import Database
 
 from ..config import Settings
 from ..core import require, utcnow, validate_schedule
+from .ask_budget import ASK_LIMITS, ask_limits, validate_limits
 from .calendar_worker import CalendarWorker
 from .model_routing import routing, validate_routing
 
@@ -20,7 +21,7 @@ class TaskSettings:
         return {'schedule': daily, 'weeklySchedule': row.get('weeklySchedule', daily),
                 'weeklyWeekday': row.get('weeklyWeekday', 0), 'timezone': self.calendar.zone.key,
                 'configured': self.config.recommendations_configured, 'workspace': bool(self.config.aae_workspace_id),
-                **routing(self.config, row)}
+                **routing(self.config, row), **ask_limits(row)}
 
     def analysis_due(self) -> dict:
         local = utcnow().astimezone(self.calendar.zone)
@@ -50,7 +51,7 @@ class TaskSettings:
         if task == 'backup':
             fields.update({'checkFrequency', 'checkWeekday'})
         else:
-            fields.update({'weeklySchedule', 'weeklyWeekday', 'multiActive', 'providers'})
+            fields.update({'weeklySchedule', 'weeklyWeekday', 'multiActive', 'providers', *ASK_LIMITS})
         require(payload and payload.keys() <= fields, '请提供有效的任务设置，备份和 AI 助理必须开启')
         for key in ('schedule', 'weeklySchedule'):
             if key in payload:
@@ -63,6 +64,7 @@ class TaskSettings:
             if 'schedule' in payload and 'weeklySchedule' not in payload:
                 payload['weeklySchedule'] = self.analysis_plan()['weeklySchedule']
             validate_routing(self.config, payload)
+            validate_limits(payload)
         if 'checkFrequency' in payload:
             require(payload['checkFrequency'] in ('daily', 'weekly', 'monthly'), '检查频次须为每天、每周或每月')
         if 'checkWeekday' in payload:

@@ -27,6 +27,7 @@
 .question-text { scroll-margin-block: calc(75px + env(safe-area-inset-top)) calc(84px + env(safe-area-inset-bottom)); }
 .question-text + form { margin-top: 14px; }
 .assistant-turn { margin-bottom: 18px; scroll-margin-top: calc(80px + env(safe-area-inset-top)); }
+.assistant-turn .retrieval { display: block; margin-top: 10px; color: var(--muted); }
 .assistant-turn .asked {
   margin: 0 0 10px auto; width: fit-content; max-width: 90%; white-space: pre-wrap;
   padding: 10px 15px; border-radius: 16px 16px 3px; color: var(--accent-strong); background: var(--accent-soft);
@@ -101,15 +102,6 @@ button.project-badge {
   .assistant-input .primary { min-width: 62px; }
 }
 
-.assistant-pins { margin: 20px 0; }
-.assistant-pins .page-heading { margin-bottom: 10px; }
-.assistant-pins h2, .all-memories .page-heading a {
-  display: inline-flex; align-items: center; gap: 6px; text-decoration: none;
-}
-.assistant-pins h2 svg { color: var(--accent); }
-.assistant-pins .search { margin-bottom: 12px; }
-.assistant-pins .read-state { padding: 12px 0; }
-.assistant-pins .text-button, .all-memories .page-heading a { font-size: .9rem; }
 .review-views { display: flex; margin-bottom: 16px; }
 .review-views button { flex: 1; }
 .source-membership { margin: 8px 0 14px; }
@@ -121,7 +113,9 @@ button.project-badge {
 .project-selection { font-size: .9rem; }
 .add-membership { white-space: normal; overflow-wrap: anywhere; }
 
-.provider-settings { display: grid; gap: 10px; border-top: 1px solid var(--line); padding-top: 16px; }
+.provider-settings, .ask-limits { display: grid; gap: 10px; border-top: 1px solid var(--line); padding-top: 16px; }
+.ask-limits .task-row small { display: block; margin-top: 3px; }
+.ask-limits .task-row input { width: 104px; text-align: right; }
 .provider-columns, .provider-row { display: grid; grid-template-columns: minmax(0, 1fr) 70px; align-items: center; gap: 8px; }
 .provider-columns { margin-top: 8px; color: var(--muted); font-size: .82rem; }
 .provider-columns span:last-child { text-align: center; }

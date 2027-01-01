@@ -4,8 +4,7 @@ import { byteLength, formatShortTime, formatTime, randomKey } from './format.js'
 import { MAX_TEXT_BYTES } from './composer-draft.js';
 import { Postpone } from './postpone.jsx';
 import { Classification, projectNames } from './private.jsx';
-import { ProjectEditor } from './projects.jsx';
-import { RecommendationDialog } from './recommendations.jsx';
+import { canReview, RecommendationDialog } from './recommendations.jsx';
 import { DocumentContent, Highlight, Icon, Modal, ReadState, useWorkspace } from './shared.jsx';
 
 async function copyText(text) {
@@ -163,10 +162,8 @@ export const DocumentCard = memo(function DocumentCard({ doc, query, actions, ta
         catch (error) { notify(error.message, true); }
       }}><Icon name="copy" />复制</button>}
       <button type="button" onClick={() => edit(doc)}><Icon name="edit" />编辑</button>
-      {doc.manualProcessing && <button type="button" onClick={() => actions.recommendations(doc)}>
-        <Icon name="sparkle" />{doc.manualProcessing === 'remember' ? '记忆同步' : '整理推荐'}</button>}
-      {!target && <button type="button" onClick={() => actions.mark({ documentId: doc.id, versionId: doc.versionId,
-        excerpt: doc.content.slice(0, 140) })}><Icon name="project" />加入项目</button>}
+      {canReview(doc) && <button type="button" onClick={() => actions.recommendations(doc)}>
+        <Icon name="sparkle" />整理推荐</button>}
       {doc.version > 1 && <button type="button" onClick={() => history(doc)}><Icon name="history" />历史版本</button>}
       <button type="button" className={doc.pinned ? 'active' : ''} aria-label={doc.pinned ? '取消置顶这条记忆' : '置顶这条记忆'}
         disabled={Boolean(pinning)} onClick={() => togglePin(doc)}><Icon name="pin" />{doc.pinned ? '取消置顶' : '置顶'}</button>
@@ -174,13 +171,12 @@ export const DocumentCard = memo(function DocumentCard({ doc, query, actions, ta
   </article>;
 });
 
-export function useDocumentActions({ changed: invalidateMemory, notify, onEditing, onEditDirty, goalWeeks }) {
+export function useDocumentActions({ changed: invalidateMemory, notify, onEditing, onEditDirty, onDecided, goalWeeks }) {
   const [editing, setEditing] = useState(null);
   const [postponing, setPostponing] = useState(null);
   const [history, setHistory] = useState(null);
   const [recommendations, setRecommendations] = useState(null);
   const [pinning, setPinning] = useState(null);
-  const [mark, setMark] = useState(null);
   const [classifying, setClassifying] = useState(null);
   const { updateDocument, refresh } = goalWeeks;
   const changed = useCallback(doc => {
@@ -215,7 +211,6 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
   const actions = useMemo(() => ({
     edit: doc => setEditing({ doc, text: doc.content }),
     postpone: setPostponing,
-    mark: setMark,
     classify: setClassifying,
     history: setHistory,
     recommendations: setRecommendations,
@@ -227,10 +222,13 @@ export function useDocumentActions({ changed: invalidateMemory, notify, onEditin
     reviewing: Boolean(recommendations),
     dialogs: <>
       {classifying && <Classification doc={classifying} close={() => setClassifying(null)} />}
-      {recommendations && <RecommendationDialog key={recommendations.versionId} doc={recommendations}
-        close={() => setRecommendations(null)} changed={changed} />}
-      {mark && <ProjectEditor record={mark} close={() => setMark(null)}
-        saved={(id, keepOpen) => { if (!keepOpen) setMark(null); }} />}
+      {recommendations && <RecommendationDialog key={recommendations.versionId} doc={recommendations} onDirty={onEditDirty}
+        close={() => setRecommendations(null)} decided={updated => {
+          onDecided(recommendations.versionId);
+          if (updated) changed(updated);
+          else { refresh(); invalidateMemory(); }
+          setRecommendations(null);
+        }} />}
       {postponing && <Postpone {...postponing} close={() => setPostponing(null)}
         updateDocument={updateDocument} refresh={refresh} />}
       {editing && <Edit edit={editing} setEdit={setEditing} close={() => setEditing(null)} changed={changed} />}

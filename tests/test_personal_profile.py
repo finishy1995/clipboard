@@ -294,8 +294,10 @@ def test_mongo_profile_revision_history_and_chat_replay(settings, real_db, monke
         cp = c.app.state.copilot
         monkeypatch.setattr(cp, 'recall', lambda query: ([], []))
         run = Mock(return_value={'answer': '明白', 'searches': [], 'sourceIds': [],
+                                 'tools': {'read_projects': [], 'read_notes': [], 'read_tasks': False,
+                                           'read_schedule': False},
                                  'profileChanges': [BASE | {'action': 'set', 'quote': CHANGE, 'value': '绿色'}]})
-        monkeypatch.setattr(cp, 'run', run)
+        monkeypatch.setattr(cp.model, 'ask', run)
         result = c.post(ASK, json={'question': CHANGE}, headers=KEY)
         [item] = result.json()['message']['profileChanges']
         assert c.post(ASK, json={'question': CHANGE}, headers=KEY).json() == result.json()

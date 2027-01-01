@@ -60,7 +60,10 @@ def path(doc):
 def structured_result(packet):
     ids = [note['id'] for note in packet['notes']]
     if packet['kind'] == 'ask':
-        return {'answer': '请先看这条记录', 'sourceIds': ids[:1], 'searches': [], 'profileChanges': []}
+        result = {'answer': '请先看这条记录', 'sourceIds': ids[:1], 'searches': [], 'profileChanges': []}
+        if 'catalog' in packet:
+            result['tools'] = {'read_projects': [], 'read_notes': [], 'read_tasks': False, 'read_schedule': False}
+        return result
     result = {'summary': '整理完成', 'sourceIds': ids, 'suggestions': [], 'projects': [], 'tasks': [],
               'questions': [], 'observations': [], 'resolved': []}
     if packet['kind'] == 'note':
@@ -217,6 +220,153 @@ def test_manual_recall_before_import_owner_confirmation_and_rollback(manual):
     assert worker.db.documents.count_documents({}) == 3
 
 
+def test_accept_edited_recommendation_saves_and_syncs_exact_text_once(manual):
+    c, worker, log = manual
+    attachment = upload(c, b'file', 'sample.txt', 'text/plain')
+    doc = create(c, ids=[attachment['id']])
+    url = path(doc)
+    run(worker)
+    choices = c.get(url).json()['recommendations']
+    selected = choices[1]['id']
+    edited = 'Memory 接入 GPT 聊天会话\n\n  - 考虑用 dots 压缩\n'
+    body = {'baseVersionId': doc['versionId'], 'recommendationId': selected, 'editedContent': edited}
+    headers = {'Idempotency-Key': 'accept:' + selected}
+    for invalid in ('', '  \n', None, 42, doc['content'], '\ud800'):
+        assert c.post(url + '/accept', content=json.dumps(body | {'editedContent': invalid})).status_code == 400
+    assert c.post(url + '/accept', json=body | {'editedContent': '好' * 70000}).status_code == 413
+    assert c.post(url + '/accept', json=body | {'recommendationId': 'missing'}).status_code == 409
+    assert c.get(url).json()['recommendations'] == choices
+    accepted = c.post(url + '/accept', json=body, headers=headers)
+    assert accepted.status_code == 201
+    saved = accepted.json()['document']
+    assert saved['manualProcessing'] == 'remember' and saved['content'] == edited
+    assert saved['files'] == doc['files'] and saved['version'] == 2
+    replay = c.post(url + '/accept', json=body, headers=headers)
+    assert replay.status_code == 200 and replay.json() == accepted.json()
+    assert c.post(url + '/accept', json=body | {'editedContent': '另一次修改'}, headers=headers).status_code == 409
+    versions = c.get(f"/api/documents/{doc['id']}/versions").json()['versions']
+    assert [v['content'] for v in versions] == [edited, doc['content']]
+    assert worker.jobs.find_one({'_id': doc['versionId']})['recommendations'] == choices
+    run(worker)
+    assert worker.sync_one() and worker.sync_one() and not worker.sync_one()
+    assert [packet['recommend'] for op, packet in log if op == 'note'] == [True, False]
+    assert [row['content'] for op, row in log if op == 'aae-add' and row['role'] == 'user'] == [edited.strip()]
+    assert c.get(url).json()['state'] == 'remembered'
+
+
+def test_accept_preserves_visible_projects_before_and_after_sync(manual, monkeypatch):
+    c, worker, _ = manual
+    doc = create(c)
+    base = doc['versionId']
+    url = path(doc)
+
+    def organize(packet):
+        if not packet['recommend']:
+            assert packet['notes'][0]['projects'] == ['Memory 系统', '开发', '项目时间线']
+        names = ['Memory 系统', '开发'] if packet['recommend'] else ['另一个项目']
+        return structured_result(packet) | {'projects': [
+            {'name': name, 'sourceIds': [packet['notes'][0]['id']], 'description': name, 'details': name}
+            for name in names]}
+
+    monkeypatch.setattr(worker.copilot, 'run', organize)
+    run(worker)
+    project = c.post('/api/projects', headers={'Idempotency-Key': 'timeline-project'},
+                     json={'name': '项目时间线', 'keywords': ['时间线']}).json()['project']
+    mark = {'documentId': doc['id'], 'versionId': base, 'kind': 'decision', 'reason': '先采用原方案'}
+    c.post(f"/api/projects/{project['id']}/entries", headers={'Idempotency-Key': 'timeline-mark'},
+           json=mark).raise_for_status()
+    names = ['Memory 系统', '开发', '项目时间线']
+    assert c.get('/api/documents/' + doc['id']).json()['document']['projects'] == names
+    selected = c.get(url).json()['recommendations'][0]['id']
+    body = {'baseVersionId': base, 'recommendationId': selected}
+    accepted = c.post(url + '/accept', json=body).json()['document']
+    assert accepted['projects'] == names and accepted['project'] == names[0]
+    vid = accepted['versionId']
+    assert not worker.db.assistant_labels.find_one({'_id': vid}).get('manual')
+    assert worker.db.project_entries.count_documents({}) == 1
+    assert worker.db.project_entries.find_one()['versionId'] == base
+    for name in names:
+        [card] = c.get('/api/documents', params={'section': 'all', 'view': 'card', 'q': name}).json()['documents']
+        assert card['versionId'] == vid and card['projects'] == names
+    run(worker)
+    assert c.get(url).json()['state'] == 'pending_sync'
+    assert worker.sync_one() and worker.sync_one() and not worker.sync_one()
+    assert c.get(url).json()['state'] == 'remembered'
+    assert c.get('/api/documents/' + doc['id']).json()['document']['projects'] == names
+    assert {p['name']: [s['versionId'] for s in p['sources']] for p in c.get('/api/copilot').json()['projects']} == {
+        name: [vid] for name in names}
+    c.post('/api/copilot/projects', json={'versionId': vid, 'projects': []}).raise_for_status()
+    assert c.post(url + '/accept', json=body).json()['document']['projects'] == []
+
+
+def test_startup_repairs_only_missing_accepted_memberships(manual, make_client):
+    c, worker, _ = manual
+    db = worker.db
+    doc = create(c)
+    run(worker)
+    choice = c.get(path(doc)).json()['recommendations'][0]
+    body = {'baseVersionId': doc['versionId'], 'recommendationId': choice['id']}
+    accepted = c.post(path(doc) + '/accept', json=body).json()['document']
+    # Simulate the old database with a single-project label on the original alone.
+    db.assistant_labels.insert_one({'_id': doc['versionId'], 'rootId': doc['id'], 'project': '原归属',
+                                    'updatedAt': utcnow()})
+    versions = list(db.documents.find())
+    restarted = make_client(**CONFIG)
+    restarted.headers.update(OWNER)
+    url = '/api/documents/' + doc['id']
+    assert restarted.get(url).json()['document']['projects'] == ['原归属']
+    assert restarted.get('/api/documents?q=原归属').json()['documents'][0]['versionId'] == accepted['versionId']
+    for projects in (['新归属'], []):
+        changes = {'versionId': accepted['versionId'], 'projects': projects}
+        restarted.post('/api/copilot/projects', json=changes).raise_for_status()
+        restarted.app.state.ingest.backfill_accepted_projects()
+        assert restarted.get(url).json()['document']['projects'] == projects
+    assert list(db.documents.find()) == versions
+
+
+def test_accept_and_reject_are_mutually_exclusive(manual):
+    c, worker, _ = manual
+    doc = create(c)
+    run(worker)
+    url = path(doc)
+    body = {'baseVersionId': doc['versionId']}
+    choice = c.get(url).json()['recommendations'][0]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        accept = pool.submit(c.post, url + '/accept', json=body | {'recommendationId': choice['id']})
+        reject = pool.submit(c.post, url + '/reject', json=body)
+    result = accept.result().status_code, reject.result().status_code
+    assert result in ((201, 409), (409, 200))
+    assert worker.db.documents.count_documents({}) == (2 if result[0] == 201 else 1)
+
+
+def test_reject_is_durable_version_bound_and_keeps_original_sync(manual):
+    c, worker, log = manual
+    doc = create(c)
+    url = path(doc)
+    body = {'baseVersionId': doc['versionId']}
+    assert c.post(url + '/reject', json=body).status_code == 409
+    run(worker)
+    selected = c.get(url).json()['recommendations'][0]['id']
+    assert c.post(url + '/reject', json={'baseVersionId': 'other'}).status_code == 409
+    for _ in range(2):
+        assert c.post(url + '/reject', json=body).json()['state'] == 'rejected'
+    assert worker.sync_one() and not worker.sync_one()
+    assert log[-2][1]['content'] == doc['content']
+    assert c.get(url).json()['recommendations'] == []
+    assert c.post(url + '/accept', json=body | {'recommendationId': selected}).status_code == 409
+    assert c.post(url + '/retry', json=body).status_code == 409
+    assert worker.db.documents.count_documents({}) == 1
+    current = c.get('/api/documents/' + doc['id']).json()['document']
+    assert current['content'] == doc['content'] and current['recommendationState'] == 'rejected'
+    assert c.get('/api/documents?section=all&view=card').json()['documents'] == [current]
+    new = c.post(f"/api/documents/{doc['id']}/versions", headers=WEB,
+                 json=body | {'content': '重新编辑'}).json()['document']
+    assert new['manualProcessing'] == 'recommend' and new['recommendationState'] == 'queued'
+    run(worker)
+    assert c.get(url).json()['state'] == 'ready'
+    assert c.post(url + '/reject', json=body).status_code == 409
+
+
 def test_manual_image_only_and_non_images_never_sent(manual):
     c, worker, log = manual
     image = c.post('/api/ingest?receipt=true', headers=WEB, files={'files': ('x.png', png(), 'image/png')})
@@ -326,7 +476,7 @@ def test_no_credentials_no_network_and_owner_only_access(make_client, monkeypatc
     doc = create(c, '新记录', key='waiting-01')
     url = path(doc)
     assert c.get(url).json()['state'] == 'unconfigured'
-    for method, suffix in [('GET', ''), ('POST', '/retry'), ('POST', '/accept')]:
+    for method, suffix in [('GET', ''), ('POST', '/retry'), ('POST', '/accept'), ('POST', '/reject')]:
         assert c.request(method, url + suffix, headers={'Authorization': 'Bearer test-helper'}).status_code == 403
         assert c.request(method, url + suffix, headers={'Authorization': ''}).status_code == 401
     assert not post.called

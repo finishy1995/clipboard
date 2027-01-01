@@ -214,6 +214,7 @@ def test_period_checkpoint_survives_interruption_without_repeating_the_model(ass
     assert worker.process_one() and not worker.process_one()
     assert [call.args[0]['stage'] for call in assistant.run.call_args_list] == ['records', 'brief']
     assert db.assistant_questions.count_documents({}) == 1
+    assert c.get('/api/questions').json()['questions'][0]['options'] == ['需要', '不需要']
     assert len(c.get(HOME).json()['reviews']) == 1
 
 

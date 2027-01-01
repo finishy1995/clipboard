@@ -197,10 +197,13 @@ export function Questions({ active, onDirty, revision }) {
                   onChange={() => choose({ option })} /> <span>{option}</span>
               </label>)}
             </div>}
-            {answer.option && <button type="button" className="text-button" onClick={() => choose({ option: '' })}>取消选择</button>}
-            <label htmlFor="answer-text" className="answer-label">{question.options.length ? '补充文字（也可以只填写文字）' : '回答'}</label>
-            <textarea id="answer-text" rows={3} maxLength={10000} value={answer.text}
-              onChange={event => choose({ text: event.target.value })} placeholder="写下你的回答…" />
+            <div className="answer-label">
+              <label htmlFor="answer-text">{question.options.length ? '补充文字（选填）' : '回答'}</label>
+              {answer.option && <button type="button" className="text-button" onClick={() => choose({ option: '' })}>取消选择</button>}
+            </div>
+            <textarea id="answer-text" rows={question.options.length ? 1 : 3} maxLength={10000} value={answer.text}
+              onChange={event => choose({ text: event.target.value })}
+              placeholder={question.options.length ? '也可以不选，直接写回答' : '写下你的回答…'} />
             <div className="actions question-actions">
               <button type="submit" className="primary">{sending ? '正在提交…' : '提交回答'}</button>
               <button type="button" onClick={() => respond('later')}>稍后再答</button>

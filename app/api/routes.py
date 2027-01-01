@@ -306,6 +306,12 @@ async def accept_recommendation(doc_id: str, request: Request):
                                    doc_id, await read_json(request), request.headers.get('idempotency-key'))
 
 
+@owner_router.post('/documents/{doc_id}/recommendations/reject', summary='拒绝当前版本的整理推荐并保留原文')
+async def reject_recommendations(doc_id: str, request: Request):
+    return feedback_response(await run_in_threadpool(
+        request.app.state.recommendations.reject, doc_id, await read_json(request)))
+
+
 @analysis_router.get('/documents/{doc_id}/analysis', summary='读取当前版本的整理结果')
 def get_analysis(doc_id: str, request: Request):
     return request.app.state.analysis.get(doc_id)

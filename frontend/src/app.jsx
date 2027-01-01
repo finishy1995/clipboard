@@ -18,7 +18,7 @@ import './style.css';
 import './insights.css';
 import './copilot.css';
 
-const PAGES = [['assistant', '助理'], ['record', '记录'], ['target', '目标'], ['settings', '设置']];
+const PAGES = [['recall', '回忆'], ['assistant', '助理'], ['record', '记录'], ['target', '目标'], ['settings', '设置']];
 const personal = page => page === 'profile' || page === 'events';
 const taskFor = page => TASKS.find(task => page === 'settings-' + task.key);
 
@@ -39,7 +39,7 @@ function App() {
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [settingsRevision, setSettingsRevision] = useState(0);
   const task = taskFor(page);
-  const tab = task || personal(page) || page === 'review' ? 'settings' : page === 'memory' ? 'assistant' : page;
+  const tab = task || personal(page) || page === 'review' ? 'settings' : page === 'memory' ? 'recall' : page;
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState(null);
   const [image, setImage] = useState(null);
@@ -59,13 +59,14 @@ function App() {
     timer.current = setTimeout(() => setNotice(null), error ? 6500 : 3600);
   }, []);
   const goalWeeks = useGoalWeeks(page === 'record');
+  const [recent, setRecent] = useState(null);
   const { actions, dialogs, reviewing } = useDocumentActions({
     notify, onEditing: setEditing, onEditDirty: setEditDirty, changed, goalWeeks,
+    onDecided: versionId => setRecent(current => current?.versionId === versionId ? null : current),
   });
   const [formOpen, setFormOpen] = useState(false);
   const formGuard = useRef(null);
   const workspace = useMemo(() => ({ notify, setImage, setFormOpen, formGuard, changed }), [notify, changed]);
-  const [recent, setRecent] = useState(null);
   const [draft] = useState(() => createComposerDraft(notify, doc => {
     setRecent(doc.manualProcessing === 'recommend' ? doc : null);
     changed();
@@ -160,12 +161,10 @@ function App() {
           active={!reviewing} open={actions.recommendations} onReady={() => { changed(); goalWeeks.refresh(); }} />}
         <Questions active={page === 'record'} onDirty={setQuestionDirty} revision={revision} />
       </div>
-      <div hidden={tab !== 'assistant'}>
+      <Memory active={tab === 'recall'} all={page === 'memory'} {...{ revision, actions, navigate }} />
+      <div hidden={page !== 'assistant'}>
         <Copilot active={page === 'assistant'} revision={revision} onDirty={setAssistantDirty}
-          profileLink={{ href: pageUrl('profile'), onClick: event => navigate(event, 'profile') }}>
-          <Memory active={page === 'assistant'} section="pinned" {...{ revision, actions, navigate, pageUrl }} />
-          <Memory active={page === 'memory'} section="all" {...{ revision, actions, navigate, pageUrl }} />
-        </Copilot>
+          profileLink={{ href: pageUrl('profile'), onClick: event => navigate(event, 'profile') }} />
       </div>
       <div hidden={page !== 'target'}><Goals active={page === 'target'} goalWeeks={goalWeeks} actions={actions} /></div>
       {page === 'review' && <Review revision={revision} changed={changed}

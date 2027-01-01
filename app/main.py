@@ -85,6 +85,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         state.status = StatusService(state.db, state.store, settings, state.calendar)
         state.recommendations = Recommendations(state.db, state.store, settings, state.copilot, state.status)
         state.ingest.finish_pending()
+        state.ingest.backfill_accepted_projects()
         state.uploads.expire()
         state.calendar.start()
         state.recommendations.start()

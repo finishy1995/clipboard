@@ -1,10 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, documentPath } from './api.js';
+import { MAX_TEXT_BYTES } from './composer-draft.js';
+import { byteLength } from './format.js';
 import { DocumentContent, Icon, Modal, ReadState, useWorkspace } from './shared.jsx';
 
 const labels = { note: '精简笔记', idea: '新点子', spec: '产品需求', code: '开发提示词', checklist: '行动清单', excerpt: '图文摘录' };
-const pending = { queued: '等待整理', running: '正在整理…', retrying: '稍后自动重试', pending_sync: '已整理，等待同步长期记忆' };
+const pending = { queued: '等待整理', running: '正在整理…', retrying: '稍后自动重试' };
 const path = doc => documentPath(doc.id) + '/recommendations';
+
+export function canReview(doc) {
+  return doc.manualProcessing === 'recommend' &&
+    ['queued', 'running', 'retrying', 'ready', 'failed'].includes(doc.recommendationState ?? 'queued');
+}
 
 function useResult(doc, active) {
   const [result, setResult] = useState(null);
@@ -26,8 +33,7 @@ function useResult(doc, active) {
         }
         setResult(data);
         setError(null);
-        if (pending[data.state]) timer = setTimeout(load, data.state === 'pending_sync' ? 10000 :
-          data.state === 'retrying' ? 5000 : 2000);
+        if (pending[data.state]) timer = setTimeout(load, data.state === 'retrying' ? 5000 : 2000);
       } catch (error) {
         if (!signal.aborted) setError(error);
       }
@@ -51,29 +57,49 @@ export function RecentRecommendation({ doc, active, open, onReady }) {
   const state = result?.state;
   const refreshed = useRef(false);
   useEffect(() => {
-    if (!refreshed.current && ['ready', 'unchanged'].includes(state)) {
+    if (!refreshed.current && ['ready', 'unchanged', 'skipped'].includes(state)) {
       refreshed.current = true;
       onReady();
     }
   }, [state, onReady]);
-  if (['stale', 'disabled', 'remembered'].includes(state)) return null;
+  if (['stale', 'disabled', 'rejected', 'pending_sync', 'remembered'].includes(state)) return null;
   const label = error ? '查看整理状态' : state === 'ready' ? `查看 ${result.recommendations.length} 份推荐`
     : pending[state] || result?.message || '正在整理…';
   return <div className="recent-recommendation" aria-live="polite">
     <span className="muted">刚保存的记忆</span>
-    <button type="button" className="text-button" onClick={() => open(doc)}><Icon name="sparkle" />{label}</button>
+    {['unchanged', 'skipped'].includes(state) ? <small>{label}</small> :
+      <button type="button" className="text-button" onClick={() => open(doc)}><Icon name="sparkle" />{label}</button>}
   </div>;
 }
 
-export function RecommendationDialog({ doc, close, changed }) {
+export function RecommendationDialog({ doc, close, decided, onDirty }) {
   const { notify } = useWorkspace();
-  const { result, error, reload } = useResult(doc, true);
+  const [edits, setEdits] = useState({});
+  const dirty = Object.keys(edits).length > 0;
+  // Keep the draft visible across reconnects. The server checks the base version on submit.
+  const { result, error, reload } = useResult(doc, !dirty);
   const [original, setOriginal] = useState(doc.files ? doc : null);
   const [selected, select] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const [submitting, setSubmitting] = useState('');
+  const busy = Boolean(submitting);
   const [failure, setFailure] = useState(null);
   const item = result?.recommendations?.[selected];
-  const syncing = doc.manualProcessing === 'remember';
+  const content = item ? edits[item.id] ?? item.content : '';
+  const invalid = !content.trim() ? '整理稿不能为空' : byteLength(content) > MAX_TEXT_BYTES
+    ? '整理稿不能超过 200 KB' : content === original?.content ? '与原文相同，请选择「保留原文」' : '';
+
+  useEffect(() => {
+    if (!dirty) return;
+    onDirty(true);
+    return () => onDirty(false);
+  }, [dirty, onDirty]);
+
+  function edit(text) {
+    const next = { ...edits };
+    if (text === item.content) delete next[item.id];
+    else next[item.id] = text;
+    setEdits(next);
+  }
 
   useEffect(() => {
     if (doc.files) return;
@@ -86,28 +112,36 @@ export function RecommendationDialog({ doc, close, changed }) {
     return () => controller.abort();
   }, [doc]);
 
-  async function submit(accept) {
-    if (busy || (accept && (!original || !item))) return;
-    setBusy(true);
+  async function submit(action) {
+    const accept = action === 'accept';
+    if (busy || (accept && (!original || !item || invalid))) return;
+    setSubmitting(action);
     setFailure(null);
     try {
       const json = { baseVersionId: doc.versionId };
-      if (accept) json.recommendationId = item.id;
-      const data = await api(path(doc) + (accept ? '/accept' : '/retry'), {
+      if (accept) {
+        json.recommendationId = item.id;
+        if (content !== item.content) json.editedContent = content;
+      }
+      const data = await api(path(doc) + '/' + action, {
         method: 'POST', json, headers: accept ? { 'Idempotency-Key': 'accept:' + item.id } : {},
       });
-      if (accept) {
-        changed(data.document);
-        close();
-        notify(`已采用推荐，保存为第 ${data.document.version} 版`);
-      } else reload();
+      if (action === 'retry') { reload(); return; }
+      decided(data.document);
+      notify(accept ? `已采用推荐，保存为第 ${data.document.version} 版` : '已保留原文');
     } catch (error) {
       setFailure(error);
-      if (error.status === 409) reload();
-    } finally { setBusy(false); }
+      if (error.status === 409 && !dirty) reload();
+    } finally { setSubmitting(''); }
   }
 
-  return <Modal title={syncing ? '记忆同步' : '整理推荐'} onClose={() => { if (!busy) close(); }} className="recommendations">
+  function dismiss() {
+    if (busy || (dirty && !window.confirm('放弃对整理稿的修改吗？'))) return;
+    if (failure?.status === 409 || ['rejected', 'unchanged', 'skipped', 'stale'].includes(result?.state)) decided();
+    else close();
+  }
+
+  return <Modal title="整理推荐" onClose={dismiss} className="recommendations">
     {original && <details className="question-context">
       <summary>查看原记录 · 第 {original.version} 版</summary>
       <DocumentContent doc={original} />
@@ -119,18 +153,23 @@ export function RecommendationDialog({ doc, close, changed }) {
           {result.recommendations.map((option, index) => <button type="button" key={option.id} disabled={busy}
             aria-pressed={selected === index} onClick={() => select(index)}>{labels[option.template]}</button>)}
         </div>
-        <pre className="recommendation-preview">{item.content}</pre>
-        <p className="muted">确认后，以上文字将成为新版本。原文可在历史版本中查看，所有附件保留。</p>
+        <label className="recommendation-editor">
+          <span>整理稿{content === item.content ? ' · 可直接编辑' : ' · 已修改'}</span>
+          <textarea key={item.id} aria-label="整理稿正文" rows={6} readOnly={busy} value={content}
+            aria-invalid={Boolean(invalid)} onChange={event => edit(event.target.value)} />
+        </label>
+        {invalid && <p role="alert" className="error">{invalid}</p>}
+        <p className="muted">采用后将保存框内文字，原文和附件保留。选「保留原文」会结束本次推荐。</p>
         <div className="actions end">
-          <button type="button" disabled={busy} onClick={close}>保留原文</button>
-          <button type="button" disabled={busy || !original} className="primary" onClick={() => submit(true)}>
-            {busy ? '正在保存…' : '确认采用'}</button>
+          <button type="button" disabled={busy} onClick={() => submit('reject')}>
+            {submitting === 'reject' ? '正在保存…' : '保留原文'}</button>
+          <button type="button" disabled={busy || !original || Boolean(invalid)} className="primary" onClick={() => submit('accept')}>
+            {submitting === 'accept' ? '正在保存…' : '确认采用'}</button>
         </div>
       </> : <>
-        <p role="status">{syncing && ['running', 'queued'].includes(result.state) ? '正在同步已确认的版本…'
-          : pending[result.state] || result.message || (result.state === 'remembered' ? '记忆已同步。' : '暂无推荐')}</p>
+        <p role="status">{pending[result.state] || result.message || '暂无推荐'}</p>
         {result.state === 'failed' && <div className="actions end">
-          <button type="button" disabled={busy} onClick={() => submit(false)}>重试</button>
+          <button type="button" disabled={busy} onClick={() => submit('retry')}>重试</button>
         </div>}
       </>}
     {failure && <p role="alert" className="error">{failure.message}</p>}

@@ -5,7 +5,7 @@ import logging
 from datetime import date, datetime, time, timedelta
 from itertools import batched
 from queue import Empty, Full, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 
 from pymongo import ReturnDocument
@@ -59,6 +59,7 @@ class Recommendations:
         self.copilot, self.status = copilot, status
         self.model, self.aae = copilot.model, copilot.aae
         self.stop = Event()
+        self.decision_lock = Lock()
         self.inbox: Queue[str] = Queue(maxsize=256)
         self.threads: list[Thread] = []
 
@@ -273,6 +274,7 @@ class Recommendations:
         if not doc:
             return {'state': 'stale'}
         recommending = doc.get('manualProcessing') == 'recommend'
+        accepted = doc.get('manualProcessing') == 'remember'
         text = doc.get('content', '')
         if 'images' not in job:
             previous_id = doc.get('previousVersionId')
@@ -310,6 +312,10 @@ class Recommendations:
                 names = project_names(manual)
                 note.update(membership(names))
                 context.insert(0, '用户明确指定的项目归属：' + ('、'.join(names) or '无项目'))
+            elif accepted:
+                inherited = self.db.assistant_labels.find_one({'_id': doc['_id']})
+                if inherited:
+                    note.update(membership(project_names(inherited)))
             packet = self.copilot.packet('note', [note], context) | {'recommend': recommending}
             self._checkpoint(job, recallCount=len(context))
             output = self.copilot.run(packet)
@@ -337,7 +343,7 @@ class Recommendations:
         if indexing:
             self.copilot.state.assign_projects(plan['projects'], source_map(self.db, [doc['_id']]), job['startedAt'])
             return {'state': 'completed'}
-        self.copilot.state.apply(plan, 'note', job['startedAt'])
+        self.copilot.state.apply(plan, 'note', job['startedAt'], keep_projects=accepted)
         result = {'documentId': doc['rootId'], 'syncDueAt': utcnow()}
         if not recommending:
             return result | {'state': 'pending_sync', 'message': '已整理，等待同步长期记忆。'}
@@ -492,6 +498,8 @@ class Recommendations:
         if not doc.get('manualProcessing'):
             return result
         job = self.jobs.find_one({'_id': doc['_id']}, {'context': 0, 'imageText': 0}) or {'state': 'queued'}
+        if job['state'] == 'rejected':
+            return result | {'state': 'rejected', 'message': '已保留原文。'}
         if not self.settings.recommendations_configured and job['state'] in ('queued', 'running', 'retrying', 'failed'):
             missing = 'AAE Memory' if self.settings.providers else '模型服务'
             return result | {'state': 'unconfigured', 'message': f'等待服务器配置 {missing}'}
@@ -509,16 +517,32 @@ class Recommendations:
         self.notify(doc['_id'])
         return self.get(doc_id)
 
+    def reject(self, doc_id: str, payload: dict) -> dict:
+        require(payload.keys() == {'baseVersionId'}, '请仅提交原版本编号')
+        # Serialize the decision with accept() across the job and version collections.
+        with self.decision_lock:
+            doc = self._current(doc_id)
+            require(doc['_id'] == payload['baseVersionId'] and doc.get('manualProcessing') == 'recommend', STALE, 409)
+            query = {'_id': doc['_id'], 'documentId': doc_id, 'state': {'$in': ['ready', 'rejected']}}
+            saved = self.jobs.update_one(query, {'$set': {'state': 'rejected'}})
+            require(saved.matched_count, '当前没有待确认的推荐', 409)
+            return {'versionId': doc['_id'], 'state': 'rejected'}
+
     def accept(self, ingest: IngestService, doc_id: str, payload: dict, key: str | None) -> tuple[dict, bool]:
-        require(payload.keys() == {'recommendationId', 'baseVersionId'}, '请仅提交原版本和推荐编号')
+        required = {'recommendationId', 'baseVersionId'}
+        require(required <= payload.keys() <= required | {'editedContent'}, '请提交原版本、推荐编号和可选的修改稿')
         base, selected = payload['baseVersionId'], payload['recommendationId']
         require(isinstance(base, str) and isinstance(selected, str) and base and selected, '请选择有效的整理推荐')
-        job = self.jobs.find_one({'_id': base, 'documentId': doc_id, 'state': 'ready'})
-        require(job, '当前没有可采用的推荐', 409)
-        item = next((item for item in job['recommendations'] if item['id'] == selected), None)
-        require(item, '请选择该版本的整理推荐', 409)
-        # revise() handles optimistic concurrency, ambiguous commits, and duplicate requests.
-        doc, created = ingest.revise(doc_id, item['content'], base, key=key or f'accept:{selected}',
-                                     kind='manual', channel='web', recommendation_id=selected)
-        require(doc.get('status') == 'active' and doc['source'].get('recommendationId') == selected, STALE, 409)
-        return doc, created
+        with self.decision_lock:
+            job = self.jobs.find_one({'_id': base, 'documentId': doc_id, 'state': 'ready'})
+            require(job, '当前没有可采用的推荐', 409)
+            item = next((item for item in job['recommendations'] if item['id'] == selected), None)
+            require(item, '请选择该版本的整理推荐', 409)
+            content = payload.get('editedContent', item['content'])
+            require(isinstance(content, str) and content.strip(), '整理稿不能为空')
+            # revise() handles optimistic concurrency, ambiguous commits, and duplicate requests.
+            doc, created = ingest.revise(doc_id, content, base, key=key or f'accept:{selected}',
+                                         kind='manual', channel='web', recommendation_id=selected)
+            require(doc['_id'] != base, '整理稿与原文相同，请选择「保留原文」')
+            require(doc.get('status') == 'active' and doc['source'].get('recommendationId') == selected, STALE, 409)
+            return doc, created

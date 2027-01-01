@@ -13,6 +13,23 @@ const frequencies = { daily: '每天', weekly: '每周', monthly: '每月' };
 
 const providerPolicy = rows => rows.map(({ id, enabled, priority }) => ({ id, enabled, priority }));
 
+function AskLimits({ form, change }) {
+  function limit(key, label, min, max) {
+    return <label className="task-row">
+      <span>{label}<small>{min.toLocaleString('zh-CN')} – {max.toLocaleString('zh-CN')}</small></span>
+      <input type="number" inputMode="numeric" aria-label={label} required min={min} max={max}
+        value={form[key]} onChange={e => change({ [key]: e.target.value === '' ? '' : Number(e.target.value) })} />
+    </label>;
+  }
+  return <section className="ask-limits" aria-label="单次提问预算">
+    <strong>单次提问预算</strong>
+    <small>简单问题直接回答。复杂问题可分轮查资料，最后留一次调用作答。</small>
+    {limit('askMaxCalls', '模型调用上限', 1, 10)}
+    {limit('askTokenBudget', 'Token 预算', 16000, 256000)}
+    <small>切换服务也计次。输入和输出合计，发送前保守估算。只影响助理问答。</small>
+  </section>;
+}
+
 function ProviderSettings({ form, change }) {
   const providers = form.providers;
   const enabled = providers.filter(p => p.enabled);
@@ -66,7 +83,8 @@ function TaskForm({ task, value, saved, onDirty }) {
   const backup = task === 'backup';
   const change = patch => setForm({ ...form, ...patch });
   const patch = {};
-  for (const key of ['schedule', 'weeklySchedule', 'weeklyWeekday', 'checkFrequency', 'checkWeekday', 'paused', 'multiActive']) {
+  for (const key of ['schedule', 'weeklySchedule', 'weeklyWeekday', 'checkFrequency', 'checkWeekday', 'paused',
+    'multiActive', 'askMaxCalls', 'askTokenBudget']) {
     if (form[key] !== value[key]) patch[key] = form[key];
   }
   if (assistant && JSON.stringify(form.providers) !== JSON.stringify(value.providers)) {
@@ -124,6 +142,7 @@ function TaskForm({ task, value, saved, onDirty }) {
       </>}
       <small>服务器时区 · {value.timezone}</small>
       {assistant && form.providers && <ProviderSettings form={form} change={change} />}
+      {assistant && !form.workspace && form.askMaxCalls != null && <AskLimits form={form} change={change} />}
       {backup && <>
         <label className="task-row">完整性检查
           <select value={form.checkFrequency} onChange={event => change({ checkFrequency: event.target.value })}>

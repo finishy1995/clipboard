@@ -119,7 +119,7 @@ function Project({ id, revision, mark, back }) {
         <p className="review-tags">{data.project.keywords.map(word => <span key={word}>{word}</span>)}</p>
         <LimitNotice data={data} />
         <h3>项目时间线</h3>
-        {data.entries.length ? <Milestones entries={data.entries} /> : <p className="muted">从相关记录或「回忆」中选择一条，留下决定与依据。</p>}
+        {data.entries.length ? <Milestones entries={data.entries} /> : <p className="muted">从下方的相关记录中选择一条，留下决定与依据。</p>}
       </div>
       <div className="card">
         <h2>相关记录</h2><small>按关键词匹配，已标记的版本只在时间线中显示。</small>

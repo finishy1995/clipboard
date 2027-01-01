@@ -14,9 +14,39 @@ from .learning import LearningService
 PAGE_SIZE = 20
 
 
+def _suggest_options(question: str) -> list[str]:
+    """Only recover choices stated in the question or implied by a familiar closed question."""
+    text = question.rstrip('？?。 \n')
+    if '还是' in text:
+        match = re.search(r'(?:指的是|是|指|更喜欢|选择|[：:])\s*([^，,。？?；：:]{1,60})[，,]?还是'
+                          r'\s*([^，,。？?；：:]{1,40})$', text)
+        if match:
+            parts = [*match[1].split('、'), match[2]]
+            choices = list(dict.fromkeys(s.strip(' 「」“”"') for s in parts))
+            if 2 <= len(choices) <= 4 and all(s and '还是' not in s for s in choices):
+                return choices
+        return []
+    if re.search(r'(进展如何|进度怎么样|到哪一步了|处于什么阶段)$', text):
+        return ['还没开始', '进行中', '暂缓', '已完成']
+    if re.search(r'什么|哪|多少|怎么|如何|谁|为何|几[点号天次月年]|告诉我|[？?]', text):
+        return []
+    if text.endswith('吗') or re.search(r'是否|能否|要不要|有没有|是不是|需不需要|会不会|对不对', text):
+        if text.startswith(('需要', '是否需要', '需不需要')):
+            return ['需要', '不需要']
+        return ['是', '否']
+    return []
+
+
+def _options(row: dict) -> list[str]:
+    # Older pending questions can offer the same choices without a migration or a model call.
+    if row['options'] or row['status'] != 'pending':
+        return row['options']
+    return _suggest_options(row['question'])
+
+
 def _public(row: dict) -> dict:
-    result = {key: row[key] for key in ('documentId', 'versionId', 'question', 'options', 'status')} | {
-        'id': row['_id'], 'createdAt': iso(row['createdAt'])}
+    result = {key: row[key] for key in ('documentId', 'versionId', 'question', 'status')} | {
+        'id': row['_id'], 'createdAt': iso(row['createdAt']), 'options': _options(row)}
     if 'context' in row:
         result['context'] = row['context']
     if 'sourceIds' in row:
@@ -54,7 +84,7 @@ class FeedbackService:
                 require(len(sources) == len(ids), '问题来源已发生变化', 409)
                 version, doc_id = ids[0], sources[ids[0]]['documentId']
         question = text_field(payload.get('question'), '问题', 1000, required=True)
-        options = text_terms(payload.get('options', []), '选项')
+        options = text_terms(payload.get('options', []), '选项') or _suggest_options(question)
         context = text_field(payload.get('context', ''), '问题背景', 1000)
         # A retry must not re-open a skipped, answered or automatically resolved question.
         key = identity(sorted(ids), re.sub(r'[\s?？。]+', '', question.casefold()))
@@ -89,9 +119,12 @@ class FeedbackService:
         if action == 'answer':
             text = text_field(payload.get('text', ''), '回答', 10000)
             option = payload.get('option')
-            require(option is None or option in row['options'], '选项无效')
+            options = _options(row)
+            require(option is None or option in options, '选项无效')
             require(text or option is not None, '请输入回答或选择一个选项')
             fields = {'status': 'answered', 'answer': {'text': text, 'option': option}}
+            if option is not None and not row['options']:
+                fields['options'] = options
         else:
             fields = {'status': 'skipped'}
         saved = self.questions.find_one_and_update({'_id': question_id, 'status': 'pending'},

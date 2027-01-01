@@ -76,6 +76,12 @@ class DocumentService:
         files = {f['_id']: f for f in self.files.find({'_id': {'$in': ids}}, FILE_FIELDS)} if ids else {}
         versions = [d['_id'] for d in docs if d.get('status', 'active') == 'active']
         labels = version_projects(self.documents.database, versions) if versions and self.settings.api_token_hashes else {}
+        # Read only the job states in one batch. Review decisions belong to a version,
+        # while the original processing request on the document is immutable.
+        reviews = [d['_id'] for d in docs if d.get('manualProcessing') == 'recommend'
+                   and d.get('status', 'active') == 'active']
+        jobs = self.documents.database.document_recommendations
+        states = {j['_id']: j['state'] for j in jobs.find({'_id': {'$in': reviews}}, {'state': 1})} if reviews else {}
         zone = ZoneInfo(self.settings.timezone)
         result = []
         for d in docs:
@@ -98,7 +104,9 @@ class DocumentService:
                 result[-1]['searchMatches'] = d['searchMatches']
             if d.get('manualProcessing') and d.get('status', 'active') == 'active':
                 result[-1]['manualProcessing'] = d['manualProcessing']
-            if d.get('status', 'active') == 'active' and (d['_id'] in labels or self.settings.recommendations_configured):
+                if d['manualProcessing'] == 'recommend':
+                    result[-1]['recommendationState'] = states.get(d['_id'], 'queued')
+            if d.get('status', 'active') == 'active' and self.settings.api_token_hashes:
                 result[-1].update(membership(labels.get(d['_id'], [])))
         return result
 

@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from itertools import batched
 from typing import BinaryIO
 
 from pymongo.database import Database
@@ -18,6 +19,7 @@ from ..config import Settings
 from ..core import ApiError, check_idempotency_key, new_id, require, utcnow
 from ..filestore import FileStore
 from .google_calendar import document_content
+from .project_profiles import membership, version_projects
 from .uploads import UploadService, attachment_mime_type, clean_filename
 
 MultipartFile = tuple[BinaryIO, str | None, str | None]
@@ -250,6 +252,24 @@ class IngestService:
             count += 1
         return count
 
+    def backfill_accepted_projects(self) -> None:
+        """Repair missing links on previously accepted versions, without touching existing choices."""
+        query = {'status': 'active', 'manualProcessing': 'remember'}
+        fields = {'previousVersionId': 1, 'rootId': 1, 'createdAt': 1}
+        for docs in batched(self.documents.find(query, fields), 256):
+            self._inherit_accepted_projects(docs)
+
+    def _inherit_accepted_projects(self, docs: tuple[dict, ...]) -> None:
+        # Carry the same projects the owner saw, including links from timeline marks.
+        # The marks themselves still refer to the original version.
+        db = self.documents.database
+        projects = version_projects(db, [vid for d in docs for vid in (d['_id'], d['previousVersionId'])])
+        for doc in docs:
+            names = projects.get(doc['previousVersionId'])
+            if names and doc['_id'] not in projects:
+                db.assistant_labels.update_one({'_id': doc['_id']}, {'$setOnInsert': membership(names) | {
+                    'rootId': doc['rootId'], 'updatedAt': doc['createdAt']}}, upsert=True)
+
     def _activate(self, doc: dict) -> None:
         # A pending version won root_version against its base, so it is the only legal successor.
         # Supersede first: active_per_root never allows two active versions, not even briefly.
@@ -264,6 +284,8 @@ class IngestService:
             labels.update_one({'_id': doc['_id']}, {'$setOnInsert': {
                 k: manual[k] for k in ('rootId', 'project', 'projects', 'manual', 'updatedAt') if k in manual}},
                 upsert=True)
+        elif doc.get('manualProcessing') == 'remember':
+            self._inherit_accepted_projects((doc,))
         activated = self.documents.update_one({'_id': doc['_id'], 'status': 'pending'},
                                               {'$set': {'status': 'active', 'pinnedAt': pinned}})
         if activated.modified_count:
@@ -280,7 +302,11 @@ class IngestService:
     def _check_content(self, content: object) -> str:
         content = '' if content is None else content
         require(isinstance(content, str), '文字内容必须是文本')
-        require(len(content.encode('utf-8')) <= self.settings.max_content_bytes,
+        try:
+            size = len(content.encode('utf-8'))
+        except UnicodeEncodeError:
+            raise ApiError(400, '文字内容含有无效字符') from None
+        require(size <= self.settings.max_content_bytes,
                 f'文字不能超过 {self.settings.max_content_bytes // 1024} KB', 413)
         return content
 

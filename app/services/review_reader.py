@@ -8,6 +8,7 @@ from functools import lru_cache
 from typing import Callable
 
 from ..core import require, text_terms
+from .ask_budget import encoded_size
 from .assistant_state import checked_updates
 from .events import event_details, plan_excerpt
 from .google_calendar import document_content
@@ -32,10 +33,6 @@ OUTPUT_RESERVE = 8192
 TOOL_RESERVE = 16000
 LISTS = ('notes', 'schedule', 'tasks', 'projects', 'projectDetails', 'reviews', 'profileClues', 'profileItems',
          'pending', 'findings')
-
-
-def encoded_size(value: str) -> int:
-    return len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
 
 
 @lru_cache(maxsize=8)
