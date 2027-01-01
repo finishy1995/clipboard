@@ -376,7 +376,7 @@ LLM_EAST_VISION=true
 
 - 在 `memory.env` 中配置独立的 [OpenAI 管理密钥](https://developers.openai.com/api/docs/guides/admin-apis) `OPENAI_ADMIN_KEY`，需有组织用量和费用读取权限。该密钥只发送给 `https://api.openai.com/v1/organization/` 下的统计接口。未设置时仍能用助理，页面显示未连接统计。
 - 默认查询整个组织。可选 `OPENAI_USAGE_PROJECT_ID` 按项目筛选，或 `OPENAI_USAGE_API_KEY_ID` 按单个密钥 ID 筛选。填写 ID，切勿在筛选项中填写密钥本身。两个筛选同时配置时同时生效。若该项目或密钥还用于其他应用，这些调用也会计入。独立第三方服务不计入 OpenAI 账单。
-- 调用次数和 token 来自 [Usage API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/completions)。美元金额取 [Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs) 的 `amount.value`，包括其他服务与调整项。分类费用按官方 `token_type` 汇总，未拆分的用「—」标出。账单可能存在延迟。
+- 调用次数和 token 来自 [Usage API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/completions)。美元金额取 [Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs) 的 `amount.value`，包括其他服务与调整项。分类费用按官方 `token_type` 汇总，未拆分的用「—」标出。账单可能存在延迟。有调用但尚未返回费用明细时，页面显示「暂无官方账单」，趋势图改为展示调用次数与 token。接口的 `costUsd` 在尚无账单时为 null，收到零金额账单时为 0。
 - 按 UTC 展示含今天的近 30 天，近 24 小时只展示调用次数和 token。统计仅在打开页面时获取，在服务进程中缓存 5 分钟，点「刷新用量」可主动重取。授权或联网失败时显示错误，不用本地估算替代。
 - 「系统状态 → 后台任务 → AI 助理」只在直接请求收到明确的额度耗尽错误时显示相应服务的额度告警。普通限流不触发，备用服务成功不会清除原告警，同一服务恢复后自动解除。此检查无需管理密钥。
 

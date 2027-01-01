@@ -807,6 +807,7 @@ async function tasksAndCalendar(browser) {
     path: path.join(SHOTS, 'usage-' + name + '.png'),
     style: '.site-header, .toast { visibility: hidden; }',
   });
+  let missingBill = false;
   await page.route('**/api/copilot/usage*', async route => {
     const points = (length, unit) => Array.from({ length }, (_, i) => {
       const date = new Date(Date.UTC(2027, 0, 1, 20) - (length - i - 1) * unit * 3600000).toISOString();
@@ -822,6 +823,9 @@ async function tasksAndCalendar(browser) {
     Object.assign(json.total, { calls: 6, tokens: 740000, costUsd: 1.99 });
     json.categories = { input: { tokens: 320000, costUsd: 0.64 }, output: { tokens: 120000, costUsd: 1.2 },
       cacheRead: { tokens: 250000, costUsd: 0.025 }, cacheWrite: { tokens: 50000, costUsd: 0.125 } };
+    if (missingBill) {
+      for (const item of [json.total, ...json.days, ...Object.values(json.categories)]) item.costUsd = null;
+    }
     return route.fulfill({ json });
   });
   for (const [key, label, time] of [['backup', '备份', '04:35'], ['analysis', 'AI 助理', '05:56'], ['calendar', '日历同步', '06:15']]) {
@@ -875,6 +879,12 @@ async function tasksAndCalendar(browser) {
         await usageShot('desktop');
         await page.setViewportSize({ width: 320, height: 720 });
       }
+      missingBill = true;
+      await button(page, '刷新用量').click();
+      await page.getByText(/暂无官方账单/).waitFor();
+      assert.equal(await page.locator('.usage-total strong').innerText(), '6 次调用');
+      assert.doesNotMatch(await page.locator('.model-usage').innerText(), /\$/);
+      await usageShot('no-bill');
     }
     if (key === 'backup') assert.equal(saved.checkFrequency, 'monthly');
     await page.goBack();

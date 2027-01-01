@@ -138,6 +138,16 @@ def test_parallel_readers_share_one_fetch_hourly_failure_keeps_daily_data(metere
         assert data['categories']['input']['costUsd'] is None
 
 
+@pytest.mark.parametrize('rows, expected', [([], None), ([cost('input', 0)], 0.)])
+def test_official_empty_cost_rows_are_distinct_from_a_zero_charge(metered, monkeypatch, rows, expected):
+    get = Mock(side_effect=[page(MIDNIGHT, [usage(120)]), page(MIDNIGHT, rows), page(MIDNIGHT, [])])
+    monkeypatch.setattr(requests, 'get', get)
+    data = metered.get(PATH).json()
+    assert data['total']['calls'] == 2
+    assert data['total']['costUsd'] == data['days'][-1]['costUsd'] == expected
+    assert data['categories']['input']['costUsd'] == expected
+
+
 def test_agent_usage_receipts_ignored(metered, monkeypatch, db):
     cp = metered.app.state.copilot
 

@@ -123,11 +123,13 @@ class ModelUsage:
         scope = '指定密钥' if 'api_key_ids' in self._filters else '指定项目' if self._filters else '整个组织'
         return {
             'configured': True, 'scope': scope, 'timezone': 'UTC', 'fetchedAt': iso(now),
-            'total': _point(total) | {'costUsd': float(total['cost'])},
+            'total': _point(total) | {'costUsd': float(total['cost']) if 'cost' in total else None},
             'categories': {key: {'tokens': total[key], 'costUsd': float(total[key + 'Cost'])
                                  if key + 'Cost' in total else None} for key in CATEGORIES},
             'otherCostUsd': float(total['otherCost']),
-            'days': [{'label': day.date().isoformat(), 'costUsd': float(counts['cost']), **_point(counts)}
+            'days': [{'label': day.date().isoformat(), **_point(counts),
+                      'costUsd': (float(counts['cost']) if 'cost' in counts or
+                                  ('cost' in total and not counts['calls']) else None)}
                      for day, counts in days.items()],
             'hours': [{'label': hour.strftime('%m-%d %H:%M'), **_point(counts)} for hour, counts in hours.items()],
         }
