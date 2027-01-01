@@ -85,7 +85,7 @@ def main() -> None:
             packet = json.loads(parts[0]['text'])
             ids = [n['id'] for n in packet['notes'][:1]]
             if name == 'ask':
-                return {'answer': '周五讨论搜索改进。', 'sourceIds': ids, 'searches': []}
+                return {'answer': '周五讨论搜索改进。', 'sourceIds': ids, 'searches': [], 'profileChanges': []}
             output = {'projects': [], 'tasks': [], 'questions': [], 'observations': [], 'resolved': [],
                       'summary': '整理完毕', 'suggestions': [], 'sourceIds': ids}
             if name == 'note':

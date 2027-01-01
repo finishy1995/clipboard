@@ -60,11 +60,14 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["key", "context", "value"],
+        "required": ["id", "key", "topic", "context", "value", "sourceIds"],
         "properties": {
-          "key": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"},
-          "context": {"type": "string"},
-          "value": {"type": "string"}
+          "id": {"type": "string"},
+          "key": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 80},
+          "topic": {"type": "string", "enum": ["identity", "goal", "work", "life", "preference", "focus", "term", "other"]},
+          "context": {"type": "string", "maxLength": 400},
+          "value": {"type": "string", "maxLength": 400},
+          "sourceIds": {"type": "array", "items": {"type": "string"}}
         }
       }
     }

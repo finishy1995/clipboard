@@ -9,6 +9,7 @@ from ..core import ApiError, new_id, require, text_field, text_terms, utcnow
 from .evidence import identity, source_map, with_sources
 from .feedback import FeedbackService
 from .project_profiles import ProjectProfiles, checked_profile
+from .profile_updates import proposals
 from .reviews import ReviewService
 
 STATUSES = ('open', 'waiting', 'paused', 'done', 'cancelled')
@@ -42,8 +43,7 @@ def checked_updates(result: dict, packet: dict) -> dict:
         'sourceIds': _refs(result, versions),
         'suggestions': [text_field(s, '建议', 1000) for s in result['suggestions'][:8]],
         'projects': [], 'tasks': [], 'questions': [],
-        'observations': FeedbackService._result({
-            'analysis': None, 'observations': result['observations']})['observations'],
+        'observations': proposals(result.get('observations'), packet),
         'resolved': [qid for qid in text_terms(result['resolved'], '已解决的问题') if qid in pending],
     }
     directory = {p['name'].casefold(): p for p in packet['projects']}
@@ -180,8 +180,8 @@ class AssistantState:
                                                     {'$set': {'status': 'resolved', 'resolvedAt': utcnow()}})
         if kind != 'answer':
             for obs in result['observations']:
-                self.feedback.learning.create({'kind': 'observation', 'context': obs['context'], 'value': obs['value']},
-                                              'observed:' + identity(obs['context'], obs['value']))
+                if 'topic' in obs:  # Old retry checkpoints did not contain verifiable observation sources.
+                    self.feedback.learning.learn(obs, kind, started)
 
     def project_list(self) -> list[dict]:
         return self.projects.overview()
@@ -202,5 +202,5 @@ class AssistantState:
     def review_list(self) -> list[dict]:
         rows = []
         for kind, size in [('day', 7), ('week', 4)]:
-            rows.extend(self.db.assistant_reviews.find({'kind': kind}, {'_id': 0}).sort('date', -1).limit(size))
+            rows.extend(self.db.assistant_reviews.find({'kind': kind}, {'_id': 0, 'startedAt': 0}).sort('date', -1).limit(size))
         return with_sources(self.db, sorted(rows, key=lambda row: row['date'], reverse=True))

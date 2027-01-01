@@ -46,7 +46,7 @@
   项目按标记时间归入相应周期。同名日程归组，只表示安排。完整且已结束的周期可比较手动记录条数。报告不写入记忆，也不发送推送。
 - 「回顾 → 项目」可以按关键词汇集相关记录。「回忆」和「回顾」的「加入项目」可把某个版本标为决定、进展、验证或暂缓，
   附上依据和下一步。来源修改后，标记仍保留对原版本的引用，可通过历史版本查看。
-- 「设置 → 个人画像与偏好」可查看回答依据、新增或纠正理解、确认观察、停用学习项。术语可预览旧记录并勾选补充检索别名。
+- 「设置 → 个人画像与偏好」展示助理当前的理解、依据和修改历史。自动学习直接生效，可以在这里纠正、停用和恢复，也可以直接在助理对话里说明。术语可预览旧记录并勾选补充检索别名。
   「设置 → 校正历史时间」可预览车票和日记的调整。两者均需逐页确认，不批量改写原文。
 - 「回忆」默认只读取置顶，首次切换到「全部」再读取全部记录的首屏。两个视图分别保留翻页位置。
   普通列表和当前搜索结果在页面内存中各保留最近加载的 6 页，清除搜索可直接恢复已缓存的普通列表。
@@ -87,7 +87,7 @@
 | `agent/` | 可部署的 TypeScript / LangGraph 工作区、只读工具和两种运行方式共用的提示与输出格式 |
 | `scripts/check_assistant.py`、`scripts/assistant_trial.py` | AAE 自检和隔离的本机开发试用 |
 | `app/services/events.py` | 识别日记计划与车票时间，预览及确认历史调整 |
-| `app/services/learning.py` | 个人画像、学习证据纠正和按版本发布的检索别名 |
+| `app/services/learning.py`、`profile_updates.py` | 画像维护、证据核对、对话纠正和按版本发布的检索别名 |
 | `app/services/reviews.py` | 周报、月报、项目关联和时间线 |
 | `app/services/status.py` | 首页系统状态、后台任务健康和告警 |
 | `app/services/tasks.py` | 后台任务设置和整理到期判断 |
@@ -161,7 +161,7 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/documents/{id}/analysis/notes?before=` | 当前版本的思考，返回 `{versionId, notes, nextCursor}`，每页最多 100 条 |
 | `POST /api/documents/{id}/analysis/notes` | 追加思考，可引用同一版本的父思考，要求 `Idempotency-Key` |
 | `GET /api/copilot` | 所有者读取启用状态、近期消息、事项、项目、日周回顾和来源 |
-| `POST /api/copilot/ask` | 所有者提交 `{question, threadId?}`，要求 `Idempotency-Key`。返回消息、会话 ID 和可查看的引用 |
+| `POST /api/copilot/ask` | 所有者提交 `{question, threadId?}`，要求 `Idempotency-Key`。返回消息、会话 ID、可查看的引用和实际写入的 `profileChanges` |
 | `POST /api/copilot/projects` | 所有者用 `{versionId, project}` 指定当前版本的项目，可传空字符串取消归类 |
 | `GET /api/copilot/projects/{id}` | 所有者读取项目档案、近期来源、已固定字段 `lockedFields` 和修订号 `revision` |
 | `PATCH /api/copilot/projects/{id}` | 携带 `revision` 和要纠正的字段，或用 `unlock` 数组交还指定字段。同一字段不能同时纠正和交还。版本冲突返回 409 |
@@ -172,8 +172,8 @@ v51 遗留的 `entries` 集合和 `/data/uploads` 只供回退读取。
 | `GET /api/projects`、`POST /api/projects` | 所有者查看项目或用 `{name, keywords}` 创建项目，关键词 1 至 12 个，命中任意一个即可。创建需 `Idempotency-Key` |
 | `GET /api/projects/{id}?before=` | 所有者读取项目、最近 500 条标记和相关记录。相关记录每页 50 条，已标记版本只在时间线展示 |
 | `POST /api/projects/{id}/entries` | 所有者追加 `{documentId, versionId, kind, reason?, nextStep?}`，类型为 `decision`、`progress`、`verification` 或 `paused`，需 `Idempotency-Key` |
-| `GET /api/profile?before=`、`POST /api/profile` | 所有者查看学习项及依据，按来源每页 20 项，或用 `{kind, context, value, term?, alias?, scope?}` 新增，可带 `Idempotency-Key` |
-| `PATCH /api/profile/{id}` | 所有者提交 `revision` 和修改字段，状态为 `pending`、`confirmed` 或 `disabled`，旧修订号返回 409 |
+| `GET /api/profile?before=`、`POST /api/profile` | 所有者查看画像、依据和历史，每页 20 项，或用 `{kind, topic?, context, value, term?, alias?, scope?}` 新增，可带 `Idempotency-Key` |
+| `PATCH /api/profile/{id}` | 所有者提交 `revision` 和修改字段，状态为生效中 `confirmed` 或已停用 `disabled`，旧修订号返回 409 |
 | `POST /api/profile/{id}/preview`、`POST /api/profile/{id}/apply` | 所有者用 `{revision, before?}` 预览，用 `{revision, versionIds}` 关联 1 至 50 个候选版本 |
 | `GET /api/events/preview?before=`、`POST /api/events/apply` | 所有者每页检查 80 条目标整理，提交 `{changes}` 中勾选的完整预览项，已变化的候选会跳过 |
 | `POST /api/assistant/questions` | 助手提交 `{question, context?, sourceIds?, options?}`，可省略来源，也支持旧的 `documentId` 和 `versionId` 单来源格式 |
@@ -300,7 +300,7 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
   助理可以给出最多三份整理稿，通常一份。保留原文或不操作均不影响检索和后续整理。点「确认采用」时核对原版本和候选编号，经原写入路径追加新版本。
   重放不重复写入，原版本已变化返回 409。采用后的版本重新整理并同步，跳过再次改写。
 - **回答与学习。** 可随时连续答题、稍后再答或永久跳过。回答提交后单独处理，产生的学习依据可在个人画像中纠正或停用。
-  助理自己推测的习惯以待确认观察保存，和用户明确说过的偏好分开。
+  有依据的观察直接使用，明确指定的内容优先，日常无需逐条确认。
 - **每天和每周。** 按设置中的整理时间和服务器时区运行，默认上海时间凌晨 02:30 回看昨天，周一再回顾上周一至周日。
   已即时整理过的笔记仍参与。按记录时间及修订时间选取，单次最多 200 条，并结合日程、事项和此前的总结。停机后按日期补跑。
   普通 API 笔记、恢复版本等在夜间补缺失的检索字段和目标时间，保留手动延期。日历按安排读取，Garmin 健康数据不参与。
@@ -320,10 +320,20 @@ OSS 文件行使用 `storageTier: 'oss'`、`objectKey` 和 `objectETag`，继续
 
 **TODO**　项目累积到上百个、完整目录的 token 开销明显时，将项目档案存到 Atlas MongoDB，结合全文检索和向量检索。让助理先按关键词和语义检索候选，再取详情与关联证据，评估召回率、延迟和 token 用量。当前版本不需要在 Atlas 创建检索索引。
 
+### 个人画像与偏好
+
+直接对助理说“以后给我做周报时，先给结论，再展开细节”。保存后，答复下方会显示实际更新的内容。随时可去「设置 → 个人画像与偏好」核对依据、纠正或停用。普通询问、假设和只针对本次的指令不应改变画像。模型判断语义，应用校验本轮用户原话、条目身份和版本。未显示变更时，可以更明确地说“请记住”或在设置中直接修改。
+
+- 按身份、目标、工作、生活、偏好、近期关注、术语和其他主题整理。单条笔记、回答和日周回顾可更新同一项。每条显示来源，保留适用范围、可用的原文、回答或对话摘录，以及最近 20 次修改前的内容。原始记录和回答保持不变。早期没有保留出处的观察会标注缺失。
+- 你直接新增或纠正的项会固定。自动整理不能覆盖固定项或恢复停用项。停用后保留历史，仅给模型主题标识和范围等防重复信息，隐藏原值。再次启用可在设置中操作。补充历史检索别名仍需你选择具体记录。
+- 应用的 `profile_items` 保存当前版本、依据、修订历史和云端同步进度，随应用库备份。每项使用稳定的私有标签写入 AAE [语义记忆](https://www.mongodb.com/docs/agentengine/add-features/memory-types/)。AAE 的术语记忆在项目内共享，同名术语直接重复写入也会冲突，个人术语因此与偏好一样使用私有语义记忆。
+- AAE 可能将重复事实[合并到已有记忆](https://www.mongodb.com/docs/agentengine/add-features/memory-extraction/)。为保留独立可更新、可撤回的标签，语义索引正文描述该项的适用范围与当前版本。完整内容放在这条私有记录的 `metadata.value`，并记录 `context`、`topic`、`profile_id` 和 `revision`。普通助理对话不会整段同步。
+- 修改先在本机生效。后台回读 AAE 核对身份、内容和版本，停用时只撤回该用户对应的私有记忆。排队和失败会重试。召回时按标签取本地当前理解，已停用的内容跳过。有画像时，其他自动提取的记忆用于定位可核验的笔记，避免把旧结论直接交给模型。普通问答跳过已纠正的来源，明确追溯历史时仍可查原文。停用画像不会删除原始笔记、对话或 AAE 从其他资料独立提取的记忆。
+
 ### 模型和数据范围
 
 - 使用一个 AAE 项目的 [Memory 服务](https://www.mongodb.com/docs/agentengine/add-features/memory-only/)。应用在服务器指定的用户范围内召回。
-  只有手动网页记录、已采用版本的正文和图片识别文本，以及用户对整理问题的回答进入长期记忆同步队列。不会批量推送历史笔记或未采用的整理稿。
+  除上述画像同步外，手动网页记录、已采用版本的正文和图片识别文本，以及用户对整理问题的回答进入长期记忆同步队列。不会批量推送历史笔记或未采用的整理稿。
   每次以稳定的幂等键提交用户内容和收录回执。接收成功后由 AAE [在后台提取记忆](https://www.mongodb.com/docs/agentengine/add-features/memory-extraction/)，通常需要等待。
   召回时按版本、会话或引用原文指纹与本地数据核对，避免用旧版本来佐证新答案。
 - 不填 `AAE_WORKSPACE_ID` 时由本机调用 OpenAI Responses API，使用 `gpt-6.2-sol` 和 `store=false`。部署[工作区](agent/README.md)并填写 ID 后，由 AAE 运行整理与问答，通过工具读取本次提供的笔记、项目和日程。图片识别仍由应用调用模型。
@@ -417,9 +427,9 @@ python3 skills/memory-analysis/scripts/run.py --env-file .secrets/memory.env --d
 来源版本已被编辑时仍可保存学习证据，检索字段的更新只应用于具有单一且仍然有效的来源的问题。原文、附件和已有图片整理数据保持原样。
 
 回顾、项目、个人画像和历史时间校正接口均需配置并使用所有者 `API_TOKENS`，响应禁止缓存。整理助手只能通过
-`/api/assistant/profile` 读取已确认的学习证据。个人画像保留既有问答依据，纠正和停用另行保存，不覆盖回答。
-所有者新增偏好（`preference`）或术语（`term`）时直接确认，新观察（`observation`）待确认。
-画像内容、问答和项目标记不会作为检索字段。对已确认的术语，先保存短称和别名，再预览活动版本。
+`/api/assistant/profile` 读取生效的学习证据。个人画像保留既有问答依据，纠正和停用另行保存，不覆盖回答。
+新增偏好（`preference`）、术语（`term`）和观察（`observation`）直接生效。
+画像内容、问答和项目标记不会作为检索字段。对生效的术语，先保存短称和别名，再预览活动版本。
 按 `notes` 匹配非日历正文或按 `calendar` 匹配日历标题，区分大小写，跳过已取消的日程、已有同义检索信息和冲突关联。
 只有勾选的版本可按别名检索。纠正或停用会撤销此项发布的关联，保留原文、OCR 和先前独立写入的整理结果。
 skill 按主题和适用范围汇总已确认的样本，例如同一场景下 10 个已回答的数字速记有 7 个是房间号。

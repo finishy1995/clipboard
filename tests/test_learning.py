@@ -55,15 +55,15 @@ def test_private_owner_controls_are_never_anonymous_or_assistant(client, secured
     assert secured.request(method, OWNER + path, json={}, headers={'Authorization': ''}).status_code == 401
 
 
-def test_owner_observations_are_private_and_opt_in(secured):
+def test_owner_observations_are_private_and_active(secured):
     create(secured, '时间记录与整理')
     fields = {'kind': 'observation', 'context': '追问时间', 'value': '可能希望看到具体文字'}
     item = add(secured, fields, 'profile-123')
     assert add(secured, fields, 'profile-123') == item
-    assert item['status'] == 'pending' and not item['confirmedAt']
+    assert item['status'] == 'confirmed' and item['confirmedAt'] and item['protected']
     conflict = secured.post(OWNER, headers={'Idempotency-Key': 'profile-123'}, json=fields | {'value': '其他'})
     assert conflict.status_code == 409
-    assert not evidence(secured) and not search(secured, '具体文字')
+    assert evidence(secured) and not search(secured, '具体文字')
     assert preview(secured, item).status_code == 409
     edit = change(secured, item, status='confirmed', kind='preference', value='希望附相关短句')
     assert edit.status_code == 200

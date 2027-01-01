@@ -31,6 +31,11 @@
   margin: 0 0 10px auto; width: fit-content; max-width: 90%; white-space: pre-wrap;
   padding: 10px 15px; border-radius: 16px 16px 3px; color: var(--accent-strong); background: var(--accent-soft);
 }
+.profile-changes { margin-top: 12px; padding: 10px 12px 0; background: var(--wash); border-radius: 10px; font-size: .9rem; }
+.profile-changes small { display: block; margin-bottom: 2px; }
+.profile-changes p { white-space: pre-wrap; }
+.profile-changes p + p { margin-top: 8px; }
+.profile-changes a { display: inline-flex; align-items: center; min-height: 38px; text-decoration: none; }
 .assistant-input { padding-block: 16px 12px; }
 .assistant-input:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 4px rgba(79, 91, 213, .1); }
 .assistant-input textarea {

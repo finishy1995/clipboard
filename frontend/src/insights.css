@@ -58,9 +58,17 @@
 .profile-intro { justify-content: space-between; margin-bottom: 16px; }
 .profile-intro .muted { margin: 0; }
 .profile-intro button { flex: 0 0 auto; }
+.learning-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.learning-item .entry-meta { gap: 5px 9px; }
+.learning-item time { margin-left: auto; }
 .learning-item h2, .learning-item small { font-weight: 500; font-size: .88rem; color: var(--muted); }
 .learning-item p { white-space: pre-wrap; }
-.learning-item details { margin-top: 8px; }
+.learning-evidence { margin-top: 10px; font-size: .9rem; }
+.learning-evidence > summary { color: var(--ink-soft); padding-block: 6px; }
+.learning-evidence > p small, .learning-version small { display: block; margin-bottom: 4px; font-size: .81rem; }
+.learning-version { padding: 9px 12px; background: var(--wash); border-radius: var(--radius-sm); }
+.learning-version + .learning-version { margin-top: 6px; }
+.learning-version p { margin-top: 0; }
 .candidate { margin: 10px 0; padding: 12px 0 0; }
 .candidate label { display: flex; gap: 12px; align-items: start; cursor: pointer; }
 .candidate input { margin-top: 4px; }

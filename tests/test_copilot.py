@@ -163,7 +163,8 @@ def test_daily_weekly_windows_revisit_analyzed_notes_and_cancel_obsolete_questio
     revised = edit(c, old)
     assert put_analysis(c, last, **ANALYSIS).status_code == 200
     qid = question(c, '已经交付了吗？', last)
-    assistant.run.return_value = plan(sourceIds=[last['versionId']], resolved=[qid], observations=[OBSERVATION])
+    assistant.run.return_value = plan(sourceIds=[last['versionId']], resolved=[qid], observations=[
+        OBSERVATION | {'id': '', 'sourceIds': [last['versionId']], 'topic': 'work'}])
     assistant.now.return_value = MONDAY - timedelta(seconds=1)
     worker.schedule()
     assert not worker.process_one()
@@ -186,8 +187,10 @@ def test_daily_weekly_windows_revisit_analyzed_notes_and_cancel_obsolete_questio
     assert not c.get('/api/questions').json()['questions']
     assert question(c, '已经交付了吗?', last) == qid
     assert db.assistant_questions.find_one({'_id': qid})['status'] == 'resolved'
-    assert db.profile_items.count_documents({'status': 'pending'}) == 1
-    assert not c.get('/api/assistant/profile', headers=ASSISTANT).json()['evidence']
+    assert db.profile_items.count_documents({'status': 'confirmed'}) == 1
+    assert c.get('/api/assistant/profile', headers=ASSISTANT).json()['evidence'][0]['observations'] == [OBSERVATION]
+    [item] = c.get('/api/profile').json()['items']
+    assert item['sources'][0]['versionId'] == last['versionId'] and item['origin'] == 'day'
 
 
 def test_period_checkpoint_survives_interruption_without_repeating_the_model(assistant, db, monkeypatch):

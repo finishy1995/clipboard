@@ -95,7 +95,7 @@ async def add_profile_item(request: Request):
         request.app.state.feedback.learning.create, await read_json(request), request.headers.get('idempotency-key')))
 
 
-@owner_router.patch('/profile/{item_id}', summary='纠正、确认或停用私人学习记录')
+@owner_router.patch('/profile/{item_id}', summary='纠正、恢复或停用个人画像')
 async def edit_profile_item(request: Request, item_id: str):
     return feedback_response(await run_in_threadpool(
         request.app.state.feedback.learning.edit, item_id, await read_json(request)))

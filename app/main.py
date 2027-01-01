@@ -74,6 +74,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         state.documents = DocumentService(state.db, settings)
         state.analysis = AnalysisService(state.db)
         state.feedback = FeedbackService(state.db, state.analysis)
+        state.feedback.learning.upgrade()
         state.reviews = ReviewService(state.db, settings)
         memory = AssistantState(state.db, state.feedback, state.reviews)
         state.copilot = Copilot(state.db, settings, state.documents, memory)

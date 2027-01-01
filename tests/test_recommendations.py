@@ -60,7 +60,7 @@ def path(doc):
 def structured_result(packet):
     ids = [note['id'] for note in packet['notes']]
     if packet['kind'] == 'ask':
-        return {'answer': '请先看这条记录', 'sourceIds': ids[:1], 'searches': []}
+        return {'answer': '请先看这条记录', 'sourceIds': ids[:1], 'searches': [], 'profileChanges': []}
     result = {'summary': '整理完成', 'sourceIds': ids, 'suggestions': [], 'projects': [], 'tasks': [],
               'questions': [], 'observations': [], 'resolved': []}
     if packet['kind'] == 'note':

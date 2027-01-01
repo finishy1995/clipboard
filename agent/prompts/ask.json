@@ -1,10 +1,28 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["answer", "sourceIds", "searches"],
+  "required": ["answer", "sourceIds", "searches", "profileChanges"],
   "properties": {
     "answer": {"type": "string"},
     "sourceIds": {"type": "array", "items": {"type": "string"}},
-    "searches": {"type": "array", "maxItems": 3, "items": {"type": "string"}}
+    "searches": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+    "profileChanges": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "key", "topic", "context", "value", "action", "quote"],
+        "properties": {
+          "id": {"type": "string"},
+          "key": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 80},
+          "topic": {"type": "string", "enum": ["identity", "goal", "work", "life", "preference", "focus", "term", "other"]},
+          "context": {"type": "string", "maxLength": 400},
+          "value": {"type": "string", "maxLength": 400},
+          "action": {"type": "string", "enum": ["set", "disable"]},
+          "quote": {"type": "string"}
+        }
+      }
+    }
   }
 }

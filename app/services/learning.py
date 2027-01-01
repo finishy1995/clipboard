@@ -10,7 +10,9 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from ..core import ApiError, check_idempotency_key, iso, new_id, require, text_field, utcnow
+from .evidence import identity, with_sources
 from .google_calendar import document_content
+from .profile_updates import TOPICS
 
 CANDIDATE_LIMIT = 50
 STALE = '学习记录已变化，请刷新后重试'
@@ -66,12 +68,18 @@ def _public(item: dict, question: dict) -> dict:
         'confirmedAt': iso(item.get('confirmedAt')), 'appliedCount': len(item['versionIds'])}
 
 
+def _topic(row: dict) -> str:
+    return row.get('topic') or {'preference': 'preference', 'term': 'term'}.get(row['kind'], 'other')
+
+
 def _fields(payload: dict, current: dict) -> dict:
     data = {**current, **payload}
     kind = data.get('kind')
     require(kind in ('term', 'preference', 'observation'), '请选择术语、偏好或观察')
-    status = data.get('status', 'pending' if kind == 'observation' else 'confirmed')
-    require(status in ('pending', 'confirmed', 'disabled'), '学习状态无效')
+    topic = _topic(data)
+    require(topic in TOPICS, '画像分类无效')
+    status = data.get('status', 'confirmed')
+    require(status in ('confirmed', 'disabled'), '学习状态无效')
     scope = data.get('scope', 'notes')
     require(scope in ('calendar', 'notes'), '请选择日历或非日历记录')
     term = alias = ''
@@ -82,7 +90,7 @@ def _fields(payload: dict, current: dict) -> dict:
             for name, value in [('短称', term), ('检索别名', alias)]:
                 require(_term_text(value), f'{name}须至少两个字符，包含字母或汉字')
             require(term.casefold() != alias.casefold(), '短称与别名不能相同')
-    return {'kind': kind, 'status': status, 'scope': scope, 'term': term, 'alias': alias,
+    return {'kind': kind, 'topic': topic, 'status': status, 'scope': scope, 'term': term, 'alias': alias,
             'context': text_field(data.get('context'), '适用范围', 400, required=True),
             'value': text_field(data.get('value'), '内容', 400, required=True)}
 
@@ -93,49 +101,94 @@ class LearningService:
         self.items = db.profile_items
         self.questions = db.assistant_questions
         self.publish_lock = Lock()
+        self.write_lock = Lock()
+
+    def upgrade(self) -> None:
+        """Index earlier answers and observations without changing questions or note content."""
+        for item in self.items.find({'origin': None, 'kind': {'$exists': True}, 'revision': {'$exists': True}}):
+            inferred = (str(item.get('requestId', '')).startswith('observed:')
+                        and item['revision'] == 1 and item['status'] == 'pending')
+            origin = 'legacy' if inferred else 'owner'
+            fields = {'origin': origin, 'protected': not inferred, 'topic': _topic(item),
+                      'status': 'disabled' if item['status'] == 'disabled' else 'confirmed',
+                      'syncAt': utcnow()}
+            if item.get('manual'):
+                fields['key'] = 'local-' + identity(item['_id'])[:20]
+            elif '.' in item['_id']:
+                fields['questionId'] = item['_id'].partition('.')[0]
+            self.items.update_one({'_id': item['_id'], 'origin': None}, {'$set': fields})
+        for question in self.questions.find(ANSWERED | {'profileAppliedAt': None}).sort('_id', 1):
+            self.from_answer(question)
+
+        for row in self.db.assistant_messages.find({'profilePlan': {'$exists': True}}).sort('createdAt', 1):
+            self.apply_chat(row)
+
+    def from_answer(self, question: dict) -> None:
+        if question.get('profileAppliedAt') or 'processedAt' not in question:
+            return
+        for obs in question['result']['observations']:
+            row = _from_answer(question, obs)
+            current = self.items.find_one({'_id': row['_id']})
+            if current:
+                continue
+            targets = question.get('sourceIds') or ([question['versionId']] if question.get('versionId') else [])
+            change = {'topic': _topic(row), 'id': '', 'action': 'set'} | obs
+            change['sourceIds'] = obs.get('sourceIds') or targets
+            self.learn(change, 'answer', question['processedAt'], question=question, template=row)
+        self.questions.update_one({'_id': question['_id']}, {'$set': {'profileAppliedAt': utcnow()}})
 
     def _page(self, before: str | None, size: int) -> tuple[list, str | None]:
-        # Owner-created entries use the same chronological id space as the question feed.
-        bounds = {'_id': {'$lt': before}} if before else {}
-        projection = {'result.observations': 1, 'question': 1, 'answer': 1, 'processedAt': 1,
-                      'respondedAt': 1, 'documentId': 1, 'versionId': 1}
-        sources = list(self.questions.find(ANSWERED | bounds, projection).sort('_id', DESCENDING).limit(size + 1))
-        sources.extend(self.items.find({'manual': True} | bounds).sort('_id', DESCENDING).limit(size + 1))
-        sources.sort(key=lambda row: row['_id'], reverse=True)
-        cursor = sources[size - 1]['_id'] if len(sources) > size else None
-        groups = [(row, [row] if row.get('manual') else
-                   [_from_answer(row, obs) for obs in row['result']['observations']]) for row in sources[:size]]
-        ids = [item['_id'] for row, group in groups if not row.get('manual') for item in group]
-        if ids:
-            overrides = {row['_id']: row for row in self.items.find({'_id': {'$in': ids}})}
-            groups = [(row, [overrides.get(item['_id'], item) for item in group]) for row, group in groups]
-        return groups, cursor
+        query = {'_id': {'$lt': before}} if before else {}
+        rows = list(self.items.find(query).sort('_id', DESCENDING).limit(size + 1))
+        return rows[:size], rows[size - 1]['_id'] if len(rows) > size else None
+
+    def _public(self, rows: list[dict]) -> list[dict]:
+        qids = [row['questionId'] for row in rows if row.get('questionId')]
+        questions = {q['_id']: q for q in self.questions.find({'_id': {'$in': qids}})} if qids else {}
+        result = []
+        for item in rows:
+            question = questions.get(item.get('questionId'), {})
+            ids = item.get('sourceIds', question.get('sourceIds', []))[-12:]
+            entry = _public(item, question)
+            entry.update(origin=item['origin'], protected=item['protected'], topic=item['topic'],
+                         statement=item.get('statement', ''), sourceIds=ids,
+                         history=[dict(h, updatedAt=iso(h['updatedAt'])) for h in reversed(item.get('history', []))])
+            result.append(entry)
+        return with_sources(self.db, result)
 
     def list(self, before: str | None = None) -> dict:
-        groups, cursor = self._page(before, 20)
-        return {'items': [_public(item, row) for row, group in groups for item in group],
-                'nextCursor': cursor}
+        rows, cursor = self._page(before, 20)
+        return {'items': self._public(rows), 'nextCursor': cursor}
 
     def evidence(self, before: str | None) -> dict:
-        groups, cursor = self._page(before, 100)
+        rows, cursor = self._page(before, 100)
         evidence = []
-        for source, group in groups:
-            active = [item for item in group if item['status'] == 'confirmed']
-            if active:
-                ref = {'itemId': source['_id'], 'questionId': None} if source.get('manual') else {
-                    'questionId': source['_id']}
-                evidence.append(ref | {'learnedAt': iso(max(item['updatedAt'] for item in active)),
-                                       'observations': [{k: item[k] for k in ('key', 'context', 'value')}
-                                                        for item in active]})
+        for item in rows:
+            if item['status'] == 'confirmed':
+                ref = {'questionId': item.get('questionId')}
+                if not ref['questionId']:
+                    ref['itemId'] = item['_id']
+                evidence.append(ref | {'learnedAt': iso(item['updatedAt']),
+                                       'observations': [{k: item[k] for k in ('key', 'context', 'value')}]})
         return {'evidence': evidence, 'nextCursor': cursor}
 
+    def context(self) -> list[dict]:
+        # Personal corrections are small and take priority, independent of the UI's
+        # pagination. Never give the model the value/history of a retired item.
+        fields = {k: 1 for k in ('key', 'context', 'value', 'topic', 'protected', 'status', 'revision')}
+        rows = self.items.find({'origin': {'$exists': True}}, fields).sort([('protected', -1), ('updatedAt', -1)])
+        return [{'id': r['_id'], 'key': r['key'], 'topic': r['topic'], 'context': r['context'],
+                 'value': r['value'] if r['status'] == 'confirmed' else '', 'protected': r['protected'],
+                 'disabled': r['status'] != 'confirmed', 'revision': r['revision']} for r in rows]
+
     def create(self, payload: dict, key: str | None = None) -> dict:
-        require('status' not in payload, '新建时由学习类型决定状态')
+        require('status' not in payload, '新增画像默认生效')
         fields = _fields(payload, {})
-        now = utcnow()
-        item = fields | {'_id': new_id('ask'), 'key': 'owner-' + fields['kind'], 'manual': True,
+        now, item_id = utcnow(), new_id('ask')
+        item = fields | {'_id': item_id, 'key': 'owner-' + identity(item_id)[:20], 'manual': True,
+                         'origin': 'owner', 'protected': True, 'statement': fields['value'],
                          'revision': 1, 'learnedAt': now, 'updatedAt': now, 'versionIds': [],
-                         'confirmedAt': now if fields['status'] == 'confirmed' else None}
+                         'confirmedAt': now, 'syncAt': now}
         if check_idempotency_key(key):
             item.update(requestId=key, requestFields=fields)
         try:
@@ -144,51 +197,133 @@ class LearningService:
             replay = self.items.find_one({'requestId': key}) if key else None
             if not replay:
                 raise
-            require(replay['requestFields'] == fields, '该幂等键已用于不同的学习记录', 409)
+            require(all(fields.get(k) == v for k, v in replay['requestFields'].items()),
+                    '该幂等键已用于不同的学习记录', 409)
             item = replay
-        return {'item': _public(item, {})}
+        return {'item': self._public([item])[0]}
 
-    def _current(self, item_id: str, payload: dict) -> tuple[dict, dict]:
-        require(type(payload.get('revision')) is int, '请提交学习记录的版本')
+    def _current(self, item_id: str, payload: dict) -> dict:
+        require(type(payload.get('revision')) is int, '请提交画像版本')
         item = self.items.find_one({'_id': item_id})
-        question = {}
-        question_id, sep, key = item_id.partition('.')
-        if sep:
-            question = self.questions.find_one({'_id': question_id} | ANSWERED)
-            require(question is not None, '没有这条学习记录', 404)
-            if not item:
-                item = next((_from_answer(question, obs) for obs in question['result']['observations']
-                             if obs['key'] == key), None)
-        require(item is not None, '没有这条学习记录', 404)
+        require(item is not None, '没有这条画像', 404)
         require(item['revision'] == payload['revision'], STALE, 409)
-        return item, question
+        return item
+
+    def _replace(self, current: dict, fields: dict) -> dict | None:
+        history = {k: current[k] for k in ('origin', 'value', 'context', 'updatedAt')}
+        fields['priorSourceIds'] = list(dict.fromkeys(
+            current.get('priorSourceIds', []) + current.get('sourceIds', [])))[-120:]
+        fields.update(versionIds=[], syncAt=utcnow())
+        return self.items.find_one_and_update(
+            {'_id': current['_id'], 'revision': current['revision']},
+            {'$set': fields, '$inc': {'revision': 1},
+             '$push': {'history': {'$each': [history], '$slice': -20}},
+             '$unset': {'syncError': '', 'syncCheck': '', 'syncLease': ''}},
+            return_document=ReturnDocument.AFTER)
 
     def edit(self, item_id: str, payload: dict) -> dict:
-        current, question = self._current(item_id, payload)
+        current = self._current(item_id, payload)
         fields = _fields(payload, current)
         if current['revision'] and all(current[k] == v for k, v in fields.items()):
-            return {'item': _public(current, question)}
+            return {'item': self._public([current])[0]}
         now = utcnow()
         if fields['kind'] == 'term' and fields['term'] and fields['value'] == current['value'] and (
                 current['term'] != fields['term'] or current['alias'] != fields['alias']):
             fields['value'] = f"{fields['term']} 指 {fields['alias']}"
-        # Revoke any published matches atomically with a correction. Re-enabling needs a fresh preview.
-        changes = fields | {'revision': current['revision'] + 1, 'versionIds': [], 'updatedAt': now,
-                            'confirmedAt': now if fields['status'] == 'confirmed' else current['confirmedAt']}
-        if current.get('manual'):
-            changes['key'] = 'owner-' + fields['kind']
-        if current['revision'] == 0:
-            saved = current | changes
-            try:
-                self.items.insert_one(saved)
-            except DuplicateKeyError:
-                raise ApiError(409, STALE)
-        else:
-            saved = self.items.find_one_and_update(
-                {'_id': item_id, 'revision': current['revision']}, {'$set': changes},
-                return_document=ReturnDocument.AFTER)
-            require(saved is not None, STALE, 409)
-        return {'item': _public(saved, question)}
+        fields.update(protected=True, origin='owner', updatedAt=now,
+                      confirmedAt=now if fields['status'] == 'confirmed' else current['confirmedAt'])
+        if fields['value'] != current['value']:
+            fields['statement'] = fields['value']
+        saved = self._replace(current, fields)
+        require(saved is not None, STALE, 409)
+        return {'item': self._public([saved])[0]}
+
+    def learn(self, change: dict, origin: str, started, *, question: dict | None = None,
+              template: dict | None = None, message_id: str = '') -> dict | None:
+        """Merge one grounded assertion. Owner/chat edits outrank every inference."""
+        chat = origin == 'chat'
+        key = change['key']
+        refs = change.get('sourceIds', [])
+        if origin in ('note', 'day', 'week'):
+            if not refs or self.db.documents.count_documents(
+                    {'_id': {'$in': refs}, 'status': 'active'}) != len(refs):
+                return None
+        with self.write_lock:
+            current = self.items.find_one({'_id': change['id']} if change.get('id') else {'key': key})
+            if not current and not change.get('id'):
+                # A newly worded inference must not resurrect a correction under a new key.
+                current = self.items.find_one({'$or': [
+                    {'context': change['context'], 'value': change['value']},
+                    {'protected': True, 'history.value': change['value']},
+                    {'protected': True, 'topic': change['topic'], 'context': change['context']},
+                ]})
+                if not chat and not current and refs and self.items.find_one({
+                        'protected': True, 'topic': change['topic'], '$or': [
+                            {'sourceIds': {'$in': refs}}, {'priorSourceIds': {'$in': refs}}]}, {'_id': 1}):
+                    return None
+            if current:
+                if message_id and current.get('messageId') == message_id:
+                    return current
+                if change.get('id') and (current['key'] != key or current['revision'] != change['revision']):
+                    return None
+                if not chat and (current['protected'] or current['status'] == 'disabled'):
+                    return None
+                if chat and not change.get('id'):
+                    return None  # Updating an existing belief requires its visible id and revision.
+                if current['updatedAt'] > started:
+                    return None
+                if not chat and current['context'] == change['context'] and current['value'] == change['value']:
+                    if refs:
+                        self.items.update_one({'_id': current['_id'], 'revision': current['revision']},
+                                              {'$addToSet': {'sourceIds': {'$each': refs}}})
+                    return current
+            elif change.get('id') or change['action'] == 'disable':
+                return None
+
+            base = current or template or {}
+            if change['action'] == 'disable':
+                fields = {'status': 'disabled'}
+            else:
+                topic = change['topic']
+                kind = 'term' if topic == 'term' else 'preference' if topic == 'preference' else 'observation'
+                fields = {'context': change['context'], 'value': change['value'], 'kind': kind,
+                          'topic': topic, 'status': 'confirmed', 'confirmedAt': started if chat or question else None,
+                          'scope': base.get('scope', 'notes'), 'term': '', 'alias': ''}
+                if kind == 'term' and template:
+                    fields.update(term=template['term'], alias=template['alias'])
+            fields.update(origin=origin, protected=chat, updatedAt=started)
+            if question:
+                fields['questionId'] = question['_id']
+            if chat:
+                fields.update(messageId=message_id, statement=change['statement'])
+            else:
+                fields['sourceIds'] = refs
+                if not question:
+                    fields['questionId'] = None
+            if current:
+                return self._replace(current, fields)
+            item = base | fields | {'_id': base.get('_id') or new_id('ask'), 'key': key,
+                                    'revision': 0 if template else 1, 'learnedAt': started,
+                                    'versionIds': [], 'syncAt': utcnow()}
+            self.items.insert_one(item)
+            return item
+
+    def apply_chat(self, row: dict) -> dict:
+        if 'profilePlan' not in row:
+            return row
+        saved = []
+        for change in row['profilePlan']:
+            item = self.learn(change, 'chat', row['createdAt'], message_id=row['_id'])
+            if item:
+                saved.append({'id': item['_id'], 'context': item['context'], 'action': change['action'],
+                              'value': item['value'] if change['action'] == 'set' else ''})
+        result = {'profileChanges': saved}
+        if len(saved) < len(row['profilePlan']):
+            result['answer'] = row['answer'] + '\n\n有画像内容已变化，未覆盖冲突项，请查看最新画像。'
+        return self.db.assistant_messages.find_one_and_update(
+            {'_id': row['_id'], 'profilePlan': {'$exists': True}},
+            {'$set': result, '$unset': {'profilePlan': ''}}, return_document=ReturnDocument.AFTER
+        ) or self.db.assistant_messages.find_one({'_id': row['_id']})
 
     def _candidates(self, item: dict, before: str = '', selection: list[str] | None = None) -> Iterator[dict]:
         require(item['kind'] == 'term' and item['status'] == 'confirmed' and item['revision']
@@ -232,7 +367,7 @@ class LearningService:
                    'capturedAt': iso(doc.get('capturedAt')), 'excerpt': text[start:end]}
 
     def preview(self, item_id: str, payload: dict) -> dict:
-        item, _ = self._current(item_id, payload)
+        item = self._current(item_id, payload)
         before = text_field(payload.get('before') or '', '翻页位置', 200)
         page = []
         for row in self._candidates(item, before):
@@ -247,7 +382,7 @@ class LearningService:
             return self._publish(item_id, payload)
 
     def _publish(self, item_id: str, payload: dict) -> dict:
-        item, question = self._current(item_id, payload)
+        item = self._current(item_id, payload)
         selection = payload.get('versionIds')
         require(isinstance(selection, list) and 0 < len(selection) <= CANDIDATE_LIMIT,
                 f'请勾选 1 至 {CANDIDATE_LIMIT} 条记录')
@@ -261,4 +396,4 @@ class LearningService:
         require(prior is not None, STALE, 409)
         added = set(ids).difference(prior['versionIds'])
         prior['versionIds'].extend(added)
-        return {'applied': len(added), 'skipped': len(ids) - len(added), 'item': _public(prior, question)}
+        return {'applied': len(added), 'skipped': len(ids) - len(added), 'item': self._public([prior])[0]}

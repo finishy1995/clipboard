@@ -94,7 +94,18 @@ function Threads({ messages, select, close }) {
   </Modal>;
 }
 
-export function Copilot({ active, revision, onDirty }) {
+function ProfileChanges({ changes, profileLink }) {
+  if (!changes?.length) return null;
+  return <section className="profile-changes" aria-label="个人画像变更">
+    {changes.map(change => <p key={change.id}>
+      <small>{change.action === 'disable' ? '已停用' : '已更新'} · {change.context}</small>
+      {change.value}
+    </p>)}
+    <a {...profileLink}>查看个人画像<Icon name="right" /></a>
+  </section>;
+}
+
+export function Copilot({ active, revision, onDirty, profileLink }) {
   const { data, pending } = useRead(active ? '/api/copilot' : null, revision);
   const { busy, write, error } = useWrite();
   const [input, setInput] = useState('');
@@ -149,13 +160,14 @@ export function Copilot({ active, revision, onDirty }) {
         <p className="asked">{row.question}</p>
         <div className="card">
           <pre>{row.answer}</pre>
+          <ProfileChanges changes={row.profileChanges} profileLink={profileLink} />
           <Citations sources={row.sources} />
         </div>
       </article>)}
     </div>}
     {data.enabled && <form className="card assistant-input" onSubmit={e => { e.preventDefault(); ask(input); }}>
       <textarea ref={editor} rows={2} maxLength={2000} value={input} readOnly={busy}
-        aria-label="问助理" placeholder={turns.length ? '继续追问…' : '想找哪条记忆，或接下来做什么？'}
+        aria-label="问助理" placeholder={turns.length ? '继续追问，或直接告诉我哪里需要更正…' : '找笔记、问下一步，或直接更正我的理解…'}
         onChange={e => setInput(e.target.value)} onKeyDown={e => {
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
             e.preventDefault();

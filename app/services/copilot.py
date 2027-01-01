@@ -18,6 +18,7 @@ from .documents import DocumentService
 from .evidence import with_sources
 from .google_calendar import document_content
 from .memory_providers import AtlasMemory, RemoteError, recall_context
+from .profile_updates import proposals
 from .recommendation_model import RecommendationModel
 from .reviews import KINDS
 
@@ -31,6 +32,12 @@ def _excerpt(value: str, size: int, terms: list[str]) -> str:
             start = max(0, offset - size // 3)
             return ('…' if start else '') + value[start:start + size] + '…'
     return value[:size // 2] + '…' + value[-size // 2:]
+
+
+def _historical_lookup(question: str) -> bool:
+    return bool(re.search(r'原文|原话|哪条|以前|当时|之前|历史|过去|曾经|'
+                          r'(?:找|搜|查阅).{0,15}(?:笔记|记录|记忆)|\b(?:search|original|previously)\b',
+                          question, re.I))
 
 
 class Copilot:
@@ -74,11 +81,15 @@ class Copilot:
         if packet['kind'] == 'project' and ids != [packet['projectId']]:
             raise RemoteError('助理未选择需要补充档案的项目')
         details = []
+        hidden = set()
+        if packet['kind'] == 'ask' and not _historical_lookup(packet['question']):
+            hidden = set(self.db.profile_items.distinct('sourceIds', {'protected': True}))
+            hidden.update(self.db.profile_items.distinct('priorSourceIds', {'protected': True}))
         for key in dict.fromkeys(ids):
             project = self.state.projects.detail(key)
             project.pop('revision')
             limit = 8 if packet['kind'] in ('ask', 'project') else 4
-            sources = [s['versionId'] for s in project.pop('sources')[:limit]]
+            sources = [s['versionId'] for s in project.pop('sources') if s['versionId'] not in hidden][:limit]
             notes = self._notes(sources, max_size=500)
             marks = self.db.project_entries.find({'projectId': key, 'versionId': {'$in': sources}}).sort(
                 'createdAt', -1).limit(6)
@@ -175,10 +186,7 @@ class Copilot:
         pending = [] if kind == 'ask' else [
             {'id': q['_id'], 'question': q['question']} for q in self.db.assistant_questions.find(
                 {'status': 'pending'}, {'question': 1}).sort('_id', -1).limit(30)]
-        profile = []
-        for evidence in state.feedback.profile(None)['evidence']:
-            for item in evidence['observations']:
-                profile.append(f"{item['context']}：{item['value']}")
+        profile = state.feedback.learning.context()
         context = list(hints)
         if kind == 'ask':
             # An old, unfinished commitment may be absent from keyword search and recent notes.
@@ -186,7 +194,9 @@ class Copilot:
             sources = [t['sources'][0]['versionId'] for t in current if t['status'] in ('open', 'waiting')]
             notes.extend(self._notes([vid for vid in sources if vid not in seen][:20]))
         if kind in ('day', 'week', 'ask'):
-            reviews = list(self.db.assistant_reviews.find().sort('date', -1).limit(8))
+            corrected = self.db.profile_items.find_one({'protected': True}, {'updatedAt': 1}, sort=[('updatedAt', -1)])
+            recent = {'startedAt': {'$gt': corrected['updatedAt']}} if corrected else {}
+            reviews = list(self.db.assistant_reviews.find(recent).sort('date', -1).limit(8))
             refs = [v for review in reviews for v in review.get('sourceIds', [])]
             current_ids = {row['_id'] for row in self.db.documents.find(
                 {'status': 'active', '_id': {'$in': refs}}, {'_id': 1})} if refs else set()
@@ -194,11 +204,9 @@ class Copilot:
                 if any(v not in current_ids for v in review.get('sourceIds', [])):
                     continue
                 context.append(review['date'] + ' 整理线索：' + review['summary'][:700])
-            for item in self.db.profile_items.find({'status': 'pending'}).sort('_id', -1).limit(8):
-                context.append('未经确认的观察，仅供参考：' + item['context'] + ' ' + item['value'])
         payload = {'kind': kind, 'now': now.isoformat(), 'notes': notes, 'tasks': tasks, 'projects': projects,
                    'schedule': self._schedule(now.date(), start) if kind in ('day', 'week', 'ask') else [],
-                   'profile': profile[:50], 'pending': pending, 'context': context}
+                   'profileItems': profile, 'pending': pending, 'context': context}
         if start:
             payload['period'] = start.isoformat()
         return payload
@@ -243,6 +251,16 @@ class Copilot:
         return ids
 
     def _ask(self, question: str, history: list[dict]) -> dict:
+        changes = list(self.db.profile_items.find({'protected': True},
+                                                 {'updatedAt': 1, 'sourceIds': 1, 'priorSourceIds': 1}))
+        if changes:
+            cutoff = max(row['updatedAt'] for row in changes)
+            history = [m for m in history if m['createdAt'] > cutoff]
+        # Don't re-inject a corrected belief through the default recent-notes
+        # fallback. The original is still available on explicit document lookup.
+        excluded = {vid for row in changes for vid in row.get('sourceIds', []) + row.get('priorSourceIds', [])}
+        if _historical_lookup(question):
+            excluded.clear()
         hints, ids = self.recall(question)
         terms = re.findall(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{1,29}|[\u4e00-\u9fff]{2,30}', question)[:3]
         ids += self._search(terms)
@@ -250,7 +268,9 @@ class Copilot:
         ids += [d['_id'] for d in self.db.documents.find(
             {'status': 'active', 'source.kind': {'$nin': ['garmin', 'google_calendar']}},
             {'_id': 1}).sort('revisedAt', -1).limit(8)]
-        packet = self.packet('ask', self._notes(ids, terms), hints)
+        packet = self.packet('ask', self._notes([v for v in ids if v not in excluded], terms), hints)
+        packet['notes'] = [n for n in packet['notes'] if n['id'] not in excluded]
+        packet['schedule'] = [n for n in packet['schedule'] if n['id'] not in excluded]
         ids = [n['id'] for n in packet['notes']]
         packet.update(question=question, extended=False, history=[
             {'question': m['question'], 'answer': m['answer'][:2000]} for m in reversed(history)])
@@ -259,7 +279,8 @@ class Copilot:
         if searches:
             # The only secondary tool the runtime can request is bounded literal search.
             terms = [s[:30] for s in searches]
-            packet.update(extended=True, notes=self._notes(self._search(terms) + ids, terms))
+            more = [v for v in self._search(terms) if v not in excluded]
+            packet.update(extended=True, notes=self._notes(more + ids, terms))
             result = self.run(packet)
         answer = text_field(result.get('answer'), '回复', 16000, required=True)
         sources = text_terms(result.get('sourceIds'), '引文')
@@ -268,7 +289,11 @@ class Copilot:
         require(not result.get('searches') and all(v in seen for v in sources), '助理的引用无法核对')
         count = self.db.documents.count_documents({'status': 'active', '_id': {'$in': sources}})
         require(count == len(sources), '引用版本已变化')
-        return {'answer': answer, 'sourceIds': sources}
+        changes = proposals(result.get('profileChanges'), packet)
+        reply = {'answer': answer, 'sourceIds': sources}
+        if changes:
+            reply['profilePlan'] = changes
+        return reply
 
     def ask(self, payload: dict, key: str | None) -> dict:
         key = check_idempotency_key(key)
@@ -294,11 +319,13 @@ class Copilot:
                 except DuplicateKeyError:
                     row = self.messages.find_one({'requestId': key})
             require(row and row['question'] == question and row['parent'] == parent, '该请求已用于不同的提问', 409)
+            row = self.state.feedback.learning.apply_chat(row)
         return {'message': self._messages([row])[0]}
 
     def _messages(self, rows: list[dict]) -> list[dict]:
         return [{'id': m['_id'], 'threadId': m['threadId'], 'createdAt': iso(m['createdAt']),
-                 'question': m['question'], 'answer': m['answer'], 'sources': m['sources']}
+                 'question': m['question'], 'answer': m['answer'], 'sources': m['sources'],
+                 'profileChanges': m.get('profileChanges', [])}
                 for m in with_sources(self.db, rows)]
 
     def overview(self) -> dict:
@@ -309,6 +336,8 @@ class Copilot:
         elif self.memory_backoff > monotonic() or self.db.document_recommendations.find_one(
                 {'syncError': True}, {'_id': 1}):
             message = 'AAE 长期记忆暂不可用。可继续用原始记录、项目和日程问答，待同步内容会自动重试。'
+        elif self.db.profile_items.find_one({'syncError': True}, {'_id': 1}):
+            message = '个人画像已在本机生效，正在重试同步到 AAE。'
         elif self.db.document_recommendations.find_one({'kind': {'$in': ['day', 'week', 'answer']},
                                                        'state': 'retrying'}, {'_id': 1}):
             message = '有整理任务暂未完成，正在后台重试。'

@@ -147,7 +147,8 @@ class Recommendations:
                             self._enqueue(version_id)
                 except Empty:
                     pass
-                busy = not self.stop.is_set() and (self.process_one() or (not repair and self.sync_one()))
+                busy = not self.stop.is_set() and (
+                    self.process_one() or (not repair and (self.sync_profile_one() or self.sync_one())))
             except Exception:
                 # Drivers may include content or credentials in exceptions. Never log them.
                 logging.getLogger(__name__).error('实时整理调度失败，稍后重试')
@@ -315,7 +316,9 @@ class Recommendations:
             self._checkpoint(job, plan=plan)
         if 'plan' in job:
             self.copilot.state.apply(job['plan'], 'answer', job['startedAt'])
-            feedback.process(job['key'], job['plan'])
+            feedback.process(job['key'], job['plan'], validated=True)
+        elif 'processedAt' in row and not row.get('profileAppliedAt'):
+            feedback.learning.from_answer(row)
         return {'state': 'completed', 'syncDueAt': utcnow()}
 
     def _review(self, job: dict) -> dict:
@@ -329,8 +332,37 @@ class Recommendations:
         plan = job['plan']
         self.copilot.state.apply(plan, kind, job['startedAt'])
         fields = {k: plan[k] for k in ('summary', 'suggestions', 'sourceIds')}
+        fields['startedAt'] = job['startedAt']
         self.db.assistant_reviews.update_one({'kind': kind, 'date': period}, {'$setOnInsert': fields}, upsert=True)
         return {'state': 'completed'}
+
+    def sync_profile_one(self) -> bool:
+        """The current profile revision is its own durable, coalescing outbox."""
+        if monotonic() < self.copilot.memory_backoff:
+            return False
+        items = self.db.profile_items
+        now, lease = utcnow(), new_id('lease')
+        row = items.find_one_and_update({'syncAt': {'$lte': now}},
+                                        {'$set': {'syncLease': lease, 'syncAt': now + LEASE}},
+                                        sort=[('syncAt', 1)], return_document=ReturnDocument.AFTER)
+        if not row:
+            return False
+        key = {'_id': row['_id'], 'revision': row['revision'], 'syncLease': lease}
+        unset = {'syncLease': ''}
+        try:
+            if self.aae.sync_profile(row):
+                values = {'cloudRevision': row['revision']}
+                unset.update(syncAt='', syncError='', syncCheck='')
+            elif row.get('syncCheck', 0) < 6:
+                attempt = row.get('syncCheck', 0) + 1
+                values = {'syncCheck': attempt, 'syncAt': utcnow() + timedelta(seconds=5 * attempt)}
+            else:
+                unset['syncCheck'] = ''
+                values = {'syncError': True, 'syncAt': utcnow() + timedelta(minutes=3)}
+        except RemoteError:
+            values = {'syncError': True, 'syncAt': utcnow() + timedelta(minutes=3)}
+        items.update_one(key, {'$set': values, '$unset': unset})
+        return True
 
     def sync_one(self) -> bool:
         """An independent outbox. A failed memory write must never re-run a model or hide its results."""

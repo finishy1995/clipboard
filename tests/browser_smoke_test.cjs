@@ -876,6 +876,7 @@ async function privateWorkflows(browser) {
   await page.getByText('个人画像与偏好', { exact: true }).click();
   await button(page, '新增').click();
   await dialog.getByLabel('类型').selectOption('term');
+  assert.equal(await dialog.getByLabel('主题').inputValue(), 'term');
   await dialog.getByLabel('适用范围').fill('隔离测试记录');
   await dialog.getByLabel('理解内容').fill('非公开的学习依据');
   await dialog.getByLabel('短称').fill('QZM');
@@ -886,7 +887,8 @@ async function privateWorkflows(browser) {
   assert.equal(new URL(page.url()).searchParams.get('page'), 'profile');
   await assertFits();
   await button(dialog, '保存').click();
-  await button(page, '预览旧记录').click();
+  const term = page.locator('.learning-item', { hasText: '隔离测试记录' });
+  await button(term, '预览旧记录').click();
   await page.locator('.candidate input').check();
   await page.getByRole('button', { name: /确认应用/ }).click();
   await page.getByText(/已关联 1 个版本/).waitFor();
@@ -895,13 +897,16 @@ async function privateWorkflows(browser) {
   assert.equal((await search('非公开的学习依据')).length, 0);
   await shot(page, 'profile.png');
   page.once('dialog', d => d.accept());
-  await button(page, '停用').click();
-  await button(page, '确认启用').waitFor();
+  await button(term, '停用').click();
+  await button(term, '恢复使用').waitFor();
   assert.equal((await search('示例检索词')).length, 0);
-  await button(page, '纠正').click();
+  await button(term, '恢复使用').click();
+  await button(term, '预览旧记录').waitFor();
+  assert.equal((await search('示例检索词')).length, 0);
+  await button(term, '纠正').click();
   await dialog.getByLabel('理解内容').fill('示例含义已纠正');
   await button(dialog, '保存').click();
-  await page.getByText('示例含义已纠正', { exact: true }).waitFor();
+  await term.locator(':scope > p', { hasText: '示例含义已纠正' }).waitFor();
 
   await nav(page, '回顾').click();
   await page.locator('.digest-counts').waitFor();
@@ -1060,6 +1065,90 @@ async function projectProfile(page, profile, edits) {
   await page.locator('.assistant-project').getByText('确认下周二迁移').waitFor();
 }
 
+async function personalProfile(page, sources, messages) {
+  const statement = '更正一下，以后先给结论，也不要每周提醒我了。';
+  const updatedAt = sources[0].capturedAt;
+  const chat = { id: 'style', context: '回答顺序', value: '先给结论', kind: 'preference', topic: 'preference',
+    status: 'confirmed', origin: 'chat', protected: true, statement, updatedAt, revision: 2,
+    history: [{ context: '报告格式', value: '先讲背景', origin: 'week', updatedAt }] };
+  const stopped = { id: 'reminder', context: '例会提醒', value: '每周提醒一次', kind: 'preference',
+    topic: 'work', status: 'disabled', origin: 'chat', statement, revision: 1 };
+  const items = [chat, stopped,
+    { id: 'answer', context: '预约', value: '周末不约会', kind: 'observation', origin: 'answer', topic: 'life',
+      status: 'confirmed', question: '周末安排会议吗？', sourceAnswer: '尽量不要', sources: [], revision: 1 },
+    { id: 'summary', context: '本月计划', value: '推进迁移', kind: 'preference', origin: 'day', topic: 'focus',
+      status: 'pending', sources, revision: 3 },
+    { id: 'old', context: '旧记录', value: '曾经的计划', kind: 'observation', status: 'confirmed', revision: 0 }];
+  const edits = [];
+  await page.route('**/api/profile', route => route.fulfill({ json: { items, nextCursor: null } }));
+  await page.route('**/api/profile/*', route => {
+    assert.equal(route.request().method(), 'PATCH');
+    const item = items.find(i => route.request().url().endsWith('/' + i.id));
+    const patch = route.request().postDataJSON();
+    edits.push(patch);
+    Object.assign(item, patch, { revision: item.revision + 1, protected: true });
+    return route.fulfill({ json: { item } });
+  });
+  await page.route('**/api/copilot/ask', route => {
+    const { question, threadId } = route.request().postDataJSON();
+    assert.equal(question, statement);
+    const message = { id: 'correction', question, threadId, createdAt: updatedAt, answer: '好的，我会照做。',
+      profileChanges: [chat, stopped].map(({ id, context, value, status }) =>
+        ({ id, context, value, action: status === 'disabled' ? 'disable' : 'set' })) };
+    messages.push(message);
+    return route.fulfill({ json: { message } });
+  });
+  const prompt = page.getByRole('textbox', { name: '问助理' });
+  const changes = page.locator('.profile-changes');
+  assert.equal(await changes.count(), 0);
+  await prompt.fill(statement);
+  await button(page, '发送').click();
+  await changes.getByText('已更新 · 回答顺序').waitFor();
+  await changes.getByText('已停用 · 例会提醒').waitFor();
+  await prompt.fill('准备继续追问');
+  await changes.getByRole('link', { name: '查看个人画像' }).click();
+  await heading(page, '个人画像与偏好').waitFor();
+  const card = context => page.locator('.learning-item', { has: heading(page, context) });
+  const corrected = card(chat.context);
+  await corrected.getByText('已固定').waitFor();
+  assert.equal(await button(page, '确认').count(), 0);
+  await corrected.locator('.learning-evidence > summary').click();
+  await corrected.getByText(statement).waitFor();
+  await corrected.getByText('先讲背景').waitFor();
+  await corrected.getByText('报告格式').waitFor();
+  await shot(page, 'profile-changes-mobile.png');
+  const answer = card('预约');
+  await answer.locator('.learning-evidence > summary').click();
+  await answer.getByText('周末安排会议吗？').waitFor();
+  await answer.getByText('尽量不要').waitFor();
+  await card('旧记录').locator('.learning-evidence > summary').click();
+  await card('旧记录').getByText('这条记录没有保留原始依据。').waitFor();
+  const summary = card('本月计划');
+  await summary.getByText('生效中').waitFor();
+  await summary.locator('.learning-evidence > summary').click();
+  await summary.locator('.citations summary').click();
+  assert.equal(await summary.locator('.citation').count(), 2);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await button(summary, '纠正').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('类型').selectOption('observation');
+  await dialog.getByLabel('主题').selectOption('goal');
+  await dialog.getByLabel('理解内容').fill('交付迁移报告');
+  await button(dialog, '保存').click();
+  await summary.getByText('交付迁移报告').waitFor();
+  assert.equal(edits[0].topic, 'goal');
+  assert.equal(edits[0].kind, 'observation');
+  assert.ok(!('status' in edits[0]));
+  await button(card('例会提醒'), '恢复使用').click();
+  await button(card('例会提醒'), '停用').waitFor();
+  assert.deepEqual(edits[1], { revision: 1, status: 'confirmed' });
+  await page.getByRole('link', { name: '直接告诉助理' }).click();
+  await changes.waitFor();
+  assert.equal(await changes.count(), 1);
+  assert.equal(await prompt.inputValue(), '准备继续追问');
+  await prompt.fill('');
+}
+
 // Keep agent requests offline. Source and history reads go through the real, isolated API.
 async function assistant(browser) {
   const { page, context, errors } = await prepare(browser, { width: 320, height: 760 }, 'block');
@@ -1173,6 +1262,7 @@ async function assistant(browser) {
   await button(page, '最近对话').click();
   await page.getByRole('dialog').getByText('什么时间？').click();
   await page.getByText('第0轮，先确认会议日期。').waitFor();
+  await personalProfile(page, sources, messages);
   await page.getByRole('checkbox', { name: '完成确认会议日期' }).click();
   await page.locator('.past-tasks > summary').click();
   assert.equal(task.status, 'done');

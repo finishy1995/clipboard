@@ -162,11 +162,13 @@ function App() {
         <Questions active={page === 'record'} onDirty={setQuestionDirty} revision={revision} />
       </div>
       <div hidden={page !== 'assistant'}>
-        <Copilot active={page === 'assistant'} revision={revision} onDirty={setAssistantDirty} />
+        <Copilot active={page === 'assistant'} revision={revision} onDirty={setAssistantDirty}
+          profileLink={{ href: pageUrl('profile'), onClick: event => navigate(event, 'profile') }} />
       </div>
       <div hidden={page !== 'target'}><Goals active={page === 'target'} goalWeeks={goalWeeks} actions={actions} /></div>
       {page === 'review' && <Review revision={revision} changed={changed} />}
       {personal(page) && <Learning key={page} page={page} revision={revision} changed={changed}
+        chatLink={{ href: pageUrl('assistant'), onClick: event => navigate(event, 'assistant') }}
         refreshGoals={goalWeeks.refresh} back={{ href: pageUrl('settings'), onClick: event => navigate(event, 'settings') }} />}
       {(task || page === 'settings') && <Settings key={settingsRevision} task={task} navigate={navigate}
         pageUrl={pageUrl} onDirty={setSettingsDirty} />}

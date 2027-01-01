@@ -81,6 +81,8 @@ def ensure_indexes(db: Database) -> None:
     _index(db.assistant_tasks, 'task_status', [('status', ASCENDING), ('updatedAt', DESCENDING)])
     _index(db.assistant_reviews, 'review_period', [('kind', ASCENDING), ('date', DESCENDING)], unique=True)
     _index(db.profile_items, 'profile_request_id', [('requestId', ASCENDING)], unique=True, sparse=True)
+    _index(db.profile_items, 'profile_sync_due', [('syncAt', ASCENDING)], sparse=True)
+    _index(db.profile_items, 'profile_key', [('key', ASCENDING)])
     _index(db.review_projects, 'project_request_id', [('idempotencyKey', ASCENDING)], unique=True)
     _index(db.project_entries, 'entry_request_id', [('idempotencyKey', ASCENDING)], unique=True)
     _index(db.project_entries, 'project_timeline', [('projectId', ASCENDING), ('createdAt', DESCENDING)])

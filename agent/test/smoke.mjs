@@ -10,8 +10,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const host = '127.0.0.1';
 const now = '2027-01-01T08:00:00+08:00';
 const message = { kind: 'ask', now, question: '上次做到哪儿了？',
+  profileItems: [{ id: 'pref-1', key: 'notes', topic: 'preference', context: '笔记',
+    value: '优先看进展', protected: true, disabled: false, revision: 2 }],
   notes: [{ id: 'v1', text: '整理完成，等确认。', capturedAt: now }] };
-const answer = { answer: '已整理，正在等待确认。', sourceIds: ['v1'], searches: [] };
+const answer = { answer: '已整理，正在等待确认。', sourceIds: ['v1'], searches: [], profileChanges: [] };
 const calls = [];
 let registration;
 const receiver = createServer(async (req, res) => {
@@ -92,8 +94,10 @@ try {
   assert.equal(calls[0].arguments.tool_choice, 'required');
   assert.equal(calls[1].tool_call_id, 'read1');
   assert.equal(calls[2].arguments.options.response_format.json_schema.name, 'memory_ask');
+  assert.ok(calls[2].arguments.options.response_format.json_schema.schema.required.includes('profileChanges'));
   assert.equal(calls[2].arguments.options.reasoning.effort, 'low');
   assert.deepEqual(JSON.parse(calls[2].arguments.messages.at(-1).content).notes, message.notes);
+  assert.deepEqual(JSON.parse(calls[2].arguments.messages.at(-1).content).profileItems, message.profileItems);
   assert.deepEqual(JSON.parse(calls[2].arguments.messages.at(-1).content).projectDetails, [details]);
   console.log('SDK 已启动，读工具、模型选择和答复格式检查通过。');
 } catch (error) {

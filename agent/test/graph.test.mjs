@@ -21,7 +21,11 @@ const update = { name: project.name, description: project.description, aliases: 
   status: project.status, details: details.details, summary: '准备材料', sourceIds: ['v1'] };
 const review = { summary: '计划准备材料', sourceIds: ['v1'], suggestions: [],
   projects: [], tasks: [], observations: [], questions: [], resolved: [] };
-const respond = (answer, sourceIds = []) => ({ answer, sourceIds, searches: [] });
+const preference = { id: 'pref-1', key: 'meeting-prep', topic: 'preference', context: '会议',
+  value: '提前一天准备材料', protected: true, disabled: false, revision: 3 };
+const change = { id: preference.id, key: preference.key, topic: preference.topic, context: preference.context,
+  value: '提前两天准备材料', action: 'set', quote: '我以后开会都提前两天准备材料' };
+const respond = (answer, sourceIds = []) => ({ answer, sourceIds, searches: [], profileChanges: [] });
 const read = (name, args = {}) => ({
   type: 'function_call', id: randomUUID(), call_id: randomUUID(), name,
   arguments: JSON.stringify(args), status: 'completed',
@@ -82,10 +86,11 @@ test('六种任务先调用一次项目工具，仅返回目录中去重后的 I
     assert.deepEqual(selected.projects, catalog.projects);
     assert.equal(selected.projectLimit, 1);
     assert.ok(!('projectDetails' in selected));
+    assert.ok(!('profileItems' in selected));
     return [read('read_project_details', { projectIds: input.kind === 'week' ? [] : ['p1', 'p1'] })];
   });
   for (const input of packets) {
-    const result = await run({ ...input, ...catalog, projectDetails: [details] });
+    const result = await run({ ...input, ...catalog, projectDetails: [details], profileItems: [preference] });
     assert.deepEqual(result, { projectIds: input.kind === 'week' ? [] : ['p1'] });
   }
   assert.equal(rounds, packets.length);
@@ -184,6 +189,88 @@ test('仅可发起一次补充搜索，空资料也应诚实给出最终回答',
     JSON.stringify({ ...partial, answer: '' })), /结果格式无效/);
 });
 
+test('问答保留有效画像和用户校正，同一轮可新增、纠正、停用或明确恢复', async () => {
+  const disable = { ...change, id: 'pref-2', key: 'meeting-day', action: 'disable',
+    value: '', quote: '请停用周五开会的偏好' };
+  const restore = { ...change, id: 'pref-3', key: 'meeting-hour',
+    value: '优先排上午', quote: '恢复上午优先的会议安排' };
+  const create = { ...change, id: '', key: 'writing', context: '周报',
+    value: '写中文', quote: '以后周报请写中文' };
+  const profileChanges = [change, disable, restore, create];
+  const packet = { ...ask, question: profileChanges.map(c => c.quote).join('。'), notes: [note],
+    profile: ['会议：提前一天准备材料', '会议：周五优先'],
+    profileItems: [preference,
+      { ...preference, id: disable.id, key: disable.key, value: '周五优先' },
+      { ...preference, id: restore.id, key: restore.key, disabled: true, value: '' }] };
+  const expected = { ...respond('按这次说明，会议材料提前两天准备。'), profileChanges };
+  const run = simulated((request, data) => {
+    if (request.tools) {
+      assert.ok(!('profileItems' in data));
+      return [read('read_notes', { numbers: [1] })];
+    }
+    assert.deepEqual(data.profile, packet.profile);
+    assert.deepEqual(data.profileItems, packet.profileItems);
+    const { schema } = request.text.format;
+    assert.ok(schema.required.includes('profileChanges'));
+    assert.equal(schema.properties.profileChanges.maxItems, 4);
+    assert.deepEqual(schema.properties.profileChanges.items.required.toSorted(), Object.keys(change).toSorted());
+    return reply(expected);
+  });
+  assert.deepEqual(await run(packet), expected);
+});
+
+test('画像变更必须来自本轮原话，拒绝未知或错配 ID 和无效值，保留正常回答', () => {
+  const packet = decode(JSON.stringify({ ...ask, question: change.quote, profileItems: [preference],
+    history: [{ question: '请提前一周', answer: '一周' }], notes: [note] }));
+  const result = profileChanges => JSON.parse(checkedReply(packet, JSON.stringify({
+    ...respond('会前准备材料。', ['v1']), profileChanges,
+  })));
+  for (const invalid of [
+    { id: 'unknown' }, { id: '' }, { key: 'other' }, { quote: '' }, { quote: '我' }, { quote: '请提前一周' },
+    { quote: note.text }, { quote: '以后都提前两天准备材料' }, { action: 'disable' }, { value: ' ' },
+    { context: '' }, { id: '', key: 'Bad-key' }, { id: '', key: 'x'.repeat(81) }, { topic: 'wrong' },
+    { value: '字'.repeat(401) }, { context: '字'.repeat(401) }, { action: 'delete' },
+    { id: '', key: 'new', action: 'disable', value: '' },
+  ]) {
+    assert.deepEqual(result([{ ...change, ...invalid }]), respond('会前准备材料。', ['v1']));
+  }
+  assert.deepEqual(result([change, { ...change, value: '不同值' }]).profileChanges, []);
+  assert.deepEqual(result(change).profileChanges, []);
+  assert.deepEqual(result([change, { key: 'bad' }]).profileChanges, [change]);
+  assert.deepEqual(result(Array.from({ length: 5 }, (_, i) => ({
+    ...change, id: '', key: 'pref-' + i,
+  }))).profileChanges, []);
+});
+
+test('请求补查不携带画像变更，最终答复才可提出本轮纠正', async () => {
+  const packet = { ...ask, question: '请记住，' + change.quote + '。上次会上缺什么？', profileItems: [preference] };
+  const final = { ...respond('缺手册。', ['v1']), profileChanges: [change] };
+  const run = simulated((request, input) => reply(input.extended
+    ? final : { ...respond(''), searches: ['手册'], profileChanges: [change] }));
+  assert.deepEqual(await run(packet), { ...respond(''), searches: ['手册'] });
+  assert.deepEqual(await run({ ...packet, notes: [note], extended: true }), final);
+});
+
+test('自动学习需本轮证据，不能覆盖受保护或停用项，项目初始化不学习', () => {
+  const profileItems = [preference, { ...preference, id: 'p2', key: 'old', disabled: true, value: '' },
+    { ...preference, id: 'p3', key: 'work-hours', protected: false }];
+  const input = { kind: 'week', now, period: '2027-01-01', notes: [note], projectDetails: [details], profileItems };
+  const entry = { id: 'p3', key: 'work-hours', topic: 'work', context: '工作安排', value: '上午开会', sourceIds: ['v1'] };
+  const observe = (packet, observations) => JSON.parse(checkedReply(decode(JSON.stringify(packet)),
+    JSON.stringify({ ...review, observations }))).observations;
+  assert.deepEqual(observe(input, [entry]), [entry]);
+  for (const invalid of [
+    { id: 'missing' }, { id: 'pref-1', key: preference.key }, { id: 'p2', key: 'old' },
+    { id: '', key: 'old' }, { id: '', key: preference.key }, { id: '', key: 'work-hours' },
+    { sourceIds: [] }, { sourceIds: ['v3'] }, { sourceIds: ['v1', 'unknown'] },
+  ]) {
+    assert.deepEqual(observe(input, [{ ...entry, ...invalid }]), []);
+  }
+  assert.deepEqual(observe({ ...input, kind: 'project', context: ['补充档案'] }, [entry]), []);
+  assert.throws(() => decode(JSON.stringify({ ...input, profileItems: [{ ...preference, disabled: true }] })),
+    /输入缺少必要字段/);
+});
+
 test('五种整理任务复用完整 JSON 契约，无需等用户批准，历史档案不能变成本轮新证据', async () => {
   const kinds = {
     note: {
@@ -197,7 +284,7 @@ test('五种整理任务复用完整 JSON 契约，无需等用户批准，历�
     week: { ...review, projects: [update] },
     project: { ...review, projects: [update] },
     answer: { ...review, analysis: null, observations: [
-      { key: 'meeting', context: '会议', value: '会前一天准备材料' },
+      { id: '', key: 'meeting', topic: 'work', context: '会议', value: '会前一天准备材料', sourceIds: [] },
     ] },
   };
   const run = simulated((request, data) => {

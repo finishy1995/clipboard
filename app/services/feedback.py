@@ -111,12 +111,14 @@ class FeedbackService:
     def profile(self, before: str | None) -> dict:
         return self.learning.evidence(before)
 
-    def process(self, question_id: str, payload: dict) -> dict:
+    def process(self, question_id: str, payload: dict, *, validated: bool = False) -> dict:
         row = self.questions.find_one({'_id': question_id})
         require(row is not None, '找不到这个问题', 404)
         require(row['status'] == 'answered', '需要先回答这个问题', 409)
         if 'result' not in row:
             result = self._result(payload)
+            if validated:
+                result['observations'] = payload['observations']
             self.questions.update_one({'_id': question_id, 'result': {'$exists': False}},
                                       {'$set': {'result': result}})
             row = self.questions.find_one({'_id': question_id})
@@ -129,6 +131,7 @@ class FeedbackService:
                 {'_id': question_id, 'processedAt': {'$exists': False}},
                 {'$set': {'processedAt': utcnow(), 'analysisApplied': applied}},
                 return_document=ReturnDocument.AFTER) or self.questions.find_one({'_id': question_id})
+        self.learning.from_answer(row)
         return {'id': question_id, 'processedAt': iso(row['processedAt']),
                 'analysisApplied': row['analysisApplied']}
 
